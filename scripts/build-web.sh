@@ -20,11 +20,9 @@ if [ ! -x .toolchain/node/bin/node ]; then
 fi
 export PATH="$root/.toolchain/node/bin:$PATH"
 
-if [ ! -d "$src" ]; then
-  git init -q "$src"
+[ -d "$src" ] || git init -q "$src"
+git -C "$src" cat-file -e "$commit" 2>/dev/null ||
   git -C "$src" fetch -q --depth 1 https://github.com/wasm-gaming/rom-manager "$commit"
-  git -C "$src" checkout -q FETCH_HEAD
-fi
 cd "$src"
 # Always from the pinned source, so that a change in the patch is picked up.
 git reset -q --hard "$commit"

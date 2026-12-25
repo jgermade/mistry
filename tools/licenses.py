@@ -40,6 +40,7 @@ for package in json.loads(cargo('metadata', '--format-version', '1', '--filter-p
         assert body, package['name']
         show('%s %s (mistry)' % (package['name'], package['version']), body)
 
+show('ROM Manager (web)', text(NODE + '..'))
 for name in json.load(open(NODE + '../package.json'))['dependencies']:
     package = json.load(open(NODE + name + '/package.json'))
     show('%s %s (web)' % (name, package['version']), text(NODE + name) or '%s licence, %s' % (package['license'], package.get('homepage') or 'https://www.npmjs.com/package/' + name))
