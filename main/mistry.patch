@@ -132,7 +132,7 @@ index d1e1552..79af31f 100644
  	}
  
 diff --git a/video.cpp b/video.cpp
-index 4ab0228..063184c 100644
+index 4ab0228..ffafdc3 100644
 --- a/video.cpp
 +++ b/video.cpp
 @@ -3738,6 +3738,17 @@ int video_fb_state()
@@ -153,3 +153,28 @@ index 4ab0228..063184c 100644
  static void video_fb_config()
  {
  	PROFILE_FUNCTION();
+@@ -4074,6 +4085,16 @@ static Imlib_Image menubg = 0;
+ static int bg_has_picture = 0;
+ extern uint8_t  _binary_logo_png_start[], _binary_logo_png_end[];
+ 
++static bool mistry_fb_lost = false;
++
++// The menu background took the framebuffer since the last call: a monitor was detected, for example.
++bool mistry_fb_taken()
++{
++	bool lost = mistry_fb_lost;
++	mistry_fb_lost = false;
++	return lost;
++}
++
+ void video_menu_bg(int n, int idle)
+ {
+ 	static Imlib_Image bg1 = 0, bg2 = 0;
+@@ -4327,6 +4348,7 @@ void video_menu_bg(int n, int idle)
+ 	}
+ 
+ 	video_fb_enable(0);
++	mistry_fb_lost = true;
+ }
+ 
+ void dbg_draw_cursor(int x, int y)

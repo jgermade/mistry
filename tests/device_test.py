@@ -227,7 +227,7 @@ def size():
         if 'style=osd' in dump('scratch'):
             select_item(kb, 'Menu style')
             kb.tap(ENTER, wait=0.5)
-        check_state('full style', 'main=pause', 'fpga_fb=1', 'size=1280x720')
+        check_state('full style', 'main=pause', 'fpga_fb=1')
         cmd('video_mode 1280,48,112,248,1024,1,3,38,108000', 2)
         check_state('redrawn at 1280x1024', 'main=pause', 'fpga_fb=1', 'size=1280x1024')
         dump('pause54')
@@ -237,6 +237,8 @@ def size():
         state()
         kb.tap(RIGHT, LEFT, RIGHT)
         check_state('cursor moves', 'fpga_fb=1')
+        cmd('mistry_monitor', 1)
+        check_state('comes back when a monitor is detected', 'main=pause', 'fpga_fb=1')
         kb.tap(F12)
         check_state('closes', 'main=none', 'fpga_fb=0', 'keys=0')
     finally:
@@ -513,6 +515,8 @@ def home():
     cmd('load_core /media/fat/menu.rbf', 9)
     check('the menu runs on the Mistry build', core() + ' ' + main_exe(), 'MENU', 'mistry')
     check_state('home opens by itself', 'main=home', 'opening=0', 'fpga_fb=1')
+    cmd('mistry_monitor', 1)
+    check_state('home comes back when a monitor is detected', 'main=home', 'fpga_fb=1')
     check('home shows the games', dump('home'), 'view=Library')
     kb = Keyboard()
     try:

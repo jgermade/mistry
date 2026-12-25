@@ -193,6 +193,7 @@ static void request_screen()
 	if (!w || !h || !connected()) return;
 	sent_w = w;
 	sent_h = h;
+	mistry_fb_taken();
 	key_sent = now_ms();
 	if (screen == SCREEN_HOME) requested = say("home\t%d\t%d", w, h);
 	else requested = say("pause\t%s\t%d\t%d\t%s\t%s", user_io_get_core_name(), w, h, mistry_state_name(),
@@ -359,8 +360,14 @@ bool mistry_ui(uint32_t &key, bool idle)
 		{
 			int w, h;
 			mistry_fb_size(&w, &h);
-			// The video mode changed: a monitor was switched on, for example.
-			if (requested && !opening && (w != sent_w || h != sent_h)) request_screen();
+			// The video started again, maybe in another mode: a monitor was switched on, for example.
+			static bool redraw = false;
+			if (requested && mistry_fb_taken()) redraw = !osd_shown;
+			if (requested && !opening && (redraw || w != sent_w || h != sent_h))
+			{
+				redraw = false;
+				request_screen();
+			}
 			send_key(key);
 			return true;
 		}
@@ -379,6 +386,7 @@ void mistry_cmd(const char *cmd)
 	{
 		if (connected()) say("dump\t%s", cmd + 12);
 	}
+	else if (!strcmp(cmd, "mistry_monitor")) video_menu_bg(-1); // the last step when a monitor is detected
 	else if (!strcmp(cmd, "mistry_state"))
 	{
 		FILE *f = fopen("/tmp/mistry_state", "w");
