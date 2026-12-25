@@ -1,45 +1,63 @@
 //! What each screen looks like. Pure functions from state to scene nodes.
+//! The look follows the pause menu of nativemd.
 
 pub mod library;
 pub mod pause;
+pub mod search;
+pub mod web;
 
-pub const WHITE: u32 = 0xFFF4F4F0;
-pub const GREY: u32 = 0xFF9AA0A8;
-pub const ACCENT: u32 = 0xFFFFC83D;
-pub const INK: u32 = 0xFF14161C;
-pub const PANEL: u32 = 0xFF20242E;
+use crate::canvas::Rect;
+use crate::font::font;
+use crate::scene::Node;
 
-/// Text scale for a screen height: readable from the sofa at 1080p too.
-pub fn text_scale(height: i32) -> i32 {
-    if height >= 1000 {
-        3
-    } else {
-        2
-    }
+pub const WHITE: u32 = 0xFFF5F5FA;
+pub const GREY: u32 = 0xFF96A0B9;
+pub const YELLOW: u32 = 0xFFFFE65A;
+/// Behind the selected row, with INK on it.
+pub const BLUE: u32 = 0xFF9292FF;
+pub const INK: u32 = 0xFF10123C;
+/// Descriptions.
+pub const SOFT: u32 = 0xFF96C3F0;
+/// Empty pictures.
+pub const HOLE: u32 = 0xC8141622;
+pub const EDGE: u32 = 0xFF5A6078;
+
+/// Sizes of the text and the space around things, for a screen height.
+#[derive(Clone, Copy)]
+pub struct Metrics {
+    pub title: i32,
+    pub base: i32,
+    pub small: i32,
+    pub pad: i32,
+    pub row: i32,
 }
 
-pub fn clip_text(text: &str, max: i32) -> String {
-    let max = max.max(0) as usize;
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    text.chars().take(max.saturating_sub(2)).collect::<String>() + ".."
+pub fn metrics(h: i32) -> Metrics {
+    let (title, base, small) = if h >= 1000 { (48, 36, 27) } else { (36, 25, 19) };
+    Metrics { title, base, small, pad: base, row: font(base).line * 3 / 2 }
 }
 
-/// Breaks at spaces; words longer than a line are cut.
-pub fn wrap(text: &str, width: usize, lines: usize) -> Vec<String> {
-    let mut out = vec![String::new()];
-    for word in text.split_whitespace() {
-        let word: String = word.chars().take(width).collect();
-        let last = out.last_mut().unwrap();
-        if last.is_empty() {
-            *last = word;
-        } else if last.chars().count() + 1 + word.chars().count() <= width {
-            *last = format!("{last} {word}");
-        } else {
-            out.push(word);
-        }
+/// A frame of `t` pixels around `r`.
+pub fn frame(out: &mut Vec<Node>, r: Rect, t: i32, colour: u32) {
+    let o = r.grow(t);
+    out.push(Node::Fill(Rect::new(o.x, o.y, o.w, t), colour));
+    out.push(Node::Fill(Rect::new(o.x, o.y + o.h - t, o.w, t), colour));
+    out.push(Node::Fill(Rect::new(o.x, r.y, t, r.h), colour));
+    out.push(Node::Fill(Rect::new(r.x + r.w, r.y, t, r.h), colour));
+}
+
+/// The line of buttons at the bottom: their names in yellow, what they do in grey.
+pub fn hints(out: &mut Vec<Node>, w: i32, h: i32, list: &[(&str, &str)]) {
+    let m = metrics(h);
+    let f = font(m.small);
+    let (space, gap) = (f.width(" ") + 3, m.pad);
+    let total: i32 =
+        list.iter().map(|(b, t)| f.width(b) + space + f.width(t)).sum::<i32>() + gap * (list.len() as i32 - 1);
+    let (mut x, y) = ((w - total) / 2, h - m.pad - f.line);
+    for (button, text) in list {
+        out.push(Node::text(x, y, m.small, YELLOW, *button));
+        x += f.width(button) + space;
+        out.push(Node::text(x, y, m.small, GREY, *text));
+        x += f.width(text) + gap;
     }
-    out.truncate(lines);
-    out
 }

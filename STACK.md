@@ -5,15 +5,22 @@
 - `service/` — the Mistry service, Rust, target `armv7-unknown-linux-gnueabihf`, linked with
   `scripts/toolchain/mister-rust-linker` (glibc 2.31). Draws every screen; the main program only
   pauses, forwards input and switches the output. Protocol: `service/src/link.rs`.
+- `tools/fontgen/` — makes `service/assets/inter.bin` with `scripts/build-font.sh`, only when the font changes.
+- `web/` — the web ROM manager: `wasm-gaming/rom-manager` at `ROM_MANAGER_COMMIT` plus
+  `rom-manager.patch` (its "MiSTer mode"). `scripts/build-web.sh` builds `.build/web`, which goes to
+  `/media/fat/mistry/web`. The server is `service/src/web.rs`.
 - `tests/device_test.py` — runs on a MiSTer through `scripts/device-test.sh`, from the menu core. Needs
-  F-Zero, Goof Troop and Super Mario World in `games/SNES`, and something in `games/N64`.
+  F-Zero, Goof Troop and Super Mario World in `games/SNES`, Super Mario 64 in `games/N64`, and for `systems`
+  the games it names.
 
 ## Verification commands
 
 1. `scripts/build-main.sh`
 2. In `service/`: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`,
    `cargo build --release --target armv7-unknown-linux-gnueabihf`
-3. `scripts/device-test.sh HOST pause`, then `size`, then `home` (one at a time: they share the MiSTer)
+3. `scripts/build-web.sh`, when `web/` changes
+4. `scripts/device-test.sh HOST pause`, then `size`, `home`, `state-snes`,
+   `state-n64`, `systems` and `web` (one at a time: they share the MiSTer)
 
 To look at a screen without a MiSTer: `cargo run -- preview ROOT 1280x1024 out.png home|FRAME.png [KEY...]`,
 where `ROOT` is a folder laid out like the SD card.
@@ -21,5 +28,6 @@ where `ROOT` is a folder laid out like the SD card.
 ## Boundaries
 
 - Never move, rename or delete anything in `games/`, `saves/` or `savestates/`.
+- The web server is off until the player turns it on, needs a PIN, and can only add files to `games/`.
 - Never replace `/media/fat/MiSTer`. Back up `MiSTer.ini` before editing it.
 - Never load a core unless the MiSTer is in the menu: somebody may be playing.

@@ -3,9 +3,8 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::canvas::{Image, Rect};
+use crate::canvas::{mix, Image};
 use crate::library::Game;
-use crate::scene::Node;
 
 pub struct Grid {
     pub columns: usize,
@@ -18,12 +17,13 @@ pub struct Grid {
 
 impl Grid {
     pub fn new(w: i32, h: i32) -> Grid {
-        let (s, margin) = (text_scale(h), w / 24);
+        let m = metrics(h);
+        let margin = w / 24;
         let columns = if w * 10 / h >= 15 { 5 } else { 4 };
-        let top = margin + 8 * (s + 1) + 20 + 8 * s + 20 + 18;
-        let bottom = h - margin - 16 * s - 26;
+        let top = m.pad + font(m.title).line + m.pad / 2 + font(m.base).line + m.pad;
+        let bottom = h - m.pad - font(m.small).line - m.pad / 2 - font(m.base).line - m.pad / 2;
         let cell_w = (w - 2 * margin) / columns;
-        let rows = ((bottom - top) / (cell_w * 3 / 4 + 16)).max(1);
+        let rows = ((bottom - top) / (cell_w * 3 / 4 + 10)).max(1);
         Grid {
             columns: columns as usize,
             rows: rows as usize,
@@ -36,7 +36,7 @@ impl Grid {
 
     /// Space for a cover inside its cell.
     pub fn cover_size(&self) -> (i32, i32) {
-        (self.cell_w - 28, self.cell_h - 24)
+        (self.cell_w - 28, self.cell_h - 20)
     }
 
     /// First visible game when `selected` is.
@@ -47,71 +47,127 @@ impl Grid {
 
 pub struct Library<'a> {
     pub heading: &'a str,
-    pub tabs: &'a [String],
+    pub tabs: &'a [&'a str],
     pub tab: usize,
     pub on_tabs: bool,
     pub games: &'a [Game],
     pub selected: usize,
+    pub favourites: &'a [Game],
+    /// The games are of several systems.
+    pub mixed: bool,
+    /// Shown when there are no games.
+    pub empty: &'a str,
+    pub home: bool,
 }
 
-pub fn nodes(v: &Library, w: i32, h: i32, cover: impl Fn(&Game) -> Option<Arc<Image>>) -> Vec<Node> {
-    let (s, grid) = (text_scale(h), Grid::new(w, h));
-    let margin = grid.left;
-    let mut out = vec![Node::title(margin, margin, s + 1, WHITE, v.heading)];
-
-    // Tabs scroll so that the selected one is always visible.
-    let width = |t: &String| t.chars().count() as i32 * 8 * s + 28;
-    let end: i32 = v.tabs.iter().take(v.tab + 1).map(width).sum();
-    let mut x = margin - (end - (w - 2 * margin)).max(0);
-    let y = margin + 8 * (s + 1) + 20;
-    for (i, tab) in v.tabs.iter().enumerate() {
-        let (tab_w, on) = (width(tab), i == v.tab);
-        if x >= margin && x + tab_w <= w - margin {
-            let (back, ink) = match (on, v.on_tabs) {
-                (true, true) => (ACCENT, INK),
-                (true, false) => (GREY, INK),
-                _ => (PANEL, WHITE),
+/// Title, place and tabs: the top of the library and of the search.
+pub fn header(v: &Library, w: i32, h: i32) -> Vec<Node> {
+    let (m, margin) = (metrics(h), Grid::new(w, h).left);
+    let (base, small) = (font(m.base), font(m.small));
+    let mut out = vec![Node::text(margin, m.pad, m.title, WHITE, v.heading)];
+    if !v.games.is_empty() {
+        let place = format!("{} / {}", v.selected + 1, v.games.len());
+        let y = m.pad + (font(m.title).line - small.line) / 2;
+        out.push(Node::text(w - margin - small.width(&place), y, m.small, GREY, place));
+    }
+    // Tabs scroll so that the selected one is always visible, with some of the next.
+    let gap = m.pad * 3 / 2;
+    let widths: Vec<i32> = v.tabs.iter().map(|t| base.width(t) + gap).collect();
+    let space = w - 2 * margin;
+    let total: i32 = widths.iter().sum();
+    let end: i32 = widths.iter().take(v.tab + 2).sum();
+    let mut x = margin - (end - space).clamp(0, (total - gap - space).max(0));
+    let y = m.pad + font(m.title).line + m.pad / 2;
+    for (i, (tab, tab_w)) in v.tabs.iter().zip(widths).enumerate() {
+        if x >= margin && x + tab_w - gap <= w - margin {
+            let on = i == v.tab;
+            if on && v.on_tabs {
+                out.push(Node::Fill(Rect::new(x - m.pad / 2, y - 3, tab_w - gap + m.pad, base.line + 6), BLUE));
+            }
+            let colour = match (on, v.on_tabs) {
+                (true, true) => INK,
+                (true, false) => YELLOW,
+                _ => GREY,
             };
-            out.push(Node::Fill(Rect::new(x, y, tab_w - 6, 8 * s + 16), back));
-            out.push(Node::text(x + 11, y + 8, s, ink, tab.as_str()));
+            out.push(Node::text(x, y, m.base, colour, *tab));
         }
         x += tab_w;
     }
+    out
+}
+
+/// Stands for the cover of a game that has none.
+fn tile(out: &mut Vec<Node>, game: &Game, r: Rect, m: &Metrics, mixed: bool) {
+    let small = font(m.small);
+    let colour = game.system.colour;
+    let band = if mixed { small.line + 6 } else { 6 };
+    out.push(Node::Fill(r, colour));
+    out.push(Node::Fill(Rect::new(r.x, r.y + r.h - band, r.w, band), mix(colour, 0, 110)));
+    if mixed {
+        let name = small.fit(game.system.name, r.w - 12);
+        out.push(Node::centred(r.x + r.w / 2, r.y + r.h - band + 3, m.small, WHITE, name));
+    }
+    let lines = small.wrap(game.short_title(), r.w - 20, ((r.h - band) / small.line).clamp(1, 4) as usize);
+    let top = r.y + (r.h - band - lines.len() as i32 * small.line) / 2;
+    for (l, line) in lines.into_iter().enumerate() {
+        out.push(Node::centred(r.x + r.w / 2, top + l as i32 * small.line, m.small, WHITE, line));
+    }
+}
+
+/// A star, drawn with rows of pixels because the font has none.
+pub fn star(out: &mut Vec<Node>, x: i32, y: i32, scale: i32, colour: u32) {
+    const ROWS: [(i32, i32); 9] = [(4, 1), (4, 1), (3, 3), (0, 9), (1, 7), (2, 5), (2, 5), (1, 7), (1, 2)];
+    for (i, (from, width)) in ROWS.into_iter().enumerate() {
+        out.push(Node::Fill(Rect::new(x + from * scale, y + i as i32 * scale, width * scale, scale), colour));
+    }
+    out.push(Node::Fill(Rect::new(x + 6 * scale, y + 8 * scale, 2 * scale, scale), colour));
+}
+
+pub fn nodes(v: &Library, w: i32, h: i32, cover: impl Fn(&Game) -> Option<Arc<Image>>) -> Vec<Node> {
+    let (m, grid) = (metrics(h), Grid::new(w, h));
+    let (base, small) = (font(m.base), font(m.small));
+    let margin = grid.left;
+    let mut out = header(v, w, h);
 
     let (cw, ch) = grid.cover_size();
     let first = grid.first(v.selected);
     for (i, game) in v.games.iter().enumerate().skip(first).take(grid.columns * grid.rows) {
         let (col, row) = ((i - first) % grid.columns, (i - first) / grid.columns);
         let x = grid.left + col as i32 * grid.cell_w + 14;
-        let y = grid.top + row as i32 * grid.cell_h + 12;
+        let y = grid.top + row as i32 * grid.cell_h + 10;
         let on = i == v.selected && !v.on_tabs;
         let image = cover(game);
-        let (iw, ih) = image.as_ref().map_or((cw, cw * 7 / 10), |i| (i.w, i.h));
-        let r = Rect::new(x + (cw - iw) / 2, y + (ch - ih.min(ch)) / 2, iw, ih.min(ch));
-        if on {
-            out.push(Node::Fill(r.grow(8), ACCENT));
-        }
+        let (iw, ih) = image.as_ref().map_or((cw, (cw * 9 / 10).min(ch)), |i| (i.w, i.h.min(ch)));
+        let r = Rect::new(x + (cw - iw) / 2, y + (ch - ih) / 2, iw, ih);
         match image {
             Some(image) => out.push(Node::Picture { x: r.x, y: r.y, image }),
             None => {
-                out.push(Node::Fill(r, PANEL));
-                out.push(Node::Fill(Rect::new(r.x, r.y, r.w, 8), if on { INK } else { GREY }));
-                for (l, line) in wrap(game.short_title(), ((r.w - 20) / 16) as usize, 5).into_iter().enumerate() {
-                    out.push(Node::text(r.x + 10, r.y + 20 + l as i32 * 22, 2, WHITE, line));
+                tile(&mut out, game, r, &m, v.mixed);
+                if !on {
+                    frame(&mut out, r, 1, EDGE);
                 }
             }
         }
+        if on {
+            frame(&mut out, r, 5, YELLOW);
+        }
+        if v.favourites.contains(game) {
+            let scale = if h >= 1000 { 3 } else { 2 };
+            let size = 9 * scale + 10;
+            out.push(Node::Fill(Rect::new(r.x + r.w - size, r.y, size, size), HOLE));
+            star(&mut out, r.x + r.w - size + 5, r.y + 5, scale, YELLOW);
+        }
     }
 
-    let name = v.games.get(v.selected).map_or("NO GAMES FOUND", |g| g.title.as_str());
-    let bottom = h - margin - 8 * s;
-    out.push(Node::title(margin, bottom - 8 * s - 10, s, WHITE, clip_text(name, (w - 2 * margin) / (8 * s))));
-    out.push(Node::title(
-        margin,
-        bottom,
-        s,
-        GREY,
-        if v.on_tabs { "A GAMES   LEFT/RIGHT SYSTEM" } else { "A PLAY   B BACK" },
-    ));
+    let name = v.games.get(v.selected).map_or(v.empty, |g| g.title.as_str());
+    let y = h - m.pad - small.line - m.pad / 2 - base.line;
+    out.push(Node::centred(w / 2, y, m.base, WHITE, base.fit(name, w - 2 * margin)));
+    let menu = ("MENU", if v.home { "classic menu" } else { "continue" });
+    if v.on_tabs {
+        hints(&mut out, w, h, &[("A", "games"), ("LEFT / RIGHT", "system"), menu]);
+    } else {
+        let back = ("B", if v.home { "systems" } else { "back" });
+        hints(&mut out, w, h, &[("A", "play"), back, ("X", "favourite"), ("L / R", "system"), menu]);
+    }
     out
 }

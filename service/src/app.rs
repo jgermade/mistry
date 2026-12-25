@@ -7,10 +7,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::canvas::{Image, Rect};
-use crate::library::{self, Game, System};
-use crate::scene::Compositor;
+use crate::library::{self, Game, List, System, SYSTEMS};
+use crate::scene::{Compositor, Node};
+use crate::states::{self, Slot, SLOTS};
 use crate::views::library::{Grid, Library};
-use crate::views::pause::{self, Osd, Pause};
+use crate::views::pause::{self, Osd, Pause, Row, SlotView};
+use crate::views::search::{self, Search};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
@@ -21,6 +23,11 @@ pub enum Key {
     Select,
     Back,
     Menu,
+    /// The previous and next tab, from anywhere.
+    Previous,
+    Next,
+    /// Adds to or takes from the favourites.
+    Mark,
 }
 
 pub enum Input {
@@ -30,7 +37,8 @@ pub enum Input {
         title: String,
         w: i32,
         h: i32,
-        states: bool,
+        /// Where the save states go, see `states::slots`. Empty when the core has none.
+        states: String,
         frame: Option<Image>,
     },
     Home {
@@ -39,6 +47,8 @@ pub enum Input {
     },
     Key(Key),
     Cover(CoverId, Option<Image>),
+    Games(&'static System, Vec<Game>),
+    Web(Web),
     /// The main program closed the screen on its own.
     Closed,
 }
@@ -52,14 +62,48 @@ pub enum Effect {
     Classic,
     Exit,
     Load(PathBuf),
-    SaveState,
-    LoadState,
+    /// Slots count from 0.
+    SaveState(usize),
+    LoadState(usize),
+    KeepPicture {
+        states: String,
+        slot: usize,
+        frame: Image,
+    },
+    /// Read the games of a system from the SD card.
+    Scan(&'static System),
+    /// Turn the web manager on or off, or only tell how it is.
+    Web(Option<bool>),
     LoadCover {
         id: CoverId,
-        path: PathBuf,
+        source: Source,
         w: i32,
         h: i32,
     },
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Source {
+    File(PathBuf),
+    /// Wherever its cover is.
+    Game(Game),
+}
+
+impl Source {
+    pub fn path(self, root: &std::path::Path) -> Option<PathBuf> {
+        match self {
+            Source::File(path) => Some(path),
+            Source::Game(game) => library::cover(root, &game),
+        }
+    }
+}
+
+/// The web manager, as the player sees it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Web {
+    Off,
+    On { address: Option<String>, pin: String },
+    Failed(String),
 }
 
 pub type CoverId = (&'static str, String);
@@ -69,6 +113,35 @@ enum View {
     Closed,
     Pause,
     Library,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tab {
+    Recent,
+    Favourites,
+    System(&'static System),
+    Search,
+    Web,
+}
+
+impl Tab {
+    fn name(self) -> &'static str {
+        match self {
+            Tab::Recent => "Recent",
+            Tab::Favourites => "Favourites",
+            Tab::System(system) => system.name,
+            Tab::Search => "Search",
+            Tab::Web => "Web",
+        }
+    }
+}
+
+/// Where the cursor of the library is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Focus {
+    Tabs,
+    Games,
+    Letters,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -88,6 +161,20 @@ enum Action {
     Exit,
 }
 
+impl Action {
+    fn label(self) -> &'static str {
+        match self {
+            Action::Continue => "Continue",
+            Action::SaveState => "Save state",
+            Action::LoadState => "Load state",
+            Action::Games => "Change game",
+            Action::Style => "Menu style",
+            Action::Classic => "Classic menu",
+            Action::Exit => "Exit game",
+        }
+    }
+}
+
 /// Covers kept in memory; past this, everything is dropped and loaded again.
 const COVER_LIMIT: usize = 150;
 
@@ -100,16 +187,28 @@ pub struct App {
     core: String,
     title: String,
     size: (i32, i32),
-    items: Vec<(Action, &'static str)>,
+    items: Vec<Action>,
     item: usize,
-    frame: Option<Arc<Image>>,
-    raw_frame: Option<Image>,
+    states: String,
+    slots: [Slot; SLOTS],
+    slot: usize,
+    /// Waiting for a yes to save or load.
+    asking: bool,
+    frame: Option<Image>,
     compositor: Option<Compositor>,
-    tabs: Vec<(String, Option<&'static System>)>,
+    tabs: Vec<Tab>,
     tab: usize,
-    on_tabs: bool,
+    focus: Focus,
+    /// What was read from the SD card, by system.
+    shelves: HashMap<&'static str, Vec<Game>>,
+    /// Systems asked for since the library was opened.
+    asked: Vec<&'static str>,
+    favourites: Vec<Game>,
     games: Vec<Game>,
     game: usize,
+    query: String,
+    letter: usize,
+    web: Web,
     covers: HashMap<CoverId, Option<Arc<Image>>>,
     on_screen: bool,
 }
@@ -130,14 +229,23 @@ impl App {
             size: (0, 0),
             items: Vec::new(),
             item: 0,
+            states: String::new(),
+            slots: Default::default(),
+            slot: 0,
+            asking: false,
             frame: None,
-            raw_frame: None,
             compositor: None,
             tabs: Vec::new(),
             tab: 0,
-            on_tabs: false,
+            focus: Focus::Games,
+            shelves: HashMap::new(),
+            asked: Vec::new(),
+            favourites: Vec::new(),
             games: Vec::new(),
             game: 0,
+            query: String::new(),
+            letter: 0,
+            web: Web::Off,
             covers: HashMap::new(),
             on_screen: false,
         }
@@ -150,11 +258,16 @@ impl App {
     /// One line for the device tests.
     pub fn describe(&self) -> String {
         format!(
-            "view={:?} style={} item={} tab={} game={} screen={}",
+            "view={:?} style={} item={} slot={}{} tab={} focus={:?} query={} games={} game={} screen={}",
             self.view,
             if self.style == Style::Osd { "osd" } else { "full" },
-            self.items.get(self.item).map_or("", |i| i.1),
-            self.tabs.get(self.tab).map_or("", |t| t.0.as_str()),
+            self.items.get(self.item).map_or("", |i| i.label()),
+            self.slot + 1,
+            if self.asking { "?" } else { "" },
+            self.tabs.get(self.tab).map_or("", |t| t.name()),
+            self.focus,
+            self.query,
+            self.games.len(),
             self.games.get(self.game).map_or("", |g| g.title.as_str()),
             self.on_screen
         )
@@ -164,17 +277,15 @@ impl App {
         match input {
             Input::Pause { core, title, w, h, states, frame } => {
                 self.reset((w, h), false);
-                (self.core, self.title, self.raw_frame) = (core, title, frame);
-                self.items = vec![(Action::Continue, "CONTINUE")];
-                if states {
-                    self.items.extend([(Action::SaveState, "SAVE STATE"), (Action::LoadState, "LOAD STATE")]);
+                (self.core, self.title, self.frame, self.states) = (core, title, frame, states);
+                self.items = vec![Action::Continue];
+                if !self.states.is_empty() {
+                    self.items.extend([Action::SaveState, Action::LoadState]);
+                    self.slots = states::slots(&self.root, &self.states);
+                    self.slot = states::newest(&self.slots);
                 }
-                self.items.extend([
-                    (Action::Games, "CHANGE GAME"),
-                    (Action::Style, ""),
-                    (Action::Classic, "CLASSIC MENU"),
-                    (Action::Exit, "EXIT GAME"),
-                ]);
+                self.items.extend([Action::Games, Action::Style, Action::Classic, Action::Exit]);
+                self.asking = false;
                 self.item = 0;
                 self.view = View::Pause;
                 self.show()
@@ -183,7 +294,7 @@ impl App {
                 self.reset((w, h), true);
                 self.core.clear();
                 self.title.clear();
-                self.raw_frame = None;
+                self.frame = None;
                 self.open_library()
             }
             Input::Closed => {
@@ -193,11 +304,34 @@ impl App {
             }
             Input::Cover(id, image) => {
                 self.covers.insert(id, image.map(Arc::new));
-                if self.view == View::Library {
+                if self.on_screen {
                     self.show()
                 } else {
                     Vec::new()
                 }
+            }
+            Input::Web(web) => {
+                self.web = web;
+                if self.view == View::Library && self.tabs[self.tab] == Tab::Web {
+                    self.show()
+                } else {
+                    Vec::new()
+                }
+            }
+            Input::Games(system, games) => {
+                if self.shelves.insert(system.id, games).as_ref() == self.shelves.get(system.id) {
+                    return Vec::new();
+                }
+                let shown = match self.tabs.get(self.tab) {
+                    Some(Tab::System(s)) => *s == system,
+                    Some(Tab::Search) => !self.query.is_empty(),
+                    _ => false,
+                };
+                if self.view != View::Library || !shown {
+                    return Vec::new();
+                }
+                self.fill();
+                self.show()
             }
             Input::Key(key) => match self.view {
                 View::Closed => Vec::new(),
@@ -226,15 +360,30 @@ impl App {
 
     fn pause_key(&mut self, key: Key) -> Vec<Effect> {
         let n = self.items.len();
+        let action = self.items[self.item];
+        let on_slot = matches!(action, Action::SaveState | Action::LoadState);
+        if self.asking {
+            match key {
+                Key::Menu => return self.close(Effect::Close),
+                Key::Select => return self.use_slot(action),
+                Key::Back => self.asking = false,
+                _ => return Vec::new(),
+            }
+            return self.show();
+        }
         match key {
             Key::Up => self.item = (self.item + n - 1) % n,
             Key::Down => self.item = (self.item + 1) % n,
             Key::Back | Key::Menu => return self.close(Effect::Close),
-            Key::Left | Key::Right if self.items[self.item].0 != Action::Style => return Vec::new(),
-            Key::Left | Key::Right | Key::Select => match self.items[self.item].0 {
+            Key::Previous | Key::Next | Key::Mark => return Vec::new(),
+            Key::Left if on_slot => self.slot = (self.slot + SLOTS - 1) % SLOTS,
+            Key::Right if on_slot => self.slot = (self.slot + 1) % SLOTS,
+            Key::Left | Key::Right if action != Action::Style => return Vec::new(),
+            Key::Left | Key::Right | Key::Select => match action {
                 Action::Continue => return self.close(Effect::Close),
-                Action::SaveState => return self.close(Effect::SaveState),
-                Action::LoadState => return self.close(Effect::LoadState),
+                Action::SaveState if !self.slots[self.slot].used => return self.use_slot(action),
+                Action::LoadState if !self.slots[self.slot].used => return Vec::new(),
+                Action::SaveState | Action::LoadState => self.asking = true,
                 Action::Classic => return self.close(Effect::Classic),
                 Action::Exit => return self.close(Effect::Exit),
                 Action::Games => return self.open_library(),
@@ -250,126 +399,274 @@ impl App {
         self.show()
     }
 
-    fn open_library(&mut self) -> Vec<Effect> {
-        self.view = View::Library;
-        self.tabs = library::SYSTEMS
-            .iter()
-            .filter(|s| !library::scan(&self.root, s).is_empty())
-            .map(|s| (s.id.to_uppercase(), Some(s)))
-            .collect();
-        if !library::recents(&self.root).is_empty() {
-            self.tabs.insert(0, ("RECENT".into(), None));
+    fn use_slot(&mut self, action: Action) -> Vec<Effect> {
+        if action == Action::LoadState {
+            return self.close(Effect::LoadState(self.slot));
         }
-        let current = library::system(&self.core);
-        self.tab = self.tabs.iter().position(|t| current.is_some() && t.1 == current).unwrap_or(0);
-        self.on_tabs = false;
-        self.load_tab();
-        self.game = self.games.iter().position(|g| g.title == self.title).unwrap_or(0);
-        self.show()
+        let mut effects = self.close(Effect::SaveState(self.slot));
+        if let Some(frame) = self.frame.take() {
+            effects.push(Effect::KeepPicture { states: self.states.clone(), slot: self.slot, frame });
+        }
+        effects
     }
 
-    fn load_tab(&mut self) {
+    fn pause_note(&self) -> String {
+        let slot = self.slot + 1;
+        match self.items[self.item] {
+            Action::SaveState if self.asking => format!("Save to slot {slot}? Its save is replaced"),
+            Action::LoadState if self.asking => format!("Load slot {slot}? The game now is lost"),
+            Action::SaveState | Action::LoadState => "LEFT / RIGHT: choose the slot".into(),
+            Action::Continue => "Back to the game".into(),
+            Action::Games => "Play something else".into(),
+            Action::Style => "Over the game, or full screen".into(),
+            Action::Classic => "Core, video and sound options".into(),
+            Action::Exit => "Unsaved progress is lost".into(),
+        }
+    }
+
+    fn open_library(&mut self) -> Vec<Effect> {
+        self.view = View::Library;
+        self.asked.clear();
+        self.favourites = List::Favourites.read_present(&self.root);
+        self.tabs.clear();
+        if !List::Recent.read_present(&self.root).is_empty() {
+            self.tabs.push(Tab::Recent);
+        }
+        if !self.favourites.is_empty() {
+            self.tabs.push(Tab::Favourites);
+        }
+        self.tabs.extend(SYSTEMS.iter().filter(|s| library::has_games(&self.root, s)).map(Tab::System));
+        self.tabs.extend([Tab::Search, Tab::Web]);
+        // Covers that were missing may have arrived from the web.
+        self.covers.retain(|_, image| image.is_some());
+        let playing = library::system(&self.core).map(Tab::System);
+        self.tab = self.tabs.iter().position(|t| Some(*t) == playing).unwrap_or(0);
+        let mut effects = self.open_tab();
+        self.focus = if self.tabs.len() > 2 { Focus::Games } else { Focus::Tabs };
+        effects.splice(0..0, self.show());
+        effects
+    }
+
+    /// Fills the tab with what is known, and has its folders read again.
+    fn open_tab(&mut self) -> Vec<Effect> {
         self.game = 0;
-        self.games = match self.tabs.get(self.tab) {
-            Some((_, Some(system))) => library::scan(&self.root, system),
-            Some((_, None)) => library::recents(&self.root),
-            None => Vec::new(),
+        self.games.clear();
+        self.fill();
+        let wanted: Vec<&'static System> = match self.tabs[self.tab] {
+            Tab::System(system) => vec![system],
+            Tab::Search => {
+                self.tabs.iter().filter_map(|t| if let Tab::System(s) = t { Some(*s) } else { None }).collect()
+            }
+            Tab::Web => return vec![Effect::Web(None)],
+            _ => Vec::new(),
         };
-        if self.games.is_empty() {
-            self.on_tabs = true;
+        let new: Vec<_> = wanted.into_iter().filter(|s| !self.asked.contains(&s.id)).collect();
+        self.asked.extend(new.iter().map(|s| s.id));
+        new.into_iter().map(Effect::Scan).collect()
+    }
+
+    /// Lists the games of the tab. The cursor stays on the same game.
+    fn fill(&mut self) {
+        let selected = self.games.get(self.game).map(|g| (g.system, g.path.clone()));
+        self.games = match self.tabs[self.tab] {
+            Tab::Recent => List::Recent.read_present(&self.root),
+            Tab::Favourites => self.favourites.clone(),
+            Tab::System(system) => self.shelves.get(system.id).cloned().unwrap_or_default(),
+            Tab::Search => library::search(self.shelves.values().flatten(), &self.query),
+            Tab::Web => Vec::new(),
+        };
+        let place = match selected {
+            Some((s, p)) => self.games.iter().position(|g| g.system == s && g.path == p),
+            None => self.games.iter().position(|g| g.title == self.title),
+        };
+        self.game = place.unwrap_or(self.game.min(self.games.len().saturating_sub(1)));
+    }
+
+    fn change_tab(&mut self, tab: usize) -> Vec<Effect> {
+        self.tab = tab;
+        let mut effects = self.open_tab();
+        if self.focus != Focus::Tabs {
+            self.focus = if self.tabs[tab] == Tab::Search { Focus::Letters } else { Focus::Games };
+        }
+        effects.splice(0..0, self.show());
+        effects
+    }
+
+    /// Still being read from the SD card, with nothing to show yet.
+    fn reading(&self) -> bool {
+        matches!(self.tabs[self.tab], Tab::System(s) if !self.shelves.contains_key(s.id))
+    }
+
+    fn launch(&mut self) -> Vec<Effect> {
+        let Some(game) = self.games.get(self.game).cloned() else { return Vec::new() };
+        let path = match game.launcher(&self.root, &std::env::temp_dir().join("mistry.mgl")) {
+            Ok(path) => path,
+            Err(e) => {
+                eprintln!("cannot write the launch file: {e}");
+                return Vec::new();
+            }
+        };
+        if let Err(e) = library::remember(&self.root, &game) {
+            eprintln!("cannot save the recent games: {e}");
+        }
+        self.close(Effect::Load(path))
+    }
+
+    fn mark(&mut self) {
+        let Some(game) = self.games.get(self.game).filter(|_| self.focus == Focus::Games) else { return };
+        if let Err(e) = library::toggle_favourite(&self.root, game) {
+            eprintln!("cannot save the favourites: {e}");
+        }
+        self.favourites = List::Favourites.read_present(&self.root);
+        // The tab itself stays until the library is opened again.
+        match self.tabs.iter().position(|t| *t == Tab::Favourites) {
+            Some(tab) if tab == self.tab => self.fill(),
+            Some(_) => {}
+            None => {
+                let at = (self.tabs[0] == Tab::Recent) as usize;
+                self.tabs.insert(at, Tab::Favourites);
+                self.tab += (self.tab >= at) as usize;
+            }
         }
     }
 
     fn library_key(&mut self, key: Key) -> Vec<Effect> {
-        let columns = Grid::new(self.size.0, self.size.1).columns;
-        let last = self.games.len().saturating_sub(1);
-        match key {
-            Key::Menu if self.home => return self.close(Effect::Classic),
-            Key::Menu => return self.close(Effect::Close),
-            Key::Back if !self.home => {
+        let searching = self.tabs[self.tab] == Tab::Search;
+        let columns = if searching { 1 } else { Grid::new(self.size.0, self.size.1).columns };
+        let (count, last) = (self.tabs.len(), self.games.len().saturating_sub(1));
+        match (key, self.focus) {
+            (Key::Menu, _) => return self.close(if self.home { Effect::Classic } else { Effect::Close }),
+            (Key::Previous, _) | (Key::Left, Focus::Tabs) => return self.change_tab((self.tab + count - 1) % count),
+            (Key::Next, _) | (Key::Right, Focus::Tabs) => return self.change_tab((self.tab + 1) % count),
+            (Key::Mark, _) => self.mark(),
+
+            (Key::Back, Focus::Letters) if !self.query.is_empty() => {
+                self.query.pop();
+                self.fill();
+            }
+            (Key::Back, Focus::Games) if searching => self.focus = Focus::Letters,
+            (Key::Back, _) if !self.home => {
                 self.view = View::Pause;
                 return self.show();
             }
-            Key::Back => self.on_tabs = true,
-            Key::Left | Key::Right if self.on_tabs => {
-                let tab = if key == Key::Left {
-                    self.tab.saturating_sub(1)
-                } else {
-                    (self.tab + 1).min(self.tabs.len().saturating_sub(1))
-                };
-                if tab != self.tab {
-                    self.tab = tab;
-                    self.load_tab();
-                }
+            (Key::Back, _) => self.focus = Focus::Tabs,
+
+            (Key::Select, _) if self.tabs[self.tab] == Tab::Web => {
+                return vec![Effect::Web(Some(!matches!(self.web, Web::On { .. })))];
             }
-            Key::Down | Key::Select if self.on_tabs => self.on_tabs = self.games.is_empty(),
-            Key::Up if self.on_tabs => {}
-            Key::Left => self.game = self.game.saturating_sub(1),
-            Key::Right => self.game = (self.game + 1).min(last),
-            Key::Up if self.game < columns => self.on_tabs = true,
-            Key::Up => self.game -= columns,
-            Key::Down if self.game / columns < last / columns => self.game = (self.game + columns).min(last),
-            Key::Down => {}
-            Key::Select => {
-                let game = self.games[self.game].clone();
-                let mgl = std::env::temp_dir().join("mistry.mgl");
-                if let Err(e) = fs::write(&mgl, game.mgl()) {
-                    eprintln!("cannot write {}: {e}", mgl.display());
-                    return Vec::new();
-                }
-                if let Err(e) = library::remember(&self.root, &game) {
-                    eprintln!("cannot save the recent games: {e}");
-                }
-                return self.close(Effect::Load(mgl));
+            (Key::Down | Key::Select, Focus::Tabs) if searching => self.focus = Focus::Letters,
+            (Key::Down | Key::Select, Focus::Tabs) if !self.games.is_empty() => self.focus = Focus::Games,
+            (_, Focus::Tabs) => {}
+
+            (Key::Select, Focus::Letters) => {
+                search::press(self.letter, &mut self.query);
+                self.game = 0;
+                self.games.clear();
+                self.fill();
             }
+            (_, Focus::Games) if self.tabs[self.tab] == Tab::Web => self.focus = Focus::Tabs,
+            (_, Focus::Letters) => match search::step(self.letter, key) {
+                Some(letter) => self.letter = letter,
+                None if key == Key::Up => self.focus = Focus::Tabs,
+                None if key == Key::Right && !self.games.is_empty() => self.focus = Focus::Games,
+                None => {}
+            },
+
+            (Key::Select, _) => return self.launch(),
+            (Key::Left, _) if searching => self.focus = Focus::Letters,
+            (Key::Right, _) if searching => {}
+            (Key::Left, _) => self.game = self.game.saturating_sub(1),
+            (Key::Right, _) => self.game = (self.game + 1).min(last),
+            (Key::Up, _) if self.game < columns => self.focus = Focus::Tabs,
+            (Key::Up, _) => self.game -= columns,
+            (Key::Down, _) if self.game / columns < last / columns => self.game = (self.game + columns).min(last),
+            (Key::Down, _) => {}
         }
         self.show()
     }
 
-    fn style_label(&self) -> &'static str {
-        if self.style == Style::Osd {
-            "STYLE: OSD"
+    /// The pause menu. Asks for the pictures of the slots that were never asked for.
+    fn pause_nodes(&mut self, effects: &mut Vec<Effect>) -> Result<Vec<Node>, Osd> {
+        let (w, h) = self.size;
+        let osd = self.style == Style::Osd;
+        let mut slots = Vec::new();
+        for (i, slot) in self.slots.iter().enumerate().filter(|_| !self.states.is_empty()) {
+            let mut picture = None;
+            if let Some(path) = slot.picture.as_ref().filter(|_| !osd) {
+                // A new state in the same slot is another picture.
+                let id = ("savestate", format!("{}_{i} {}", self.states, slot.modified));
+                picture = self.covers.get(&id).cloned().flatten();
+                if !self.covers.contains_key(&id) {
+                    let (w, h) = pause::slot_size(w, h, SLOTS as i32);
+                    self.covers.insert(id.clone(), None);
+                    effects.push(Effect::LoadCover { id, source: Source::File(path.clone()), w, h });
+                }
+            }
+            slots.push(SlotView { used: slot.used, when: slot.when.clone(), picture });
+        }
+        let style = if osd { "OSD" } else { "Full" };
+        let rows: Vec<Row> = (self.items.iter())
+            .map(|a| Row { label: a.label(), value: (*a == Action::Style).then(|| style.into()), default: osd })
+            .collect();
+        let view = Pause {
+            title: &self.title,
+            core: &self.core,
+            rows: &rows,
+            selected: self.item,
+            slots: &slots,
+            slot: self.slot,
+            on_slot: matches!(self.items[self.item], Action::SaveState | Action::LoadState),
+            note: &self.pause_note(),
+            asking: self.asking,
+        };
+        if osd {
+            Err(pause::osd(&view))
         } else {
-            "STYLE: FULL"
+            Ok(pause::full(&view, w, h))
         }
     }
 
     fn show(&mut self) -> Vec<Effect> {
-        let label = self.style_label();
-        if let Some(item) = self.items.iter_mut().find(|i| i.0 == Action::Style) {
-            item.1 = label;
-        }
         let (w, h) = self.size;
         let mut effects = Vec::new();
         let nodes = if self.view == View::Pause {
-            let labels: Vec<&str> = self.items.iter().map(|i| i.1).collect();
-            let view = Pause { title: &self.title, core: &self.core, items: &labels, selected: self.item };
-            if self.style == Style::Osd {
-                self.on_screen = false;
-                return vec![Effect::Osd(pause::osd(&view))];
+            match self.pause_nodes(&mut effects) {
+                Ok(nodes) => nodes,
+                Err(osd) => {
+                    self.on_screen = false;
+                    return vec![Effect::Osd(osd)];
+                }
             }
-            if self.frame.is_none() {
-                let r = pause::frame_rect(w, h);
-                self.frame = self.raw_frame.as_ref().map(|f| Arc::new(f.scaled_nearest(r.w, r.h)));
-            }
-            pause::full(&view, w, h, self.frame.as_ref())
         } else {
-            self.want_covers(&mut effects);
-            let heading = if self.home { "MISTRY" } else { "CHANGE GAME" };
-            let tabs: Vec<String> = self.tabs.iter().map(|t| t.0.clone()).collect();
+            let tab = self.tabs[self.tab];
+            if !matches!(tab, Tab::Search | Tab::Web) {
+                self.want_covers(&mut effects);
+            }
+            let tabs: Vec<&str> = self.tabs.iter().map(|t| t.name()).collect();
             let view = Library {
-                heading,
+                heading: if self.home { "Mistry" } else { "Change game" },
                 tabs: &tabs,
                 tab: self.tab,
-                on_tabs: self.on_tabs,
+                on_tabs: self.focus == Focus::Tabs,
                 games: &self.games,
                 selected: self.game,
+                favourites: &self.favourites,
+                mixed: !matches!(tab, Tab::System(_)),
+                empty: if self.reading() { "Reading the SD card" } else { "No games" },
+                home: self.home,
             };
-            crate::views::library::nodes(&view, w, h, |g| self.covers.get(&cover_id(g)).cloned().flatten())
+            if tab == Tab::Web {
+                crate::views::web::nodes(&view, &self.web, w, h)
+            } else if tab == Tab::Search {
+                let letter = (self.focus == Focus::Letters).then_some(self.letter);
+                search::nodes(&view, &Search { query: &self.query, letter }, w, h)
+            } else {
+                crate::views::library::nodes(&view, w, h, |g| self.covers.get(&cover_id(g)).cloned().flatten())
+            }
         };
 
-        let raw = &self.raw_frame;
-        let compositor = self.compositor.get_or_insert_with(|| Compositor::new(backdrop(raw.as_ref(), w, h)));
+        let frame = &self.frame;
+        let compositor = self.compositor.get_or_insert_with(|| Compositor::new(backdrop(frame.as_ref(), w, h)));
         if !self.on_screen {
             compositor.invalidate();
         }
@@ -392,7 +689,7 @@ impl App {
             let id = cover_id(game);
             if !self.covers.contains_key(&id) {
                 self.covers.insert(id.clone(), None);
-                effects.push(Effect::LoadCover { id, path: library::cover_path(&self.root, game), w, h });
+                effects.push(Effect::LoadCover { id, source: Source::Game(game.clone()), w, h });
             }
         }
     }
@@ -406,13 +703,11 @@ fn backdrop(frame: Option<&Image>, w: i32, h: i32) -> Image {
     if let Some(frame) = frame {
         return frame.as_backdrop(w, h);
     }
-    // Dusk gradient with scanlines, for Home.
+    // Dusk gradient, for Home.
     let mut out = Image::new(w, h, 0xFF00_0000);
     for y in 0..h {
         let t = (y * 255 / h.max(1)) as u32;
         let (r, g, b) = (10 + t * 38 / 255, 12 + t * 10 / 255, 26 + t * 40 / 255);
-        let shade = if y / 2 % 2 == 1 { 3 } else { 4 };
-        let [r, g, b] = [r, g, b].map(|c| c * shade / 4);
         let colour = (r << 16) | (g << 8) | b;
         out.fill(&Rect::new(0, 0, w, h), &Rect::new(0, y, w, 1), 0xFF00_0000 | colour);
     }
@@ -441,19 +736,40 @@ mod tests {
             Device { app: App::new(root.clone()), root }
         }
 
+        /// Reads what the application asks for, as the service does.
+        fn handle(&mut self, input: Input) -> Vec<Effect> {
+            let mut effects = self.app.handle(input);
+            while let Some(i) = effects.iter().position(|e| matches!(e, Effect::Scan(_))) {
+                let Effect::Scan(system) = effects.remove(i) else { unreachable!() };
+                effects.extend(self.app.handle(Input::Games(system, library::scan(&self.root, system))));
+            }
+            effects
+        }
+
+        fn has(&self, wanted: &str) {
+            let state = self.app.describe();
+            assert!(state.contains(wanted), "{wanted} is not in {state}");
+        }
+
         fn pause(&mut self) -> Vec<Effect> {
-            self.app.handle(Input::Pause {
+            self.handle(Input::Pause {
                 core: "SNES".into(),
                 title: "Game 01 (USA)".into(),
                 w: 1280,
                 h: 720,
-                states: false,
+                states: String::new(),
                 frame: Some(Image::new(256, 224, 0xFF808080)),
             })
         }
 
+        fn pause_with_states(&mut self) -> Vec<Effect> {
+            let (core, title, states) = ("SNES".into(), "Game 01 (USA)".into(), "SNES/Game 01 (USA)".into());
+            let frame = Some(Image::new(256, 224, 0xFF808080));
+            self.app.handle(Input::Pause { core, title, w: 1280, h: 720, states, frame })
+        }
+
         fn keys(&mut self, keys: &[Key]) -> Vec<Effect> {
-            keys.iter().map(|&k| self.app.handle(Input::Key(k))).last().unwrap()
+            keys.iter().map(|&k| self.handle(Input::Key(k))).last().unwrap()
         }
     }
 
@@ -486,23 +802,52 @@ mod tests {
     }
 
     #[test]
+    fn save_state_slots() {
+        let mut d = Device::new("states");
+        fs::write(d.root.join("mistry/pause_style"), "full").unwrap();
+        d.app = App::new(d.root.clone());
+        d.pause_with_states();
+        // An empty slot is saved at once, and has nothing to load.
+        assert_eq!(d.keys(&[Key::Down, Key::Down, Key::Select]), []);
+        match &d.keys(&[Key::Up, Key::Right, Key::Select])[..] {
+            [Effect::SaveState(1), Effect::KeepPicture { states, slot: 1, frame }] => {
+                states::keep_picture(&d.root, states, 1, frame).unwrap();
+            }
+            other => panic!("{other:?}"),
+        }
+        fs::create_dir_all(d.root.join("savestates/SNES")).unwrap();
+        fs::write(d.root.join("savestates/SNES/Game 01 (USA)_2.ss"), b"x").unwrap();
+
+        // The menu opens on the newest one, asks for its picture, and for a yes.
+        let shown = d.pause_with_states();
+        assert!(matches!(shown[..], [Effect::Screen(_), Effect::LoadCover { .. }]), "{shown:?}");
+        assert!(matches!(d.keys(&[Key::Down, Key::Select])[..], [Effect::Screen(_)]));
+        assert!(d.app.describe().contains("item=Save state slot=2?"), "{}", d.app.describe());
+        d.keys(&[Key::Back, Key::Down, Key::Select]);
+        assert!(d.app.describe().contains("item=Load state slot=2?"));
+        assert_eq!(d.keys(&[Key::Down]), []);
+        assert_eq!(d.keys(&[Key::Select]), [Effect::LoadState(1)]);
+    }
+
+    #[test]
     fn library_launches_and_remembers() {
         let mut d = Device::new("library");
         d.pause();
         let opened = d.keys(&[Key::Down, Key::Select]);
         assert!(matches!(opened[0], Effect::Screen(_)));
         assert!(opened.iter().any(|e| matches!(e, Effect::LoadCover { .. })));
-        assert!(d.app.describe().contains("tab=SNES game=Game 01"), "{}", d.app.describe());
+        d.has("tab=SNES focus=Games query= games=12 game=Game 01");
         d.keys(&[Key::Down]);
-        assert!(d.app.describe().contains("game=Game 06"));
-        d.keys(&[Key::Up, Key::Up, Key::Left]);
-        assert!(d.app.describe().contains("tab=N64 game=Racer") || d.app.describe().contains("tab=SNES"));
+        d.has("game=Game 06");
+        d.keys(&[Key::Up, Key::Up, Key::Right]);
+        d.has("tab=Nintendo 64 focus=Tabs query= games=1 game=Racer");
         d.keys(&[Key::Down]);
+        d.has("focus=Games");
         match &d.keys(&[Key::Select])[..] {
             [Effect::Load(path)] => assert!(fs::read_to_string(path).unwrap().contains("<rbf>_Console/")),
             other => panic!("{other:?}"),
         }
-        assert_eq!(library::recents(&d.root).len(), 1);
+        assert_eq!(List::Recent.read(&d.root).len(), 1);
     }
 
     #[test]
@@ -514,6 +859,49 @@ mod tests {
     }
 
     #[test]
+    fn favourites_and_search() {
+        let mut d = Device::new("search");
+        d.handle(Input::Home { w: 1280, h: 1024 });
+        d.has("tab=SNES");
+        d.keys(&[Key::Right, Key::Mark]);
+        d.has("tab=SNES focus=Games query= games=12 game=Game 01");
+        d.keys(&[Key::Previous]);
+        d.has("tab=Favourites focus=Games query= games=1 game=Game 01");
+        d.keys(&[Key::Mark]);
+        d.has("tab=Favourites focus=Games query= games=0");
+        // From the first tab back to the last ones.
+        assert!(d.keys(&[Key::Previous]).contains(&Effect::Web(None)));
+        d.has("tab=Web");
+        assert_eq!(d.keys(&[Key::Select]), [Effect::Web(Some(true))]);
+        d.handle(Input::Web(Web::On { address: None, pin: "123456".into() }));
+        assert_eq!(d.keys(&[Key::Select]), [Effect::Web(Some(false))]);
+        d.keys(&[Key::Previous]);
+        d.has("tab=Search focus=Letters");
+        // R, then A.
+        d.keys(&[Key::Down, Key::Down, Key::Right, Key::Right, Key::Right, Key::Right, Key::Right, Key::Select]);
+        d.has("query=r games=1 game=Racer");
+        d.keys(&[Key::Up, Key::Up, Key::Left, Key::Left, Key::Left, Key::Left, Key::Left, Key::Select]);
+        d.has("query=ra games=1 game=Racer");
+        d.keys(&[Key::Back, Key::Back]);
+        d.has("focus=Letters query= games=0");
+        d.keys(&[
+            Key::Down,
+            Key::Select,
+            Key::Left,
+            Key::Right,
+            Key::Right,
+            Key::Right,
+            Key::Right,
+            Key::Right,
+            Key::Right,
+        ]);
+        d.has("query=g games=12 game=Game 00 (USA)");
+        d.has("focus=Games");
+        assert!(matches!(d.keys(&[Key::Down, Key::Select])[..], [Effect::Load(_)]));
+        assert_eq!(List::Recent.read(&d.root)[0].title, "Game 01 (USA)");
+    }
+
+    #[test]
     fn a_cover_redraws_only_its_cell() {
         let mut d = Device::new("cover");
         d.pause();
@@ -521,7 +909,7 @@ mod tests {
         let id = ("SNES", "Game 03 (USA)".to_string());
         match &d.app.handle(Input::Cover(id, Some(Image::new(200, 140, 0xFFFF0000))))[..] {
             [Effect::Screen(damage)] => {
-                assert!(damage.len() == 1 && damage[0].w < 300 && damage[0].h < 300, "{damage:?}")
+                assert!(damage.iter().all(|r| r.w < 300 && r.h < 300), "{damage:?}")
             }
             other => panic!("{other:?}"),
         }

@@ -15,7 +15,7 @@ void mistry_cmd(const char *cmd);
 // Implemented inside the upstream files by main/mistry.patch.
 void mistry_fb_size(int *width, int *height);
 int  mistry_fb_active();
-int  mistry_has_savestates();
+const char *mistry_state_name();                // under savestates/, no slot; empty without save states
 void mistry_osd_blit(const uint8_t *rows);      // 16 rows of 256 column bytes
 void mistry_osd_pause(int on);                  // pause the core, HDMI OSD stays hidden
 

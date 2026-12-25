@@ -1,11 +1,14 @@
 """Drives Mistry on a real MiSTer with a virtual keyboard. Start it with scripts/device-test.sh.
 
-python3 device_test.py pause|size|home    Screens go to /tmp/mistry-test/. Always returns to the menu core.
+python3 device_test.py pause|size|home|state-snes|state-n64|systems|web    Screens go to /tmp/mistry-test/. Always returns to the menu core.
 """
-import fcntl, os, re, signal, struct, subprocess, sys, time
+import fcntl, glob, mmap, os, signal, struct, subprocess, sys, time
+import urllib.error, urllib.request
 
 UP, LEFT, RIGHT, DOWN, ENTER, ESC, F12 = 103, 105, 106, 108, 28, 1, 88
+PREVIOUS, NEXT, TAB = 12, 13, 15  # what L, R and X of a gamepad become
 SERVICE = '/media/fat/mistry/mistry'
+FAVOURITES = '/media/fat/mistry/favourites'
 OUT = '/tmp/mistry-test'
 failures = []
 
@@ -40,7 +43,7 @@ def service():
 
 
 def read(path):
-    for _ in range(20):
+    for _ in range(40):
         try:
             text = open(path).read().strip()
             if text:
@@ -71,8 +74,11 @@ def settled(*wanted):
 
 def dump(name):
     """What the service thinks, and a picture of it."""
-    cmd('mistry_dump %s/%s.png' % (OUT, name), 0.2)
-    return read('%s/%s.txt' % (OUT, name))
+    text = '%s/%s.txt' % (OUT, name)
+    if os.path.exists(text):
+        os.remove(text)
+    cmd('mistry_dump %s/%s.png' % (OUT, name), 0.1)
+    return read(text)
 
 
 def check(name, text, *wanted):
@@ -92,7 +98,7 @@ class Keyboard:
     def __init__(self):
         self.fd = os.open('/dev/uinput', os.O_WRONLY | os.O_NONBLOCK)
         fcntl.ioctl(self.fd, 0x40045564, 1)
-        for code in (UP, DOWN, LEFT, RIGHT, ENTER, ESC, F12):
+        for code in (UP, DOWN, LEFT, RIGHT, ENTER, ESC, F12, PREVIOUS, NEXT, TAB):
             fcntl.ioctl(self.fd, 0x40045565, code)
         os.write(self.fd, struct.pack('80sHHHHI', b'Mistry test keyboard', 3, 0x1234, 0x5678, 1, 0) + b'\0' * 1024)
         fcntl.ioctl(self.fd, 0x5501)
@@ -127,11 +133,22 @@ def select_item(kb, label):
         kb.tap(DOWN)
 
 
-def start_snes():
+def snes_slot():
+    """The game's menu index changed from 0 to 1 when the core got save states."""
+    dates = [f[-12:-4] for f in glob.glob('/media/fat/_Console/SNES_*.rbf')]
+    return 1 if max(dates) >= '20250707' else 0
+
+
+def start(system, delay, index, path, wait):
     with open('/tmp/mistry_test.mgl', 'w') as f:
-        f.write('<mistergamedescription>\n<rbf>_Console/SNES</rbf>\n'
-                '<file delay="2" type="f" index="0" path="F-Zero (USA).sfc"/>\n</mistergamedescription>\n')
-    cmd('load_core /tmp/mistry_test.mgl', 12)
+        f.write('<mistergamedescription>\n<rbf>_Console/%s</rbf>\n'
+                '<file delay="%d" type="f" index="%d" path="%s"/>\n</mistergamedescription>\n'
+                % (system, delay, index, path))
+    cmd('load_core /tmp/mistry_test.mgl', wait)
+
+
+def start_snes():
+    start('SNES', 2, snes_slot(), 'F-Zero (USA).sfc', 12)
     return check('SNES runs on the Mistry build', core() + ' ' + main_exe(), 'SNES', 'mistry')
 
 
@@ -144,28 +161,32 @@ def pause():
         check('pause opens and starts the service', state(), 'main=pause', 'opening=0')
         check('one of the styles is shown', dump('first'), 'view=Pause')
         if 'style=full' in dump('scratch'):
-            select_item(kb, 'STYLE')
+            select_item(kb, 'Menu style')
             kb.tap(ENTER)
         check_state('OSD style', 'osd=1', 'fpga_fb=0', 'keys=1')
         check('OSD picture', dump('osd'), 'style=osd')
-        select_item(kb, 'STYLE')
+        select_item(kb, 'Menu style')
         kb.tap(ENTER, wait=0.5)
         check_state('full style', 'osd=0', 'fpga_fb=1', 'keys=1')
         dump('full')
         state()
         kb.tap(UP, DOWN, UP, DOWN)
         check('cursor moves', state(), 'main=pause')
-        select_item(kb, 'CHANGE GAME')
+        select_item(kb, 'Change game')
         kb.tap(ENTER, wait=1.2)
-        check('library opens on this game', dump('library'), 'view=Library', 'tab=SNES game=F-Zero')
+        check('library opens on this game', dump('library'), 'view=Library', 'tab=SNES', 'game=F-Zero')
         state()
         kb.tap(RIGHT, LEFT, RIGHT, LEFT)
         check_state('library cursor moves', 'fpga_fb=1')
+        titles = [t.split('\t')[0] for t in subprocess.check_output(
+            [SERVICE, 'games', '/media/fat', 'SNES'], universal_newlines=True).splitlines()]
+        at = [titles.index(dump('scratch').split(' game=')[1].split(' screen=')[0])]
         kb.hold(RIGHT, 1.0)
-        check('holding an arrow repeats', dump('scratch'), 'game=Super Mario World')
-        kb.tap(UP, UP, RIGHT, wait=0.6)
-        check('tabs change system', dump('n64'), 'tab=N64')
-        kb.tap(LEFT, ESC, F12)
+        at.append(titles.index(dump('scratch').split(' game=')[1].split(' screen=')[0]))
+        check('holding an arrow repeats', '%s from %d to %d' % (at[1] - at[0] >= 5, at[0], at[1]), 'True')
+        kb.tap(NEXT, wait=0.6)
+        check('tabs change system', dump('n64'), 'tab=Nintendo 64')
+        kb.tap(PREVIOUS, ESC, F12)
         check_state('menu key closes', 'main=none', 'fpga_fb=0', 'keys=0')
 
         kb.tap(F12, wait=0.6)
@@ -185,7 +206,7 @@ def pause():
         kb.tap(F12)
 
         kb.tap(F12, wait=1)
-        select_item(kb, 'CHANGE GAME')
+        select_item(kb, 'Change game')
         kb.tap(ENTER, wait=0.8)
         kb.hold(RIGHT, 1.2)
         kb.tap(ENTER, wait=11)
@@ -203,13 +224,13 @@ def size():
     try:
         kb.tap(F12, wait=1.5)
         if 'style=osd' in dump('scratch'):
-            select_item(kb, 'STYLE')
+            select_item(kb, 'Menu style')
             kb.tap(ENTER, wait=0.5)
         check_state('full style', 'main=pause', 'fpga_fb=1', 'size=1280x720')
         cmd('video_mode 1280,48,112,248,1024,1,3,38,108000', 2)
         check_state('redrawn at 1280x1024', 'main=pause', 'fpga_fb=1', 'size=1280x1024')
         dump('pause54')
-        select_item(kb, 'CHANGE GAME')
+        select_item(kb, 'Change game')
         kb.tap(ENTER, wait=1.2)
         check('library at 1280x1024', dump('library54'), 'view=Library')
         state()
@@ -221,7 +242,231 @@ def size():
         kb.close()
 
 
+def picture():
+    """A coarse sample of the frame the core is drawing, from the scaler's buffer."""
+    fd = os.open('/dev/mem', os.O_RDONLY)
+    try:
+        area = mmap.mmap(fd, 2048 * 1024 * 3, mmap.MAP_SHARED, mmap.PROT_READ, offset=0x20000000)
+    finally:
+        os.close(fd)
+    try:
+        start, w, h, line = struct.unpack('>2xH2xHHH', area[:12])
+        out = []
+        for y in range(4, h - 4, 8):
+            at = start + y * line
+            row = area[at:at + w * 3]
+            out += [row[x * 3 + c] for x in range(4, w - 4, 8) for c in range(3)]
+        return out
+    finally:
+        area.close()
+
+
+def film(seconds):
+    end, frames = time.time() + seconds, []
+    while time.time() < end:
+        frames.append(picture())
+        time.sleep(0.05)
+    return frames
+
+
+def distance(a, b):
+    """Mean difference per colour (0 to 255) of the two most alike frames of each film."""
+    pairs = [sum(abs(p - q) for p, q in zip(x, y)) / len(x) for x in a for y in b if x and len(x) == len(y)]
+    return min(pairs) if pairs else 999.0
+
+
+def choose(kb, label, slot):
+    """Opens the menu and saves to or loads from a slot, answering yes if asked."""
+    kb.tap(F12, wait=1)
+    select_item(kb, label)
+    for _ in range(4):
+        if 'slot=%d' % slot in dump('scratch'):
+            break
+        kb.tap(RIGHT)
+    text = dump('slots')
+    kb.tap(ENTER, wait=0.4)
+    if '?' in dump('asking'):
+        kb.tap(ENTER)
+    return text
+
+
+def full_style(kb):
+    kb.tap(F12, wait=1.5)
+    if 'style=osd' in dump('scratch'):
+        select_item(kb, 'Menu style')
+        kb.tap(ENTER)
+    kb.tap(F12, wait=0.6)
+
+
+def states(system, delay, index, path, boot, later, slot=2):
+    """Saves, lets the game move on, loads. Then loads again after restarting the core.
+
+    `boot` and `later` are seconds into the game when the picture is clearly different.
+    """
+    pattern = '/media/fat/savestates/%s/*' % system
+    mine = '/media/fat/mistry/test-states'
+    known = open(mine).read().splitlines() if os.path.exists(mine) else []
+    others = [f for f in glob.glob(pattern) if f not in known]
+    if others:
+        sys.exit('save states that are not from this test, not touching them: %s' % others)
+    with open(mine, 'a') as f:
+        f.write('/media/fat/savestates/%s/%s_%d.ss\n' % (system, os.path.splitext(path)[0], slot))
+    before = time.time()
+    start(system, delay, index, path, boot)
+    check('the game runs on the Mistry build', core() + ' ' + main_exe(), system, 'mistry')
+    kb = Keyboard()
+    try:
+        full_style(kb)
+        check('saving is offered', choose(kb, 'Save state', slot), 'item=Save state slot=%d' % slot)
+        saved = film(2)
+        time.sleep(later)
+        files = [(os.path.basename(f), os.path.getsize(f)) for f in glob.glob(pattern) if os.path.getmtime(f) >= before - 2]
+        check('one file on the SD card', '%d %s' % (len(files), files), '1 [', '_%d.ss' % slot)
+        shot = '/media/fat/mistry/states/%s/%s_%d.png' % (system, os.path.splitext(path)[0], slot)
+        check('its picture is kept', '%d s old' % (time.time() - os.path.getmtime(shot)), '')
+        moved = distance(saved, film(1))
+        check('the game moved on', '%s difference %.1f' % (moved > 6, moved), 'True')
+        check('loading is offered', choose(kb, 'Load state', slot), 'item=Load state slot=%d' % slot)
+        back = distance(saved, film(2))
+        check('loading goes back', '%s difference %.1f' % (back < moved / 3, back), 'True')
+        check_state('back in the game', 'main=none', 'fpga_fb=0', 'keys=0')
+    finally:
+        kb.close()
+
+    start(system, delay, index, path, 9)
+    kb = Keyboard()
+    try:
+        fresh = distance(saved, film(0.5))
+        choose(kb, 'Load state', slot)
+        back = distance(saved, film(2))
+        check('loading works after a restart', '%s difference %.1f, before loading %.1f' % (
+            back < moved / 3, back, fresh), 'True')
+    finally:
+        kb.close()
+
+
+def state_snes():
+    states('SNES', 2, snes_slot(), 'Super Mario World (USA).sfc', 12, 12)
+
+
+def state_n64():
+    """The core reserves the memory but cannot save (2026-07-26), so nothing is offered."""
+    start('N64', 1, 1, 'Super Mario 64 (USA).n64', 14)
+    check('the game runs on the Mistry build', core() + ' ' + main_exe(), 'N64', 'mistry')
+    kb = Keyboard()
+    try:
+        kb.tap(F12, wait=1.5)
+        seen = []
+        for _ in range(8):
+            seen.append(dump('n64pause').split('item=')[1].split(' slot=')[0])
+            kb.tap(DOWN)
+        check('no save states', '%s, %s' % ('state' not in str(seen), seen), 'True', 'Exit game')
+        kb.tap(F12)
+        check_state('closes', 'main=none', 'fpga_fb=0', 'keys=0')
+    finally:
+        kb.close()
+
+
+def web():
+    """Turns the web manager on from Home, uses it, and turns it off."""
+    mark = '/media/fat/mistry/web_enabled'
+    if os.path.exists(mark):
+        sys.exit('the web manager is on: somebody may be using it')
+
+    def ask(path, method='GET', body=None, cookie=''):
+        request = urllib.request.Request('http://127.0.0.1:8779' + path, data=body, method=method,
+                                         headers={'X-Mistry': '1', 'Cookie': cookie})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as answer:
+                return answer.status, answer.read(), answer.headers.get('Set-Cookie', '')
+        except urllib.error.HTTPError as error:
+            return error.code, error.read(), ''
+        except OSError as error:
+            return 0, str(error).encode(), ''
+
+    cmd('load_core /media/fat/menu.rbf', 9)
+    kb = Keyboard()
+    try:
+        kb.tap(PREVIOUS, wait=0.6)
+        for _ in range(4):
+            if 'tab=Web' in dump('scratch'):
+                break
+            kb.tap(PREVIOUS, wait=0.4)
+        check('there is a tab for it', dump('scratch'), 'tab=Web')
+        check('it is off', str(ask('/')[0]), '0')
+        kb.tap(ENTER, wait=0.8)
+        dump('web')
+        check('it starts', '%d %s' % (ask('/')[0], b'PIN' in ask('/')[1]), '200 True')
+        check('the card needs the PIN', str(ask('/api/list?path=')[0]), '401')
+        pin = open('/media/fat/mistry/web_pin', 'rb').read().strip()
+        cookie = ask('/api/login', 'POST', pin)[2].split(';')[0]
+        check('the PIN opens it', cookie[:7], 'mistry=')
+        check('the page is there', str(b'id="app"' in ask('/', cookie=cookie)[1]), 'True')
+        check('it lists games', ask('/api/list?path=SNES', cookie=cookie)[1].decode()[:4000], 'F-Zero (USA).sfc')
+        game = '/api/file?path=SNES/F-Zero%20(USA).sfc'
+        begin = time.time()
+        check('it identifies one', '%s in %.2f s' % (
+            ask('/api/crc32?path=SNES/F-Zero%20(USA).sfc', cookie=cookie)[1].decode(), time.time() - begin), 'AA0E31DE')
+        size = os.path.getsize('/media/fat/games/SNES/F-Zero (USA).sfc')
+        # A file of this test, taken away by the test itself.
+        mine = '/media/fat/games/SNES/mistry-device-test.bin'
+        data = os.urandom(1 << 20)
+        if not os.path.exists(mine):
+            try:
+                begin = time.time()
+                status = ask('/api/file?path=SNES/mistry-device-test.bin', 'PUT', data, cookie)[0]
+                took = time.time() - begin
+                same = os.path.exists(mine) and open(mine, 'rb').read() == data
+                check('it adds a file', '%d %s in %.2f s' % (status, same, took), 'True')
+            finally:
+                if os.path.exists(mine):
+                    os.remove(mine)
+        check('it does not delete games', str(ask(game, 'DELETE', cookie=cookie)[0]), '403')
+        check('it does not replace games', str(ask(game, 'PUT', b'x', cookie)[0]), '409')
+        check('the game is as it was', str(os.path.getsize('/media/fat/games/SNES/F-Zero (USA).sfc') == size), 'True')
+        kb.tap(ENTER, wait=0.8)
+        check('it stops', '%s %s' % (ask('/')[0], os.path.exists(mark)), '0 False')
+    finally:
+        kb.close()
+        if os.path.exists(mark):
+            os.remove(mark)
+
+
+def systems():
+    """Starts a game of every kind the way Home does. Passes when the picture changes by itself."""
+    for system, title, name, wait in (
+            ('_Arcade', '1942 (Revision B)', '1942', 14),
+            ('NEOGEO', 'Metal Slug: Super Vehicle-001', 'NEOGEO', 24),
+            ('SMS', 'Alex Kidd in Miracle World (USA, Europe) (Rev 1)', 'SMS', 10),
+            ('MegaDrive', 'Sonic the Hedgehog', 'MegaDrive', 12),
+            ('GBA', 'Goodboy Galaxy', 'GBA', 14),
+            ('N64', 'Super Mario 64 (USA)', 'N64', 18)):
+        if system == 'NEOGEO' and not os.path.exists('/media/fat/games/NEOGEO/sfix.sfix'):
+            print('SKIP NEOGEO: its BIOS files are not in games/NEOGEO, where the core looks for them', flush=True)
+            continue
+        begin = time.time()
+        listing = subprocess.run([SERVICE, 'games', '/media/fat', system], stdout=subprocess.PIPE, universal_newlines=True)
+        took = time.time() - begin
+        titles = [line.split('\t')[0] for line in listing.stdout.splitlines()]
+        title = next((t for t in titles if t.startswith(title)), title)
+        run = subprocess.run([SERVICE, 'games', '/media/fat', system, title],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        print('     %s: %d games in %.1f s, %s' % (system, len(titles), took, run.stdout.strip()), flush=True)
+        if run.returncode:
+            failures.append(system)
+            continue
+        cmd('load_core ' + run.stdout.strip(), 6)
+        # As soon as something moves; `wait` is only the limit.
+        moves = light = 0
+        while time.time() - begin < took + 6 + wait and not (moves > 0.2 and light > 2 and core().startswith(name)):
+            seen = film(1.5)
+            moves = max(distance(seen[:1], [f]) for f in seen[1:])
+            light = max(sum(f) / max(len(f), 1) for f in seen)
+        check(title, '%s %s, moves %.1f, light %.1f' % (moves > 0.2 and light > 2, core(), moves, light), 'True', name)
+
+
 def home():
+    kept = open(FAVOURITES).read() if os.path.exists(FAVOURITES) else None
     cmd('load_core /media/fat/menu.rbf', 9)
     check('the menu runs on the Mistry build', core() + ' ' + main_exe(), 'MENU', 'mistry')
     check_state('home opens by itself', 'main=home', 'opening=0', 'fpga_fb=1')
@@ -233,10 +478,29 @@ def home():
         kb.tap(DOWN, RIGHT)
         check('home moves', state(), 'main=home')
         dump('home2')
+        kb.tap(TAB, wait=0.5)
+        check('X makes a favourite', '%s' % (open(FAVOURITES).read() if os.path.exists(FAVOURITES) else 'no file'), '\t')
+        kb.tap(PREVIOUS, wait=1.5)
+        before = dump('home3')
+        kb.tap(PREVIOUS, NEXT, wait=0.6)
+        check('L and R change system', dump('scratch'), before.split('tab=')[1].split(' focus')[0])
+        for _ in range(12):
+            if 'tab=Search' in dump('scratch'):
+                break
+            kb.tap(PREVIOUS, wait=0.4)
+        kb.tap(ENTER, DOWN, DOWN, ENTER, UP, UP, ENTER, wait=4)
+        check('search finds games', dump('search'), 'tab=Search focus=Letters query=ama')
+        state()
+        kb.tap(DOWN, UP, DOWN)
+        check('letters move', state(), 'main=home')
         kb.tap(F12, wait=0.6)
         check('menu key gives the classic menu', state(), 'main=none', 'keys=1')
     finally:
         kb.close()
+        if kept is None:
+            os.remove(FAVOURITES)
+        else:
+            open(FAVOURITES, 'w').write(kept)
 
 
 if __name__ == '__main__':
@@ -244,8 +508,8 @@ if __name__ == '__main__':
         sys.exit('not in the menu core, somebody may be playing: ' + core())
     os.makedirs(OUT, exist_ok=True)
     try:
-        {'pause': pause, 'size': size, 'home': home}[sys.argv[1]]()
-    except Exception as error:  # keep going: the MiSTer must end in the menu
+        {'pause': pause, 'size': size, 'home': home, 'state-snes': state_snes, 'state-n64': state_n64, 'systems': systems, 'web': web}[sys.argv[1]]()
+    except (Exception, SystemExit) as error:  # keep going: the MiSTer must end in the menu
         check('no exception', repr(error), 'none')
     print('FAILED: %s' % failures if failures else 'ALL OK')
     sys.exit(1 if failures else 0)

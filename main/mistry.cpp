@@ -195,20 +195,27 @@ static void request_screen()
 	sent_h = h;
 	key_sent = now_ms();
 	if (screen == SCREEN_HOME) requested = say("home\t%d\t%d", w, h);
-	else requested = say("pause\t%s\t%d\t%d\t%d\t%s", user_io_get_core_name(), w, h, mistry_has_savestates(),
+	else requested = say("pause\t%s\t%d\t%d\t%s\t%s", user_io_get_core_name(), w, h, mistry_state_name(),
 		last_filename[0] ? last_filename : user_io_get_core_name());
 }
 
-// Savestates are core hotkeys: Alt+F1 saves and F1 loads slot 1. The core must
+// Savestates are core hotkeys: Alt+F1 to F4 save and F1 to F4 load. The core must
 // be running to serve them, so the keys are typed after the screen closes.
 struct KeyStep { uint16_t key; int press; };
-static const KeyStep save_keys[] = { {KEY_LEFTALT, 1}, {KEY_F1, 1}, {KEY_F1, 0}, {KEY_LEFTALT, 0}, {0, 0} };
-static const KeyStep load_keys[] = { {KEY_F1, 1}, {KEY_F1, 0}, {0, 0} };
+static KeyStep steps[5];
 static const KeyStep *typing = 0;
 static unsigned long typing_timer;
 
-static void type_keys(const KeyStep *steps)
+static void type_state_keys(bool save, char slot)
 {
+	if (slot < '1' || slot > '4') return;
+	uint16_t key = KEY_F1 + (slot - '1');
+	int n = 0;
+	if (save) steps[n++] = { KEY_LEFTALT, 1 };
+	steps[n++] = { key, 1 };
+	steps[n++] = { key, 0 };
+	if (save) steps[n++] = { KEY_LEFTALT, 0 };
+	steps[n] = { 0, 0 };
 	typing = steps;
 	typing_timer = GetTimer(150);
 }
@@ -258,8 +265,8 @@ static bool obey(const std::string &order)
 	else if (order == "close") close_screen();
 	else if (order == "classic") { close_screen(); return true; }
 	else if (order == "exit") { close_screen(); fpga_load_rbf("menu.rbf"); }
-	else if (order == "save") { close_screen(); type_keys(save_keys); }
-	else if (order == "load") { close_screen(); type_keys(load_keys); }
+	else if (!order.compare(0, 5, "save\t")) { close_screen(); type_state_keys(true, order.c_str()[5]); }
+	else if (!order.compare(0, 5, "load\t")) { close_screen(); type_state_keys(false, order.c_str()[5]); }
 	else if (!order.compare(0, 7, "launch\t")) { close_screen(); xml_load(order.c_str() + 7); }
 	return false;
 }
@@ -279,6 +286,10 @@ static const char *key_name(uint32_t key)
 	case KEY_BACK | UPSTROKE:
 	case KEY_BACKSPACE | UPSTROKE: return "back";
 	case KEY_F12 | UPSTROKE: return "menu";
+	// What L, R and X of a gamepad send while a menu is open.
+	case KEY_MINUS: return "previous";
+	case KEY_EQUAL: return "next";
+	case KEY_TAB: return "mark";
 	}
 	return 0;
 }

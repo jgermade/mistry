@@ -40,6 +40,18 @@ rom-manager's "organize" operation renames ROMs, so it is excluded (rule 2).
 - anygamepad provides gamepad identification, the mapping wizard and the tester. The result is
   saved as a stock map in `config/inputs`. It never sits between the gamepad and a running game.
 
+## Pause menu, next
+
+- The core's own options (video, region, controllers) drawn by Mistry. The core sends that list as text,
+  so the classic menu would only be needed for what Mistry does not understand.
+
+## Nice to have
+
+- **NFC cards, through Zaparoo Core.** Tapping a card with a game running pauses it and shows the new
+  cartridge going in, then the game starts. Zaparoo's launch guard fits: with a game running it holds the
+  card, announces it (`tokens.staged`) and waits for `confirm`. Mistry would be one more client of its API
+  (GPL-3.0, separate program). After the installer, because both use `main=` or start with the MiSTer.
+
 ## Sync rules
 
 - Saves: both ways; a conflict keeps both copies; never replace the save of the running game.

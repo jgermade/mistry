@@ -1,0 +1,723 @@
+//! The web ROM manager's server: the page, and the files it works with.
+//!
+//! The page sees one tree. `.meta/` and `.vfs/`, its own notes, live in Mistry's folder;
+//! everything else is `games/`, where files can be added but never changed, moved or
+//! deleted. Every request needs the PIN once; it is in `mistry/web_pin`.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+
+use crate::library::SYSTEMS;
+
+pub const PORT: u16 = 8779;
+const CONNECTIONS: usize = 24;
+const CHUNK: usize = 64 << 10;
+
+struct Site {
+    root: PathBuf,
+    pin: String,
+    /// Handed out in exchange for the PIN.
+    token: String,
+    /// One guess at a time, and not too fast.
+    guess: Mutex<()>,
+    delay: Duration,
+    connections: AtomicUsize,
+    uploads: AtomicU64,
+}
+
+struct Request {
+    method: String,
+    path: String,
+    query: HashMap<String, String>,
+    headers: HashMap<String, String>,
+    length: Option<u64>,
+}
+
+struct Reply {
+    status: u16,
+    kind: &'static str,
+    headers: Vec<(&'static str, String)>,
+    body: Body,
+}
+
+enum Body {
+    Text(String),
+    File(fs::File, u64),
+}
+
+impl Reply {
+    fn new(status: u16, kind: &'static str, body: impl Into<String>) -> Reply {
+        Reply { status, kind, headers: Vec::new(), body: Body::Text(body.into()) }
+    }
+
+    fn json(body: impl Into<String>) -> Reply {
+        Reply::new(200, "application/json", body)
+    }
+
+    fn error(status: u16, why: &str) -> Reply {
+        Reply::new(status, "application/json", format!("{{\"error\":{}}}", quoted(why)))
+    }
+
+    fn with(mut self, name: &'static str, value: impl Into<String>) -> Reply {
+        self.headers.push((name, value.into()));
+        self
+    }
+}
+
+impl From<io::Error> for Reply {
+    fn from(e: io::Error) -> Reply {
+        match e.kind() {
+            io::ErrorKind::NotFound => Reply::error(404, "not found"),
+            io::ErrorKind::StorageFull => Reply::error(507, "the SD card is full"),
+            _ => Reply::error(500, &e.to_string()),
+        }
+    }
+}
+
+fn quoted(text: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in text.chars() {
+        match ch {
+            '"' => out += "\\\"",
+            '\\' => out += "\\\\",
+            c if (c as u32) < 0x20 => out += &format!("\\u{:04x}", c as u32),
+            c => out.push(c),
+        }
+    }
+    out + "\""
+}
+
+fn random_hex(bytes: usize) -> io::Result<String> {
+    let mut data = vec![0; bytes];
+    fs::File::open("/dev/urandom")?.read_exact(&mut data)?;
+    Ok(data.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The PIN, made the first time.
+pub fn pin(root: &Path) -> io::Result<String> {
+    let file = root.join("mistry/web_pin");
+    if let Ok(text) = fs::read_to_string(&file) {
+        if text.trim().len() >= 6 {
+            return Ok(text.trim().to_string());
+        }
+    }
+    let number = u64::from_str_radix(&random_hex(7)?, 16).unwrap_or(0) % 1_000_000;
+    let pin = format!("{number:06}");
+    fs::write(&file, format!("{pin}\n"))?;
+    Ok(pin)
+}
+
+pub fn serve(root: &Path, port: u16) -> io::Result<()> {
+    let site = Arc::new(Site::open(root, Duration::from_secs(1))?);
+    let listener = TcpListener::bind(("0.0.0.0", port))?;
+    eprintln!("web ROM manager on port {port}");
+    site.run(listener, &AtomicBool::new(false))
+}
+
+/// The server as a part of the service. Dropping it closes the door; a transfer under way ends.
+pub struct Server {
+    stop: Arc<AtomicBool>,
+    port: u16,
+}
+
+impl Server {
+    pub fn start(root: &Path, port: u16) -> io::Result<Server> {
+        let site = Arc::new(Site::open(root, Duration::from_secs(1))?);
+        let listener = TcpListener::bind(("0.0.0.0", port))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = Server { stop: stop.clone(), port: listener.local_addr()?.port() };
+        std::thread::spawn(move || site.run(listener, &stop));
+        Ok(server)
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // Wakes up the listener, so that it sees it.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+    }
+}
+
+/// This machine's address on the network. Nothing is sent: a UDP socket only picks a route.
+pub fn address() -> Option<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    Some(socket.local_addr().ok()?.ip().to_string())
+}
+
+impl Site {
+    fn open(root: &Path, delay: Duration) -> io::Result<Site> {
+        Ok(Site {
+            root: root.to_path_buf(),
+            pin: pin(root)?,
+            token: random_hex(24)?,
+            guess: Mutex::new(()),
+            delay,
+            connections: AtomicUsize::new(0),
+            uploads: AtomicU64::new(0),
+        })
+    }
+
+    fn run(self: Arc<Site>, listener: TcpListener, stop: &AtomicBool) -> io::Result<()> {
+        for stream in listener.incoming() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let Ok(stream) = stream else { continue };
+            if self.connections.fetch_add(1, Ordering::Relaxed) >= CONNECTIONS {
+                self.connections.fetch_sub(1, Ordering::Relaxed);
+                continue; // dropped: the browser tries again
+            }
+            let site = self.clone();
+            std::thread::spawn(move || {
+                // Behind the game and the menus.
+                // SAFETY: plain call; 0 is this thread.
+                unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+                let _ = site.talk(stream);
+                site.connections.fetch_sub(1, Ordering::Relaxed);
+            });
+        }
+        Ok(())
+    }
+
+    fn talk(&self, stream: TcpStream) -> io::Result<()> {
+        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+        stream.set_nodelay(true)?;
+        let mut writer = stream.try_clone()?;
+        let mut reader = BufReader::with_capacity(CHUNK, stream);
+        while let Some(request) = read_request(&mut reader)? {
+            let length = request.length.unwrap_or(0);
+            let mut body = (&mut reader).take(length);
+            let head = request.method == "HEAD";
+            let reply = self.answer(&request, &mut body).unwrap_or_else(|reply| reply);
+            // What is left of a refused upload is not worth reading: the connection ends.
+            let left = body.limit();
+            let close = left > 0 || request.headers.get("connection").is_some_and(|c| c.eq_ignore_ascii_case("close"));
+            send(&mut writer, reply, head, close)?;
+            if close {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn answer(&self, request: &Request, body: &mut impl Read) -> Result<Reply, Reply> {
+        let changes = !matches!(request.method.as_str(), "GET" | "HEAD");
+        // Other sites cannot set this header, so they cannot act through the player's browser.
+        if changes && !request.headers.contains_key("x-mistry") {
+            return Err(Reply::error(403, "missing X-Mistry header"));
+        }
+        let cookies = request.headers.get("cookie").map_or("", String::as_str);
+        let session = cookies.split(';').filter_map(|c| c.trim().strip_prefix("mistry=")).next();
+        let known = session.is_some_and(|s| same(s, &self.token));
+        let Some(call) = request.path.strip_prefix("/api/") else {
+            if changes {
+                return Err(Reply::error(405, "read only"));
+            }
+            if !known && matches!(request.path.as_str(), "/" | "/index.html") {
+                let page = Reply::new(200, "text/html; charset=utf-8", include_str!("../assets/login.html"));
+                return Ok(page.with("Cache-Control", "no-store").with("X-Frame-Options", "DENY"));
+            }
+            return self.page(&request.path);
+        };
+        if (request.method.as_str(), call) == ("POST", "login") {
+            return self.login(body);
+        }
+        if !known {
+            return Err(Reply::error(401, "PIN needed"));
+        }
+        let path = request.query.get("path").map_or("", String::as_str);
+        match (request.method.as_str(), call) {
+            ("GET", "list") => self.list(path),
+            ("GET", "stat") => match fs::metadata(self.place(path)?.0) {
+                Ok(m) => Ok(Reply::json(stat(&m))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Reply::json("null")),
+                Err(e) => Err(e.into()),
+            },
+            ("GET" | "HEAD", "file") => self.read(path, request.headers.get("range")),
+            ("GET", "crc32") => self.crc32(path),
+            ("PUT", "file") => self.write(path, body, request.length, request.query.contains_key("append")),
+            ("POST", "mkdir") => {
+                let (place, _) = self.place(path)?;
+                self.known_system(path)?;
+                fs::create_dir_all(place)?;
+                Ok(Reply::json("true"))
+            }
+            ("POST", "rename") => {
+                let to = request.query.get("to").map_or("", String::as_str);
+                let ((from, own), (to, to_own)) = (self.place(path)?, self.place(to)?);
+                if !own || !to_own {
+                    return Err(Reply::error(403, "Mistry never moves or renames games"));
+                }
+                fs::rename(from, to)?;
+                Ok(Reply::json("true"))
+            }
+            ("DELETE", "file") => {
+                let (place, own) = self.place(path)?;
+                if !own {
+                    return Err(Reply::error(403, "Mistry never deletes games"));
+                }
+                if fs::symlink_metadata(&place)?.is_dir() {
+                    fs::remove_dir_all(place)?;
+                } else {
+                    fs::remove_file(place)?;
+                }
+                Ok(Reply::json("true"))
+            }
+            _ => Err(Reply::error(404, "no such call")),
+        }
+    }
+
+    fn login(&self, body: &mut impl Read) -> Result<Reply, Reply> {
+        let mut pin = String::new();
+        body.take(64).read_to_string(&mut pin)?;
+        let _turn = self.guess.lock().unwrap_or_else(|e| e.into_inner());
+        if !same(pin.trim(), &self.pin) {
+            std::thread::sleep(self.delay);
+            return Err(Reply::error(401, "wrong PIN"));
+        }
+        let cookie = format!("mistry={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000", self.token);
+        Ok(Reply::json("true").with("Set-Cookie", cookie))
+    }
+
+    /// Where a path of the page is on the card, and whether it is Mistry's own.
+    fn place(&self, path: &str) -> Result<(PathBuf, bool), Reply> {
+        let relative = Path::new(path);
+        let plain = relative.components().all(|c| matches!(c, Component::Normal(_)));
+        if !plain || path.contains(['\\', '\0', '\n', '\t']) {
+            return Err(Reply::error(400, "bad path"));
+        }
+        let first = path.split('/').next().unwrap_or("");
+        let own = first.eq_ignore_ascii_case(".meta") || first.eq_ignore_ascii_case(".vfs");
+        let base = if own { "mistry/library" } else { "games" };
+        Ok((self.root.join(base).join(relative), own))
+    }
+
+    /// Games go in the folder of a system that Mistry knows.
+    fn known_system(&self, path: &str) -> Result<(), Reply> {
+        let first = path.split('/').next().unwrap_or("");
+        if self.place(path)?.1 || shown(first) {
+            Ok(())
+        } else {
+            Err(Reply::error(403, "not the folder of a system"))
+        }
+    }
+
+    fn list(&self, path: &str) -> Result<Reply, Reply> {
+        let (place, _) = self.place(path)?;
+        let mut out = String::from("[");
+        for entry in fs::read_dir(place).into_iter().flatten().flatten() {
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            let Ok(meta) = fs::metadata(entry.path()) else { continue };
+            if path.is_empty() && !(meta.is_dir() && shown(&name)) || name.ends_with(PART) {
+                continue;
+            }
+            let full = if path.is_empty() { name.clone() } else { format!("{path}/{name}") };
+            let kind = if meta.is_dir() { "directory" } else { "file" };
+            let comma = if out.len() > 1 { "," } else { "" };
+            out += &format!(
+                "{comma}{{\"name\":{},\"path\":{},\"kind\":\"{kind}\",\"stat\":{}}}",
+                quoted(&name),
+                quoted(&full),
+                stat(&meta)
+            );
+        }
+        Ok(Reply::json(out + "]"))
+    }
+
+    fn read(&self, path: &str, range: Option<&String>) -> Result<Reply, Reply> {
+        let (place, _) = self.place(path)?;
+        let mut file = fs::File::open(&place)?;
+        let meta = file.metadata()?;
+        if meta.is_dir() {
+            return Err(Reply::error(404, "a folder"));
+        }
+        let size = meta.len();
+        // Pictures open in the page; anything else is only data to it.
+        let kind = if path.ends_with(".png") { "image/png" } else { "application/octet-stream" };
+        let mut reply = Reply::new(200, kind, "").with("Cache-Control", "no-cache");
+        let mut length = size;
+        if let Some((start, end)) = range.and_then(|r| byte_range(r, size)) {
+            file.seek(SeekFrom::Start(start))?;
+            length = end - start;
+            reply = reply.with("Content-Range", format!("bytes {start}-{}/{size}", end.max(1) - 1));
+            reply.status = 206;
+        }
+        reply.body = Body::File(file, length);
+        Ok(reply)
+    }
+
+    /// Reading a game over the network only to identify it would take far longer.
+    fn crc32(&self, path: &str) -> Result<Reply, Reply> {
+        let mut file = fs::File::open(self.place(path)?.0)?;
+        let mut crc = Crc::new();
+        let mut chunk = vec![0; CHUNK];
+        loop {
+            let n = file.read(&mut chunk)?;
+            if n == 0 {
+                return Ok(Reply::json(format!("\"{:08X}\"", crc.value())));
+            }
+            crc.add(&chunk[..n]);
+        }
+    }
+
+    fn write(&self, path: &str, body: &mut impl Read, length: Option<u64>, append: bool) -> Result<Reply, Reply> {
+        let (place, own) = self.place(path)?;
+        let length = length.ok_or_else(|| Reply::error(411, "how long is it?"))?;
+        self.known_system(path)?;
+        if !path.contains('/') {
+            return Err(Reply::error(403, "not inside a folder"));
+        }
+        if !own && place.exists() {
+            return Err(Reply::error(409, "there is already a file with that name, and Mistry never replaces games"));
+        }
+        let folder = place.parent().ok_or_else(|| Reply::error(400, "bad path"))?;
+        fs::create_dir_all(folder)?;
+        if append && own {
+            let mut file = fs::OpenOptions::new().create(true).append(true).open(&place)?;
+            copy(body, &mut file, length)?;
+            return Ok(Reply::json("true"));
+        }
+        // Whole or not at all: a cut upload must not look like a game.
+        let part = folder.join(format!(".{}{PART}", self.uploads.fetch_add(1, Ordering::Relaxed)));
+        let done = fs::File::create(&part).and_then(|mut file| {
+            copy(body, &mut file, length)?;
+            file.sync_all()
+        });
+        let done = done.and_then(|()| {
+            if !own && place.exists() {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "somebody added it meanwhile"));
+            }
+            fs::rename(&part, &place)
+        });
+        if done.is_err() {
+            let _ = fs::remove_file(&part);
+        }
+        done?;
+        Ok(Reply::json("true"))
+    }
+
+    /// The files of the page itself.
+    fn page(&self, path: &str) -> Result<Reply, Reply> {
+        let path = path.trim_start_matches('/');
+        let path = if path.is_empty() { "index.html" } else { path };
+        if !Path::new(path).components().all(|c| matches!(c, Component::Normal(_))) || path.contains('\\') {
+            return Err(Reply::error(400, "bad path"));
+        }
+        let place = self.root.join("mistry/web").join(path);
+        let kind = match path.rsplit_once('.').map_or("", |(_, e)| e) {
+            "html" => "text/html; charset=utf-8",
+            "js" => "text/javascript",
+            "css" => "text/css",
+            "json" => "application/json",
+            "svg" => "image/svg+xml",
+            "png" => "image/png",
+            "wasm" => "application/wasm",
+            "woff2" => "font/woff2",
+            _ => "application/octet-stream",
+        };
+        let file = fs::File::open(&place)?;
+        let meta = file.metadata()?;
+        if meta.is_dir() {
+            return Err(Reply::error(404, "not found"));
+        }
+        // Built files carry a hash in their name.
+        let cache = if path.starts_with("assets/") { "max-age=31536000, immutable" } else { "no-cache" };
+        let mut reply = Reply::new(200, kind, "").with("Cache-Control", cache).with("X-Frame-Options", "DENY");
+        reply.body = Body::File(file, meta.len());
+        Ok(reply)
+    }
+}
+
+const PART: &str = ".mistry-part";
+
+/// Folders of `games/` that the page shows.
+fn shown(folder: &str) -> bool {
+    SYSTEMS.iter().any(|s| s.id == folder && !folder.starts_with('_'))
+}
+
+fn stat(meta: &fs::Metadata) -> String {
+    let time = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |t| t.as_millis());
+    let kind = if meta.is_dir() { "directory" } else { "file" };
+    let size = if meta.is_dir() { 0 } else { meta.len() };
+    format!("{{\"kind\":\"{kind}\",\"size\":{size},\"mtime\":{time}}}")
+}
+
+/// Without telling, by the time it takes, how much of it was right.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// `bytes=a-b` as a half open range. None when it is not one that fits.
+fn byte_range(header: &str, size: u64) -> Option<(u64, u64)> {
+    let (start, end) = header.strip_prefix("bytes=")?.split_once('-')?;
+    let start: u64 = start.parse().ok()?;
+    let end = if end.is_empty() { size } else { end.parse::<u64>().ok()?.checked_add(1)?.min(size) };
+    (start < end).then_some((start, end))
+}
+
+fn copy(from: &mut impl Read, to: &mut fs::File, length: u64) -> io::Result<()> {
+    if io::copy(&mut from.take(length), to)? != length {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the upload was cut"));
+    }
+    Ok(())
+}
+
+struct Crc {
+    table: [u32; 256],
+    state: u32,
+}
+
+impl Crc {
+    fn new() -> Crc {
+        let table = std::array::from_fn(|i| {
+            (0..8).fold(i as u32, |c, _| if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 })
+        });
+        Crc { table, state: !0 }
+    }
+
+    fn add(&mut self, data: &[u8]) {
+        for &byte in data {
+            self.state = self.table[((self.state ^ byte as u32) & 255) as usize] ^ (self.state >> 8);
+        }
+    }
+
+    fn value(&self) -> u32 {
+        !self.state
+    }
+}
+
+/// None when the other side is done.
+fn read_request(reader: &mut impl BufRead) -> io::Result<Option<Request>> {
+    let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_string());
+    let mut lines = Vec::new();
+    let mut total = 0;
+    loop {
+        let mut line = Vec::new();
+        total += reader.by_ref().take(8192).read_until(b'\n', &mut line)?;
+        if line.is_empty() && lines.is_empty() {
+            return Ok(None);
+        }
+        if !line.ends_with(b"\n") || total > 32768 {
+            return Err(bad("request too long or cut"));
+        }
+        let line = String::from_utf8(line).map_err(|_| bad("not text"))?.trim_end().to_string();
+        if line.is_empty() {
+            break;
+        }
+        lines.push(line);
+    }
+    let mut first = lines.first().map_or("", String::as_str).split(' ');
+    let (method, target) = (first.next().unwrap_or(""), first.next().ok_or_else(|| bad("no path"))?);
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let headers: HashMap<String, String> = lines[1.min(lines.len())..]
+        .iter()
+        .filter_map(|l| l.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+        .collect();
+    if headers.contains_key("transfer-encoding") {
+        return Err(bad("chunked bodies are not supported"));
+    }
+    let length = headers.get("content-length").map(|l| l.parse().map_err(|_| bad("bad length"))).transpose()?;
+    let query = query.split('&').filter(|p| !p.is_empty());
+    Ok(Some(Request {
+        method: method.to_string(),
+        path: decoded(path).ok_or_else(|| bad("bad path"))?,
+        query: query
+            .map(|p| p.split_once('=').unwrap_or((p, "")))
+            .map(|(k, v)| Some((decoded(k)?, decoded(v)?)))
+            .collect::<Option<_>>()
+            .ok_or_else(|| bad("bad query"))?,
+        headers,
+        length,
+    }))
+}
+
+fn decoded(text: &str) -> Option<String> {
+    let mut out = Vec::new();
+    let mut bytes = text.bytes();
+    while let Some(b) = bytes.next() {
+        out.push(match b {
+            b'%' => {
+                let digits = [bytes.next()?, bytes.next()?];
+                u8::from_str_radix(std::str::from_utf8(&digits).ok()?, 16).ok()?
+            }
+            _ => b,
+        });
+    }
+    String::from_utf8(out).ok()
+}
+
+fn send(to: &mut impl Write, reply: Reply, head: bool, close: bool) -> io::Result<()> {
+    let reason = match reply.status {
+        200 => "OK",
+        206 => "Partial Content",
+        _ => "Refused",
+    };
+    let length = match &reply.body {
+        Body::Text(text) => text.len() as u64,
+        Body::File(_, length) => *length,
+    };
+    let mut start =
+        format!("HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {length}\r\n", reply.status, reply.kind);
+    start += "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n";
+    for (name, value) in &reply.headers {
+        start += &format!("{name}: {value}\r\n");
+    }
+    start += if close { "Connection: close\r\n\r\n" } else { "\r\n" };
+    to.write_all(start.as_bytes())?;
+    if head {
+        return Ok(());
+    }
+    match reply.body {
+        Body::Text(text) => to.write_all(text.as_bytes()),
+        Body::File(file, length) => {
+            let sent = io::copy(&mut file.take(length), to)?;
+            if sent == length {
+                Ok(())
+            } else {
+                Err(io::ErrorKind::UnexpectedEof.into())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Client {
+        port: u16,
+        cookie: String,
+    }
+
+    impl Client {
+        /// Status, headers and body of one request.
+        fn ask(&self, method: &str, target: &str, headers: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
+            let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+            let cookie = &self.cookie;
+            let length = if body.is_empty() && method == "GET" {
+                String::new()
+            } else {
+                format!("Content-Length: {}\r\n", body.len())
+            };
+            let head =
+                format!("{method} {target} HTTP/1.1\r\nConnection: close\r\nCookie: {cookie}\r\n{length}{headers}\r\n");
+            stream.write_all(head.as_bytes()).unwrap();
+            let _ = stream.write_all(body);
+            let mut answer = Vec::new();
+            let _ = stream.read_to_end(&mut answer);
+            let split = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8(answer[..split].to_vec()).unwrap();
+            (head[9..12].parse().unwrap(), head, answer[split + 4..].to_vec())
+        }
+
+        fn get(&self, target: &str) -> (u16, String) {
+            let (status, _, body) = self.ask("GET", target, "", b"");
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+
+        fn change(&self, method: &str, target: &str, body: &[u8]) -> u16 {
+            self.ask(method, target, "X-Mistry: 1\r\n", body).0
+        }
+    }
+
+    #[test]
+    fn serves_the_card_without_letting_games_change() {
+        let root = std::env::temp_dir().join(format!("mistry-web-{}", std::process::id()));
+        for (file, body) in [
+            ("games/SNES/F-Zero (USA).sfc", "123456789"),
+            ("games/X68000/boot.rom", "x"),
+            ("mistry/web/index.html", "<h1>hello</h1>"),
+            ("MiSTer.ini", "secret"),
+        ] {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), body).unwrap();
+        }
+        let site = Arc::new(Site::open(&root, Duration::ZERO).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || site.run(listener, &AtomicBool::new(false)));
+        let mut client = Client { port, cookie: String::new() };
+
+        // The page is open, the card is not.
+        assert!(client.get("/").1.contains("PIN"));
+        assert_eq!(client.get("/api/list?path=").0, 401);
+        assert_eq!(client.change("PUT", "/api/file?path=SNES/a.sfc", b"x"), 401);
+        assert_eq!(client.change("POST", "/api/login", b"000"), 401);
+        let pin = fs::read_to_string(root.join("mistry/web_pin")).unwrap();
+        let (status, head, _) = client.ask("POST", "/api/login", "X-Mistry: 1\r\n", pin.as_bytes());
+        assert_eq!(status, 200);
+        client.cookie = head.split("Set-Cookie: ").nth(1).unwrap().split(';').next().unwrap().to_string();
+
+        // Reading.
+        assert_eq!(client.get("/"), (200, "<h1>hello</h1>".into()));
+        let (_, list) = client.get("/api/list?path=");
+        assert!(list.contains("\"SNES\"") && !list.contains("X68000"), "{list}");
+        assert!(client.get("/api/list?path=SNES").1.contains("\"size\":9"));
+        assert_eq!(client.get("/api/crc32?path=SNES/F-Zero%20(USA).sfc").1, "\"CBF43926\"");
+        let part = client.ask("GET", "/api/file?path=SNES/F-Zero%20(USA).sfc", "Range: bytes=2-4\r\n", b"");
+        assert_eq!((part.0, part.2.as_slice()), (206, b"345".as_slice()));
+        assert_eq!(client.get("/api/stat?path=SNES/none").1, "null");
+
+        // Adding, never touching what is there.
+        assert_eq!(client.change("PUT", "/api/file?path=SNES/new.sfc", b"rom"), 200);
+        assert_eq!(fs::read(root.join("games/SNES/new.sfc")).unwrap(), b"rom");
+        assert_eq!(client.change("PUT", "/api/file?path=SNES/new.sfc", b"other"), 409);
+        assert_eq!(client.change("DELETE", "/api/file?path=SNES/new.sfc", b""), 403);
+        assert_eq!(client.change("POST", "/api/rename?path=SNES/new.sfc&to=SNES/b.sfc", b""), 403);
+        assert_eq!(client.change("POST", "/api/rename?path=.meta/a&to=SNES/b.sfc", b""), 403);
+        assert_eq!(client.change("PUT", "/api/file?path=Windows/new.sfc", b"rom"), 403);
+        assert_eq!(client.ask("PUT", "/api/file?path=SNES/c.sfc", "", b"rom").0, 403, "no header");
+        assert_eq!(fs::read(root.join("games/SNES/new.sfc")).unwrap(), b"rom");
+
+        // Its own notes, in Mistry's folder.
+        assert_eq!(client.change("PUT", "/api/file?path=.meta/SNES/a.json", b"{"), 200);
+        assert_eq!(client.change("PUT", "/api/file?path=.meta/SNES/a.json&append", b"}"), 200);
+        assert_eq!(fs::read(root.join("mistry/library/.meta/SNES/a.json")).unwrap(), b"{}");
+        assert_eq!(client.change("DELETE", "/api/file?path=.meta/SNES", b""), 200);
+
+        // Nothing outside.
+        for path in
+            ["../MiSTer.ini", "/etc/passwd", "SNES/../../MiSTer.ini", "%2e%2e/MiSTer.ini", ".meta/../../../MiSTer.ini"]
+        {
+            assert_eq!(client.get(&format!("/api/file?path={path}")).0, 400, "{path}");
+        }
+        assert_eq!(client.get("/../../MiSTer.ini").0, 400);
+        assert_eq!(client.change("DELETE", "/api/file?path=.", b""), 400);
+        assert_eq!(client.change("DELETE", "/api/file?path=", b""), 403);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn stops_when_told() {
+        let root = std::env::temp_dir().join(format!("mistry-stop-{}", std::process::id()));
+        fs::create_dir_all(root.join("mistry")).unwrap();
+        let server = Server::start(&root, 0).unwrap();
+        let port = server.port;
+        assert_eq!(Client { port, cookie: String::new() }.get("/").0, 200);
+        drop(server);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_cut_upload_leaves_nothing() {
+        let root = std::env::temp_dir().join(format!("mistry-cut-{}", std::process::id()));
+        fs::create_dir_all(root.join("games/SNES")).unwrap();
+        fs::create_dir_all(root.join("mistry")).unwrap();
+        let site = Site::open(&root, Duration::ZERO).unwrap();
+        assert!(site.write("SNES/a.sfc", &mut &b"half"[..], Some(8), false).is_err());
+        assert_eq!(fs::read_dir(root.join("games/SNES")).unwrap().count(), 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+}

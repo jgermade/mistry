@@ -2,7 +2,7 @@
 # Installs the current build on a MiSTer and runs tests/device_test.py there.
 # MiSTer.ini is changed only during the test; the device restores it by itself.
 #
-#   scripts/device-test.sh HOST pause|size|home     (MISTRY_SSH overrides the ssh command)
+#   scripts/device-test.sh HOST pause|size|home|state-snes|state-n64|systems|web     (MISTRY_SSH overrides the ssh command)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 host=$1 part=$2 ssh=${MISTRY_SSH:-ssh}
@@ -24,11 +24,12 @@ restore() {
 mkdir -p /media/fat/mistry && cp "$new/mistry" "$new/MiSTer_mistry" /media/fat/mistry/ || exit 1
 cp -p "$ini" "$keep" || exit 1
 trap restore EXIT
-sections=SNES; [ "$1" = home ] && sections="SNES MENU"
+sections=SNES; case "$1" in home|web) sections="SNES MENU" ;; esac; [ "$1" = state-n64 ] && sections=N64
+[ "$1" = systems ] && sections=
 for s in $sections; do printf '[%s]\r\nmain=mistry/MiSTer_mistry\r\n' $s >> "$ini"; done
 rm -rf /tmp/mistry-test /tmp/mistry-service.log
 touch /tmp/mistry-trace
-timeout 150 python3 "$new/device_test.py" "$1"; echo "rc=$?"
+timeout 180 python3 -u "$new/device_test.py" "$1"; echo "rc=$?"
 RUN
 COPYFILE_DISABLE=1 tar -C "$stage" -cf - . | $ssh "root@$host" "rm -rf /tmp/mistry-new; mkdir /tmp/mistry-new; tar -C /tmp/mistry-new --no-same-owner -xf -
   setsid bash /tmp/mistry-new/run.sh $part > /tmp/mistry-test.log 2>&1 < /dev/null &"

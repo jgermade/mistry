@@ -4,22 +4,33 @@
 use std::sync::Arc;
 
 use crate::canvas::{Image, Rect};
+use crate::font::font;
 
 #[derive(Clone, Debug)]
 pub enum Node {
     Fill(Rect, u32),
-    Text { x: i32, y: i32, scale: i32, colour: u32, shadow: bool, text: String },
-    Picture { x: i32, y: i32, image: Arc<Image> },
+    /// `y` is the top of the line; `px` one of the font's sizes.
+    Text {
+        x: i32,
+        y: i32,
+        px: i32,
+        colour: u32,
+        text: String,
+    },
+    Picture {
+        x: i32,
+        y: i32,
+        image: Arc<Image>,
+    },
 }
 
 impl PartialEq for Node {
     fn eq(&self, other: &Node) -> bool {
         match (self, other) {
             (Node::Fill(a, b), Node::Fill(c, d)) => a == c && b == d,
-            (
-                Node::Text { x, y, scale, colour, shadow, text },
-                Node::Text { x: x2, y: y2, scale: s2, colour: c2, shadow: h2, text: t2 },
-            ) => x == x2 && y == y2 && scale == s2 && colour == c2 && shadow == h2 && text == t2,
+            (Node::Text { x, y, px, colour, text }, Node::Text { x: x2, y: y2, px: p2, colour: c2, text: t2 }) => {
+                x == x2 && y == y2 && px == p2 && colour == c2 && text == t2
+            }
             (Node::Picture { x, y, image }, Node::Picture { x: x2, y: y2, image: i2 }) => {
                 x == x2 && y == y2 && Arc::ptr_eq(image, i2)
             }
@@ -29,21 +40,21 @@ impl PartialEq for Node {
 }
 
 impl Node {
-    pub fn text(x: i32, y: i32, scale: i32, colour: u32, text: impl Into<String>) -> Node {
-        Node::Text { x, y, scale, colour, shadow: false, text: text.into() }
+    pub fn text(x: i32, y: i32, px: i32, colour: u32, text: impl Into<String>) -> Node {
+        Node::Text { x, y, px, colour, text: text.into() }
     }
 
-    pub fn title(x: i32, y: i32, scale: i32, colour: u32, text: impl Into<String>) -> Node {
-        Node::Text { x, y, scale, colour, shadow: true, text: text.into() }
+    /// Centred on `x`.
+    pub fn centred(x: i32, y: i32, px: i32, colour: u32, text: impl Into<String>) -> Node {
+        let text = text.into();
+        Node::Text { x: x - font(px).width(&text) / 2, y, px, colour, text }
     }
 
     pub fn rect(&self) -> Rect {
         match self {
             Node::Fill(r, _) => *r,
-            Node::Text { x, y, scale, shadow, text, .. } => {
-                let extra = if *shadow { *scale } else { 0 };
-                Rect::new(*x, *y, text.chars().count() as i32 * 8 * scale + extra, 8 * scale + extra)
-            }
+            // Slanted ends of letters stick out a little.
+            Node::Text { x, y, px, text, .. } => Rect::new(x - 3, *y, font(*px).width(text) + 6, font(*px).line),
             Node::Picture { x, y, image } => Rect::new(*x, *y, image.w, image.h),
         }
     }
@@ -51,12 +62,7 @@ impl Node {
     fn draw(&self, canvas: &mut Image, clip: &Rect) {
         match self {
             Node::Fill(r, colour) => canvas.fill(clip, r, *colour),
-            Node::Text { x, y, scale, colour, shadow, text } => {
-                if *shadow {
-                    canvas.text(clip, x + scale, y + scale, *scale, 0xFF00_0000, text);
-                }
-                canvas.text(clip, *x, *y, *scale, *colour, text);
-            }
+            Node::Text { x, y, px, colour, text } => font(*px).draw(canvas, clip, *x, *y, *colour, text),
             Node::Picture { x, y, image } => canvas.blit(clip, image, *x, *y),
         }
     }
@@ -144,8 +150,8 @@ mod tests {
             .flat_map(|i| {
                 let colour = if i == selected { 0xFFFFC83D } else { 0xFF202020 };
                 [
-                    Node::Fill(Rect::new(10, 10 + i * 20, 80, 16), colour),
-                    Node::title(14, 14 + i * 20, 1, 0xFFFFFFFF, "ITEM"),
+                    Node::Fill(Rect::new(10, 10 + i * 20, 80, 17), colour),
+                    Node::text(14, 7 + i * 20, 19, 0xFFFFFFFF, "Item"),
                 ]
             })
             .collect()

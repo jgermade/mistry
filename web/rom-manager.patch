@@ -1,0 +1,409 @@
+diff --git a/src/components/FileTreeHeader.html b/src/components/FileTreeHeader.html
+index 300bac5..a987b6c 100644
+--- a/src/components/FileTreeHeader.html
++++ b/src/components/FileTreeHeader.html
+@@ -1,5 +1,5 @@
+ <!-- The tree's title and its toolbar. Emits `create-folder`, `add-files` and `delete-selected`. -->
+-<script :setup="{ busy = false, hasSelection = false, title = 'Library', labels = {} }" lang="ts">
++<script :setup="{ busy = false, hasSelection = false, canDelete = true, title = 'Library', labels = {} }" lang="ts">
+   const Icon = await import('./Icon.html')
+ </script>
+ 
+@@ -12,7 +12,7 @@
+     <button @click="$emit('add-files')" :disabled="busy" :title="labels.addFiles ?? 'Add files'">
+       <Icon name="plus" />
+     </button>
+-    <button @click="$emit('delete-selected')" :disabled="busy || !hasSelection" :title="labels.delete ?? 'Delete'">
++    <button :if="canDelete" @click="$emit('delete-selected')" :disabled="busy || !hasSelection" :title="labels.delete ?? 'Delete'">
+       <Icon name="trash" />
+     </button>
+   </div>
+diff --git a/src/lib/LibraryScanService.ts b/src/lib/LibraryScanService.ts
+index 9e21ce5..a320438 100644
+--- a/src/lib/LibraryScanService.ts
++++ b/src/lib/LibraryScanService.ts
+@@ -205,7 +205,7 @@ export async function scanSystem(
+       }
+     }
+ 
+-    crc32 ??= await streamCRC32(await node.readStream(file.path));
++    crc32 ??= (await node.storedCRC32?.(file.path)) ?? (await streamCRC32(await node.readStream(file.path)));
+ 
+     fresh.set(file.path, { size: stat.size, mtime: stat.mtime, crc32 });
+     result.push({ path: file.path, size: stat.size, crc32 });
+diff --git a/src/lib/MisterAdapter.ts b/src/lib/MisterAdapter.ts
+new file mode 100644
+index 0000000..1a02e9c
+--- /dev/null
++++ b/src/lib/MisterAdapter.ts
+@@ -0,0 +1,82 @@
++import type { ByteRange, VFSAdapter, VFSListEntry, VFSStat } from '@cloudauthn/vfs-sync';
++
++/**
++ * The library when rom-manager is served by a MiSTer running Mistry: its SD card, over
++ * the same origin. The server keeps `.meta/` and `.vfs/` in Mistry's own folder and
++ * everything else under `games/`, where it takes new files but never replaces, moves or
++ * deletes one.
++ */
++export class MisterAdapter implements VFSAdapter {
++  readonly name = 'MiSTer';
++
++  private async call(method: string, name: string, query: Record<string, string>, init: RequestInit = {}): Promise<Response> {
++    const response = await fetch(`/api/${name}?${new URLSearchParams(query)}`.replace(/\+/g, '%20'), {
++      ...init,
++      method,
++      headers: { ...init.headers, 'X-Mistry': '1' },
++    });
++    if (response.ok) return response;
++    // The PIN changed: the server answers the page itself with the question.
++    if (response.status === 401) location.reload();
++    const reason = await response.json().then((it) => it.error as string).catch(() => `HTTP ${response.status}`);
++    throw new Error(reason);
++  }
++
++  private async json<T>(method: string, name: string, query: Record<string, string>): Promise<T> {
++    return (await this.call(method, name, query)).json() as Promise<T>;
++  }
++
++  list(path: string): Promise<VFSListEntry[]> {
++    return this.json('GET', 'list', { path });
++  }
++
++  stat(path: string): Promise<VFSStat | null> {
++    return this.json('GET', 'stat', { path });
++  }
++
++  /** Worked out by the MiSTer, so a game does not cross the network only to be identified. */
++  crc32(path: string): Promise<string> {
++    return this.json('GET', 'crc32', { path });
++  }
++
++  async read(path: string): Promise<Uint8Array> {
++    return new Uint8Array(await (await this.call('GET', 'file', { path })).arrayBuffer());
++  }
++
++  private ranged(path: string, { start = 0, end }: ByteRange = {}): Promise<Response> {
++    const last = end === undefined ? '' : String(end - 1);
++    return this.call('GET', 'file', { path }, start || last ? { headers: { Range: `bytes=${start}-${last}` } } : {});
++  }
++
++  async readRange(path: string, range?: ByteRange): Promise<Uint8Array> {
++    if (range?.end !== undefined && range.end <= (range.start ?? 0)) return new Uint8Array();
++    const response = await this.ranged(path, range);
++    const bytes = new Uint8Array(await response.arrayBuffer());
++    // A range past the end is answered with the whole file.
++    return range && response.status === 200 ? bytes.slice(range.start ?? 0, range.end) : bytes;
++  }
++
++  async readStream(path: string, range?: ByteRange): Promise<ReadableStream<Uint8Array>> {
++    return (await this.ranged(path, range)).body!;
++  }
++
++  async write(path: string, data: Uint8Array): Promise<void> {
++    await this.call('PUT', 'file', { path }, { body: data as BodyInit });
++  }
++
++  async append(path: string, data: Uint8Array): Promise<void> {
++    await this.call('PUT', 'file', { path, append: '1' }, { body: data as BodyInit });
++  }
++
++  async mkdir(path: string): Promise<void> {
++    await this.call('POST', 'mkdir', { path });
++  }
++
++  async rename(oldPath: string, newPath: string): Promise<void> {
++    await this.call('POST', 'rename', { path: oldPath, to: newPath });
++  }
++
++  async delete(path: string): Promise<void> {
++    await this.call('DELETE', 'file', { path });
++  }
++}
+diff --git a/src/lib/StorageService.ts b/src/lib/StorageService.ts
+index fc1bf41..ad68c27 100644
+--- a/src/lib/StorageService.ts
++++ b/src/lib/StorageService.ts
+@@ -8,6 +8,9 @@ import {
+   type SyncResult,
+ } from '@cloudauthn/vfs-sync';
+ 
++import { isMistry } from './host';
++import { MisterAdapter } from './MisterAdapter';
++
+ /**
+  * Where the library lives inside the origin-private file system. Namespaced, because the
+  * origin may be shared: served from play.germade.dev, the launcher's own folders sit next
+@@ -20,6 +23,7 @@ export const LIBRARY_ORIGIN_ID = 'library';
+ 
+ /** Whether this browser can hold the library at all (OPFS). */
+ export function isLibraryAvailable(): boolean {
++  if (isMistry) return true;
+   try {
+     return isOPFSAvailable();
+   } catch {
+@@ -29,6 +33,7 @@ export function isLibraryAvailable(): boolean {
+ 
+ /** Whether a real folder can be opened (File System Access API: desktop Chromium). */
+ export function canOpenFolders(): boolean {
++  if (isMistry) return false;
+   return typeof (globalThis as { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function';
+ }
+ 
+@@ -79,7 +84,7 @@ export class StorageNode {
+    * never loses permission, so it is there on every start, on phones too.
+    */
+   async initializeLibrary(path: string = LIBRARY_PATH): Promise<void> {
+-    const adapter = await OPFSAdapter.open({ path });
++    const adapter = isMistry ? new MisterAdapter() : await OPFSAdapter.open({ path });
+     await this.attach(adapter, 'library', 'library');
+   }
+ 
+@@ -196,6 +201,11 @@ export class StorageNode {
+     return this.requireNode().readStream(path);
+   }
+ 
++  /** The CRC32 of a file when its storage can work it out by itself. */
++  async storedCRC32(path: string): Promise<string | undefined> {
++    return this.adapter instanceof MisterAdapter ? this.adapter.crc32(path) : undefined;
++  }
++
+   /**
+    * Every file below a folder, depth first.
+    *
+diff --git a/src/lib/host.ts b/src/lib/host.ts
+index 7926a9f..d62d7cb 100644
+--- a/src/lib/host.ts
++++ b/src/lib/host.ts
+@@ -7,5 +7,11 @@ export const HOST: string | undefined = import.meta.env.VITE_HOST || undefined;
+ 
+ export const isPlayGermade = HOST === 'play.germade';
+ 
++/**
++ * `VITE_HOST=mistry`: served by a MiSTer, whose SD card is the library. Its games stay as they
++ * are, so nothing here organizes, moves or deletes them.
++ */
++export const isMistry = HOST === 'mistry';
++
+ /** The launcher's root, same origin: rom-manager sits at `/roms/` under it. */
+ export const LAUNCHER_BASE = '/';
+diff --git a/src/lib/messages/en.yaml b/src/lib/messages/en.yaml
+index 09a2005..5c1eaff 100644
+--- a/src/lib/messages/en.yaml
++++ b/src/lib/messages/en.yaml
+@@ -343,6 +343,7 @@ system:
+   path: 'Path'
+   about: 'About this System'
+   extensions: 'Usual file extensions'
++  covers: 'Download the covers of these games'
+   key: 'System key'
+   medium:
+     disc: 'Disc System'
+@@ -437,6 +438,7 @@ progress:
+   copyingOf: 'Copying {file} ({done} of {total})…'
+   adding: 'Adding {file}…'
+   addingOf: 'Adding {file} ({done} of {total})…'
++  covers: 'Downloading covers: {done} of {total}'
+ 
+ modal:
+   confirm: 'Confirm'
+diff --git a/src/lib/messages/es.yaml b/src/lib/messages/es.yaml
+index 9bce088..1724b59 100644
+--- a/src/lib/messages/es.yaml
++++ b/src/lib/messages/es.yaml
+@@ -342,6 +342,7 @@ system:
+   path: 'Ruta'
+   about: 'Sobre este Sistema'
+   extensions: 'Extensiones habituales'
++  covers: 'Descargar las carátulas de estos juegos'
+   key: 'Clave del Sistema'
+   medium:
+     disc: 'Sistema de disco'
+@@ -436,6 +437,7 @@ progress:
+   copyingOf: 'Copiando {file} ({done} de {total})…'
+   adding: 'Añadiendo {file}…'
+   addingOf: 'Añadiendo {file} ({done} de {total})…'
++  covers: 'Descargando carátulas: {done} de {total}'
+ 
+ modal:
+   confirm: 'Confirmar'
+diff --git a/src/views/FileTree.html b/src/views/FileTree.html
+index b66f935..2d2108f 100644
+--- a/src/views/FileTree.html
++++ b/src/views/FileTree.html
+@@ -33,6 +33,7 @@
+     { contains, DRAG_MIME, isHiddenName, join, nameOf, parentOf, parseDraggedPaths, ROOT, systemOfPath },
+     { iconNameOf },
+     { t },
++    { isMistry },
+   ] = await $importAll([
+     '../components/Icon.html',
+     '../components/SystemFolderIcon.html',
+@@ -42,6 +43,7 @@
+     '../helpers/tree',
+     '../helpers/file-icons',
+     '../lib/ui-state',
++    '../lib/host',
+   ])
+ 
+   type Row = VisibleRow & { open: boolean }
+@@ -433,7 +435,7 @@
+   }
+ 
+   const moveInto = async (directory: string, paths: string[]) => {
+-    if (!node.move) return
++    if (!node.move || isMistry) return
+     const valid = paths.filter((path) => !contains(path, directory))
+     if (valid.length === 0) return
+     await run(async () => {
+@@ -535,6 +537,7 @@
+   <FileTreeHeader
+     :busy="busy"
+     :has-selection="selectionCount > 0"
++    :can-delete="!isMistry"
+     :labels="{ newFolder: labels.collapseAll, addFiles: labels.expandAll, delete: labels.delete }"
+     @create-folder="onCreateFolder()"
+     @add-files="$self('.file-tree-input')?.click()"
+diff --git a/src/views/ROMExplorer.html b/src/views/ROMExplorer.html
+index 975da44..59cabcc 100644
+--- a/src/views/ROMExplorer.html
++++ b/src/views/ROMExplorer.html
+@@ -20,7 +20,7 @@
+     { storageService, LIBRARY_ORIGIN_ID, canOpenFolders, isLibraryAvailable }, { LibraryStorageService }, { RomLibrary, gameNameOf, systemOf }, { GameCatalogService }, { CoverService }, { OrganizeService }, { RomIntakeService, isPlaced },
+     { ROMDatasetService }, { isWizardFolder, WizardConfigService }, { setThemeMode }, { setLocalePreference }, { HandleStoreService },
+     { buildWizardTree }, { isSharedCover, pickCover }, { imageExtensionOf, isImageName, regionOfScope }, { filterPlanForPath }, { storeService }, { ui, t },
+-    { LibraryIndexService }, { ModService }, { gameIdOf }, { isPatchName }, { isPlayGermade, LAUNCHER_BASE }, { PlayGermadeMigration },
++    { LibraryIndexService }, { ModService }, { gameIdOf }, { isPatchName }, { isPlayGermade, isMistry, LAUNCHER_BASE }, { PlayGermadeMigration },
+   ] = await $importAll([
+     './Header.html', './WelcomePanel.html', './FileTree.html', './RomDetails.html', './MobilePanels.html',
+     './PreferencesModal.html', './MediaDropModal.html', './RomIntakeModal.html', './OrganizePanel.html', '../components/ConfirmModal.html',
+@@ -215,6 +215,30 @@
+   }
+   $: cacheCovers(activeNode, game, records)
+ 
++  /**
++   * On a MiSTer the covers are for its own screen too, so a whole system can be had at once:
++   * the preferred one of each game there, one at a time.
++   */
++  let coversBusy = false
++  const fetchCovers = async (path: string) => {
++    const node = activeNode
++    if (!node || coversBusy) return
++    coversBusy = true
++    try {
++      const games = (groupedRows.get(path) ?? []).filter((row: any) => row.kind === 'group' && row.paths.length > 0) as WizardGame[]
++      for (const [done, one] of games.entries()) {
++        notice = t('progress.covers', { done, total: games.length })
++        const system = systemOf(one.paths[0])
++        const stored = await CoverService.storedCovers(node, system, one.id)
++        const cover = pickCover(one.covers, { present: one.presentRegions, order: regionOrder, stored })
++        if (cover && !cover.file) await CoverService.cache(node, system, one.id, cover).catch(() => false)
++      }
++    } finally {
++      notice = undefined
++      coversBusy = false
++    }
++  }
++
+   const releaseCovers = () => {
+     for (const url of book.objectUrls) URL.revokeObjectURL(url)
+     book.objectUrls = []
+@@ -1022,7 +1046,7 @@
+       const node = storageService.createNodeInstance()
+       await node.initializeLibrary()
+       storageNodes = new Map(storageNodes).set(LIBRARY_ORIGIN_ID, node)
+-      storeService.addOrigin({ id: LIBRARY_ORIGIN_ID, name: t('library.name'), path: 'OPFS', selection: [], kind: 'library' })
++      storeService.addOrigin({ id: LIBRARY_ORIGIN_ID, name: isMistry ? 'MiSTer' : t('library.name'), path: isMistry ? 'MiSTer' : 'OPFS', selection: [], kind: 'library' })
+       if (isPlayGermade) void migrateFromLauncher(node)
+     } catch (err) {
+       storeService.setError(err instanceof Error ? err.message : t('errors.library'))
+@@ -1103,6 +1127,8 @@
+         :game="detailsGame"
+         :folder="folder"
+         :wizard-folder="wizardFolder"
++        :covers-ready="isMistry && !coversBusy && groupedRows.has(folder)"
++        @fetch-covers="fetchCovers(folder)"
+         :game-cover="gameCover"
+         :records="records"
+         :stats="stats"
+@@ -1111,8 +1137,8 @@
+         :on-save="save"
+         :on-save-many="saveMany"
+         :load-content="loadContent"
+-        :can-organize="true"
+-        :can-remove="true"
++        :can-organize="!isMistry"
++        :can-remove="!isMistry"
+         :back="back"
+         :mods="gameMods?.mods ?? []"
+         :mod-actions="modActions"
+@@ -1135,7 +1161,7 @@
+       :can-group="canGroup"
+       :is-grouped="isGrouped"
+       :grouped-rows="groupedRows"
+-      :can-organize="true"
++      :can-organize="!isMistry"
+       :notice="notice ?? (organize ? undefined : organizeBusy)"
+       :refresh-token="refreshToken"
+       @selection-change="selectionChange($event.detail)"
+@@ -1156,6 +1182,8 @@
+         :game="detailsGame"
+         :folder="folder"
+         :wizard-folder="wizardFolder"
++        :covers-ready="isMistry && !coversBusy && groupedRows.has(folder)"
++        @fetch-covers="fetchCovers(folder)"
+         :game-cover="gameCover"
+         :records="records"
+         :stats="stats"
+@@ -1164,8 +1192,8 @@
+         :on-save="save"
+         :on-save-many="saveMany"
+         :load-content="loadContent"
+-        :can-organize="true"
+-        :can-remove="true"
++        :can-organize="!isMistry"
++        :can-remove="!isMistry"
+         :back="back"
+         :mods="gameMods?.mods ?? []"
+         :mod-actions="modActions"
+diff --git a/src/views/RomDetails.html b/src/views/RomDetails.html
+index d0d118f..706569a 100644
+--- a/src/views/RomDetails.html
++++ b/src/views/RomDetails.html
+@@ -13,7 +13,7 @@
+   system's) through `modActions` (see GameMods).
+ -->
+ <script
+-  :setup="{ paths = [], game = undefined, folder = undefined, wizardFolder = false, gameCover = undefined, records, stats, covers, editing = false, onSave, onSaveMany, loadContent, canOrganize = false, canRemove = false, back = undefined, mods = [], modActions = undefined }"
++  :setup="{ paths = [], game = undefined, folder = undefined, wizardFolder = false, coversReady = false, gameCover = undefined, records, stats, covers, editing = false, onSave, onSaveMany, loadContent, canOrganize = false, canRemove = false, back = undefined, mods = [], modActions = undefined }"
+   lang="ts"
+ >
+   const [Icon, SystemDetails, MetadataEditor, { CRC32_SIZE_LIMIT, emptyRecord, gameNameOf }, { t }] = await $importAll([
+@@ -45,7 +45,7 @@
+   @select-file="$emit('select-file', $event.detail)"
+   @organize="$emit('organize', $event.detail)"
+ />
+-<SystemDetails :elseif="showsFolder" :folder="folder" :wizard="wizardFolder" />
++<SystemDetails :elseif="showsFolder" :folder="folder" :wizard="wizardFolder" :covers-ready="coversReady" @fetch-covers="$emit('fetch-covers')" />
+ <div :elseif="paths.length === 0" class="empty-state">{{ t('details.empty') }}</div>
+ <RomBatchEditor
+   :elseif="paths.length > 1 && editing && selectedRecords.length === paths.length"
+diff --git a/src/views/SystemDetails.html b/src/views/SystemDetails.html
+index 762a002..b80e774 100644
+--- a/src/views/SystemDetails.html
++++ b/src/views/SystemDetails.html
+@@ -1,5 +1,5 @@
+ <!-- A folder picked in the tree: its system (when the folder is one), or a plain collection. -->
+-<script :setup="{ folder = '', wizard = false }" lang="ts">
++<script :setup="{ folder = '', wizard = false, coversReady = false }" lang="ts">
+   const [SystemLogo, { getSystemInfo }, { t }] = await $importAll([
+     '../components/SystemLogo.html',
+     '../helpers/system-info',
+@@ -47,6 +47,8 @@
+     </div>
+   </div>
+ 
++  <button :if="coversReady" class="btn-apply" @click="$emit('fetch-covers')">{{ t('system.covers') }}</button>
++
+   <div class="system-description-box">
+     <h4>{{ t('system.about') }}</h4>
+     <p class="system-description">{{ info.description }}</p>

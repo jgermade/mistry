@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mistry</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-content: center; text-align: center; padding: 1rem;
+         font: 1.1rem/1.5 system-ui, sans-serif; color: #f5f5fa; background: linear-gradient(#0a0c1a, #30163e); }
+  h1 { font-weight: 500; margin: 0; }
+  p { color: #96c3f0; margin: .5rem 0 1.5rem; }
+  input { font: 2rem ui-monospace, monospace; letter-spacing: .4em; width: 6.6em; padding: .4em 0 .4em .4em; text-align: center;
+          color: inherit; background: #141622; border: 1px solid #5a6078; border-radius: .3em; }
+  input:focus { outline: 3px solid #ffe65a; }
+  #error { color: #ffe65a; min-height: 1.5em; }
+</style>
+<h1>Mistry</h1>
+<p id="hint">Type the PIN shown on the MiSTer, in Home, under Web</p>
+<form><input id="pin" aria-labelledby="hint" inputmode="numeric" autocomplete="off" maxlength="6" autofocus></form>
+<p id="error" role="alert"></p>
+<script>
+  const text = navigator.language.startsWith('es')
+    ? { hint: 'Escribe el PIN que sale en la MiSTer, en Home, en Web', wrong: 'Ese no es el PIN', gone: 'La MiSTer no responde' }
+    : { hint: document.getElementById('hint').textContent, wrong: 'That is not the PIN', gone: 'The MiSTer does not answer' };
+  const [hint, pin, error] = ['hint', 'pin', 'error'].map((id) => document.getElementById(id));
+  hint.textContent = text.hint;
+  async function enter(event) {
+    event?.preventDefault();
+    if (pin.value.trim().length < 6 || pin.disabled) return;
+    pin.disabled = true;
+    try {
+      const answer = await fetch('/api/login', { method: 'POST', headers: { 'X-Mistry': '1' }, body: pin.value.trim() });
+      if (answer.ok) return location.reload();
+      error.textContent = text.wrong;
+    } catch {
+      error.textContent = text.gone;
+    }
+    pin.disabled = false;
+    pin.value = '';
+    pin.focus();
+  }
+  pin.addEventListener('input', () => enter());
+  document.querySelector('form').addEventListener('submit', enter);
+</script>
+</html>

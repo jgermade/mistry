@@ -1,31 +1,125 @@
 //! The games on the MiSTer. Read only: nothing under `games/` is ever written.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
+/// How a core takes a kind of file: the menu entry's type and number.
 #[derive(Debug, PartialEq)]
-pub struct System {
-    /// Folder under `games/`, and the core name.
-    pub id: &'static str,
-    pub rbf: &'static str,
+pub struct Entry {
     pub extensions: &'static [&'static str],
-    /// How the core loads a file: seconds to wait and menu index.
-    pub delay: u8,
+    /// 'f' for a file that is sent whole, 's' for a mounted image.
+    pub kind: char,
     pub index: u8,
 }
 
-pub const SYSTEMS: &[System] = &[
-    System { id: "NES", rbf: "_Console/NES", extensions: &["nes"], delay: 2, index: 1 },
-    System { id: "SNES", rbf: "_Console/SNES", extensions: &["sfc", "smc"], delay: 2, index: 0 },
-    System { id: "N64", rbf: "_Console/N64", extensions: &["n64", "z64", "v64"], delay: 1, index: 1 },
-    System { id: "GBA", rbf: "_Console/GBA", extensions: &["gba"], delay: 2, index: 1 },
-    System { id: "SMS", rbf: "_Console/SMS", extensions: &["sms"], delay: 1, index: 1 },
-    System { id: "MegaDrive", rbf: "_Console/MegaDrive", extensions: &["md", "gen", "bin", "smd"], delay: 1, index: 1 },
+const fn rom(index: u8, extensions: &'static [&'static str]) -> Entry {
+    Entry { extensions, kind: 'f', index }
+}
+
+const fn disc(index: u8) -> Entry {
+    Entry { extensions: &["cue", "chd"], kind: 's', index }
+}
+
+#[derive(Debug)]
+pub struct System {
+    /// Folder under `games/`, and the core name.
+    pub id: &'static str,
+    pub name: &'static str,
+    pub rbf: &'static str,
+    /// The core runs under the name of the folder instead of its own.
+    pub renamed: bool,
+    pub entries: &'static [Entry],
+    /// Of the tiles of games without a cover.
+    pub colour: u32,
+}
+
+impl PartialEq for System {
+    fn eq(&self, other: &System) -> bool {
+        self.id == other.id
+    }
+}
+
+const fn system_of(
+    id: &'static str,
+    name: &'static str,
+    rbf: &'static str,
+    colour: u32,
+    entries: &'static [Entry],
+) -> System {
+    System { id, name, rbf, renamed: false, entries, colour: 0xFF00_0000 | colour }
+}
+
+const fn renamed(system: System) -> System {
+    System { renamed: true, ..system }
+}
+
+/// Entry numbers come from the CONF_STR of each core: the digit after F or S, or 0.
+pub static SYSTEMS: &[System] = &[
+    system_of("NES", "NES", "_Console/NES", 0x7A2A2A, &[rom(0, &["nes", "fds"])]),
+    system_of("SNES", "SNES", "_Console/SNES", 0x4A3F7F, &[rom(1, &["sfc", "smc"])]),
+    system_of("N64", "Nintendo 64", "_Console/N64", 0x23604A, &[rom(1, &["n64", "z64", "v64"])]),
+    system_of("GAMEBOY", "Game Boy", "_Console/Gameboy", 0x56662E, &[rom(1, &["gb", "gbc"])]),
+    renamed(system_of("GBC", "Game Boy Color", "_Console/Gameboy", 0x5D3B80, &[rom(1, &["gbc", "gb"])])),
+    system_of("SGB", "Super Game Boy", "_Console/SGB", 0x55506E, &[rom(1, &["gb", "gbc"])]),
+    system_of("GBA", "Game Boy Advance", "_Console/GBA", 0x3B3A86, &[rom(0, &["gba"])]),
+    system_of("VirtualBoy", "Virtual Boy", "_Console/VirtualBoy", 0x801818, &[rom(1, &["vb"])]),
+    system_of("PokemonMini", "Pokémon mini", "_Console/PokemonMini", 0x6E6424, &[rom(1, &["min"])]),
+    system_of("SMS", "Master System", "_Console/SMS", 0x8A2432, &[rom(1, &["sms", "sg"]), rom(2, &["gg"])]),
+    renamed(system_of("GameGear", "Game Gear", "_Console/SMS", 0x1F5570, &[rom(2, &["gg"]), rom(1, &["sms"])])),
+    system_of("MegaDrive", "Mega Drive", "_Console/MegaDrive", 0x28406E, &[rom(1, &["md", "gen", "bin", "smd"])]),
+    system_of("S32X", "32X", "_Console/S32X", 0x6B4A20, &[rom(0, &["32x"])]),
+    system_of("MegaCD", "Mega CD", "_Console/MegaCD", 0x2B4C5E, &[disc(0)]),
+    system_of("Saturn", "Saturn", "_Console/Saturn", 0x3D4654, &[disc(0)]),
+    system_of("PSX", "PlayStation", "_Console/PSX", 0x4A5262, &[disc(1), rom(1, &["exe"])]),
+    system_of("TGFX16", "PC Engine", "_Console/TurboGrafx16", 0x8A4A1E, &[rom(0, &["pce"]), rom(1, &["sgx"]), disc(0)]),
+    system_of("NEOGEO", "Neo Geo", "_Console/NeoGeo", 0x7E6420, &[rom(1, &["neo", "zip"])]),
+    system_of("NGPC", "Neo Geo Pocket", "_Console/NGPC", 0x33566E, &[rom(1, &["ngp", "ngc", "npc"])]),
+    system_of("WonderSwan", "WonderSwan", "_Console/WonderSwan", 0x3F5F66, &[rom(1, &["ws", "wsc"])]),
+    renamed(system_of(
+        "WonderSwanColor",
+        "WonderSwan Color",
+        "_Console/WonderSwan",
+        0x2F6A60,
+        &[rom(1, &["wsc", "ws"])],
+    )),
+    renamed(system_of("Atari2600", "Atari 2600", "_Console/Atari7800", 0x74401F, &[rom(1, &["a26", "bin"])])),
+    system_of("ATARI7800", "Atari 7800", "_Console/Atari7800", 0x5E4A3A, &[rom(1, &["a78"])]),
+    system_of("AtariLynx", "Atari Lynx", "_Console/AtariLynx", 0x7A5A18, &[rom(0, &["lnx", "lyx"])]),
+    system_of("Jaguar", "Jaguar", "_Console/Jaguar", 0x7C1F24, &[rom(1, &["jag", "j64"])]),
+    system_of("Coleco", "ColecoVision", "_Console/ColecoVision", 0x37517A, &[rom(0, &["col"])]),
+    system_of("VECTREX", "Vectrex", "_Console/Vectrex", 0x2E4A5A, &[rom(1, &["vec"])]),
+    system_of("ODYSSEY2", "Odyssey 2", "_Console/Odyssey2", 0x5A5A2A, &[rom(1, &["bin"])]),
+    system_of(ARCADE, "Arcade", "", 0x8A2A66, &[rom(0, &["mra"])]),
 ];
+
+/// Its games are the files of the stock Arcade menu.
+const ARCADE: &str = "_Arcade";
+const NEOGEO: &str = "NEOGEO";
 
 pub fn system(core: &str) -> Option<&'static System> {
     SYSTEMS.iter().find(|s| s.id.eq_ignore_ascii_case(core))
+}
+
+impl System {
+    fn folder(&self, root: &Path) -> PathBuf {
+        if self.id == ARCADE {
+            root.join(ARCADE)
+        } else {
+            root.join("games").join(self.id)
+        }
+    }
+
+    fn entry(&self, name: &str) -> Option<&'static Entry> {
+        self.entries.iter().find(|e| has_extension(name, e.extensions))
+    }
+
+    /// Zips hold games, except where they are the game.
+    fn opens_zips(&self) -> bool {
+        self.id != ARCADE && self.id != NEOGEO
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,17 +131,50 @@ pub struct Game {
 }
 
 impl Game {
-    pub fn mgl(&self) -> String {
+    /// What the main program has to load: the arcade game itself, or a launch file
+    /// written to `mgl`.
+    pub fn launcher(&self, root: &Path, mgl: &Path) -> std::io::Result<PathBuf> {
+        if self.system.id == ARCADE {
+            return Ok(self.system.folder(root).join(&self.path));
+        }
+        fs::write(mgl, self.mgl(root))?;
+        Ok(mgl.to_path_buf())
+    }
+
+    fn mgl(&self, root: &Path) -> String {
+        let entry = self.system.entry(&self.path).unwrap_or(&self.system.entries[0]);
+        let name = if self.system.renamed { format!("<setname>{}</setname>\n", self.system.id) } else { String::new() };
+        // Two seconds is what the slowest cores need before they take a file.
         format!(
-            "<mistergamedescription>\n<rbf>{}</rbf>\n<file delay=\"{}\" type=\"f\" index=\"{}\" path=\"{}\"/>\n</mistergamedescription>\n",
-            self.system.rbf, self.system.delay, self.system.index, xml_escape(&self.path)
+            "<mistergamedescription>\n<rbf>{}</rbf>\n{name}<file delay=\"2\" type=\"{}\" index=\"{}\" path=\"{}\"/>\n</mistergamedescription>\n",
+            self.system.rbf, entry.kind, self.index(root, entry), xml_escape(&self.path)
         )
+    }
+
+    /// The SNES core moved its games from entry 0 to 1 when it got save states, on 2025-07-07.
+    /// With the wrong entry nothing is loaded.
+    fn index(&self, root: &Path, entry: &Entry) -> u8 {
+        if self.system.id != "SNES" {
+            return entry.index;
+        }
+        let dates = fs::read_dir(root.join("_Console")).into_iter().flatten().flatten().filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            Some(name.strip_prefix("SNES_")?.strip_suffix(".rbf")?.to_string())
+        });
+        // Dates are written as YYYYMMDD, so they sort as text.
+        dates.max().map_or(entry.index, |newest| (newest.as_str() >= "20250707") as u8)
     }
 
     /// The title without region and revision tags.
     pub fn short_title(&self) -> &str {
         let end = self.title.find(" (").filter(|&i| i > 0).unwrap_or(self.title.len());
         &self.title[..end]
+    }
+
+    fn exists(&self, root: &Path) -> bool {
+        // The file, or the zip that holds it.
+        let zip = self.path.to_ascii_lowercase().find(".zip/").map(|i| &self.path[..i + 4]);
+        self.system.folder(root).join(zip.unwrap_or(&self.path)).exists()
     }
 }
 
@@ -60,86 +187,345 @@ fn has_extension(name: &str, extensions: &[&str]) -> bool {
 }
 
 fn stem(name: &str) -> &str {
-    name.rsplit_once('.').map_or(name, |(s, _)| s)
+    let name = name.rsplit('/').next().unwrap_or(name);
+    name.rsplit_once('.').map_or(name, |(stem, _)| stem)
+}
+
+/// Folders inside a system's folder are looked into this deep.
+const DEPTH: usize = 4;
+
+/// Calls `found` with the relative path of every file, until it returns false.
+fn walk(folder: &Path, inside: &str, depth: usize, found: &mut dyn FnMut(&str, &fs::DirEntry) -> bool) -> bool {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = if inside.is_empty() { name.clone() } else { format!("{inside}/{name}") };
+        let keep_going = match entry.file_type() {
+            Ok(t) if t.is_dir() => depth == 0 || walk(&entry.path(), &path, depth - 1, found),
+            Ok(_) => found(&path, &entry),
+            Err(_) => true,
+        };
+        if !keep_going {
+            return false;
+        }
+    }
+    true
+}
+
+fn depth(system: &System) -> usize {
+    if system.id == ARCADE {
+        0 // below are the cores and the alternative versions
+    } else {
+        DEPTH
+    }
+}
+
+/// Whether the system is worth a tab. Much faster than `scan`, as it opens nothing.
+pub fn has_games(root: &Path, system: &System) -> bool {
+    !walk(&system.folder(root), "", depth(system), &mut |path, _| {
+        system.entry(path).is_none() && !(system.opens_zips() && has_extension(path, &["zip"]))
+    })
 }
 
 pub fn scan(root: &Path, system: &'static System) -> Vec<Game> {
-    let folder = root.join("games").join(system.id);
-    let mut games: Vec<Game> = fs::read_dir(&folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().into_string().ok()?;
-            if name.starts_with('.') || entry.file_type().ok()?.is_dir() {
-                return None;
+    let folder = system.folder(root);
+    let mut names = HashMap::new();
+    if system.id == NEOGEO {
+        names = romset_names(&fs::read_to_string(folder.join("romsets.xml")).unwrap_or_default());
+    }
+    let mut zips = ZipIndex::open(root, system);
+    let mut games = Vec::new();
+    walk(&folder, "", depth(system), &mut |path, entry| {
+        let title = stem(path);
+        if system.entry(path).is_some() {
+            let title = names.get(&title.to_lowercase()).cloned().unwrap_or_else(|| title.to_string());
+            // The other zips next to the Neo Geo games are for the arcade cores.
+            if names.is_empty() || !has_extension(path, &["zip"]) || names.contains_key(&stem(path).to_lowercase()) {
+                games.push(Game { system, title, path: path.to_string() });
             }
-            let path = if has_extension(&name, system.extensions) {
-                name.clone()
-            } else if has_extension(&name, &["zip"]) {
-                format!("{name}/{}", single_rom(&folder.join(&name), system.extensions)?)
-            } else {
-                return None;
-            };
-            Some(Game { system, title: stem(&name).to_string(), path })
-        })
-        .collect();
+        } else if system.opens_zips() && has_extension(path, &["zip"]) {
+            let inside = zips.roms(path, entry, system);
+            for rom in inside {
+                // A zip with a single game is named after it, usually better than the file inside.
+                let title = if inside.len() == 1 { title } else { stem(rom) };
+                games.push(Game { system, title: title.to_string(), path: format!("{path}/{rom}") });
+            }
+        }
+        true
+    });
+    zips.close();
     games.sort_by_cached_key(|g| g.title.to_lowercase());
     games
 }
 
-/// A zip with exactly one file, a ROM, is a game. Bigger zips are collections.
-fn single_rom(path: &Path, extensions: &[&str]) -> Option<String> {
-    let mut file = fs::File::open(path).ok()?;
-    let size = file.seek(SeekFrom::End(0)).ok()?;
-    let tail_len = size.min(22 + 65535);
-    file.seek(SeekFrom::Start(size - tail_len)).ok()?;
-    let mut tail = Vec::new();
-    file.read_to_end(&mut tail).ok()?;
-    let end = tail.windows(4).rposition(|w| w == b"PK\x05\x06")?;
-    let u16_at = |b: &[u8], i: usize| Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?));
-    if u16_at(&tail, end + 10)? != 1 {
-        return None;
+/// Titles of the Neo Geo sets, by the name of their file.
+fn romset_names(xml: &str) -> HashMap<String, String> {
+    let attribute = |tag: &str, name: &str| {
+        let start = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+        let value = &tag[start..start + tag[start..].find('"')?];
+        Some(value.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&amp;", "&"))
+    };
+    let mut names = HashMap::new();
+    for tag in xml.split("<romset ").skip(1) {
+        let tag = format!(" {}", &tag[..tag.find('>').unwrap_or(tag.len())]);
+        if let (Some(files), Some(title)) = (attribute(&tag, "name"), attribute(&tag, "altname")) {
+            for file in files.split(',') {
+                names.insert(file.trim().to_lowercase(), title.clone());
+            }
+        }
     }
-    let start = u32::from_le_bytes(tail.get(end + 16..end + 20)?.try_into().ok()?);
-    file.seek(SeekFrom::Start(start as u64)).ok()?;
-    let mut header = [0; 46];
-    file.read_exact(&mut header).ok()?;
-    if &header[..4] != b"PK\x01\x02" {
-        return None;
-    }
-    let mut name = vec![0; u16_at(&header, 28)? as usize];
-    file.read_exact(&mut name).ok()?;
-    String::from_utf8(name).ok().filter(|n| has_extension(n, extensions))
+    names
 }
 
-/// Mistry's own folder, next to the stock ones.
-pub fn cover_path(root: &Path, game: &Game) -> PathBuf {
-    root.join("mistry/covers").join(game.system.id).join(format!("{}.png", game.title))
+/// Remembers what is inside each zip: opening thousands of them takes long.
+struct ZipIndex {
+    file: PathBuf,
+    /// Path to size and time, then the ROMs inside.
+    known: HashMap<String, (String, Vec<String>)>,
+    changed: bool,
+}
+
+impl ZipIndex {
+    fn open(root: &Path, system: &System) -> ZipIndex {
+        let file = root.join("mistry/zips").join(system.id);
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        let known = text
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split('\t').map(String::from);
+                Some((fields.next()?, (fields.next()?, fields.collect())))
+            })
+            .collect();
+        ZipIndex { file, known, changed: false }
+    }
+
+    fn roms(&mut self, path: &str, entry: &fs::DirEntry, system: &System) -> &[String] {
+        let stamp = entry.metadata().map_or(String::new(), |m| {
+            let time = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+            format!("{} {}", m.len(), time.map_or(0, |t| t.as_secs()))
+        });
+        if self.known.get(path).is_none_or(|(known, _)| *known != stamp) {
+            let mut inside = zip_names(&entry.path()).unwrap_or_default();
+            inside.retain(|n| system.entry(n).is_some() && !n.contains(['\t', '\n']));
+            self.known.insert(path.to_string(), (stamp, inside));
+            self.changed = true;
+        }
+        &self.known[path].1
+    }
+
+    fn close(self) {
+        if !self.changed {
+            return;
+        }
+        let mut text = String::new();
+        for (path, (stamp, inside)) in self.known {
+            text += &format!("{path}\t{stamp}");
+            inside.iter().for_each(|rom| text += &format!("\t{rom}"));
+            text.push('\n');
+        }
+        let saved = fs::create_dir_all(self.file.parent().unwrap_or(Path::new("/")));
+        if let Err(e) = saved.and_then(|()| fs::write(&self.file, text)) {
+            eprintln!("cannot save {}: {e}", self.file.display());
+        }
+    }
+}
+
+/// The files listed in a zip's central directory.
+fn zip_names(path: &Path) -> Option<Vec<String>> {
+    let mut file = fs::File::open(path).ok()?;
+    let size = file.seek(SeekFrom::End(0)).ok()?;
+    // Nearly every zip ends without a comment, so a short read is enough.
+    let mut tail = Vec::new();
+    let mut end = None;
+    for length in [1024, 22 + 65535] {
+        file.seek(SeekFrom::Start(size.saturating_sub(length))).ok()?;
+        tail.clear();
+        file.read_to_end(&mut tail).ok()?;
+        end = tail.windows(4).rposition(|w| w == b"PK\x05\x06");
+        if end.is_some() {
+            break;
+        }
+    }
+    let end = tail.get(end?..)?;
+    let u16_at = |b: &[u8], i: usize| Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?) as usize);
+    let u32_at = |b: &[u8], i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
+    let (length, start) = (u32_at(end, 12)?, u32_at(end, 16)?);
+    if length > 16 << 20 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(start as u64)).ok()?;
+    let mut directory = Vec::new();
+    file.take(length as u64).read_to_end(&mut directory).ok()?;
+    let mut names = Vec::new();
+    let mut at = 0;
+    while directory.get(at..at + 4) == Some(b"PK\x01\x02") {
+        let header = &directory[at..];
+        let name = header.get(46..46 + u16_at(header, 28)?)?;
+        if let Ok(name) = std::str::from_utf8(name) {
+            names.push(name.to_string());
+        }
+        at += 46 + u16_at(header, 28)? + u16_at(header, 30)? + u16_at(header, 32)?;
+    }
+    Some(names)
+}
+
+/// The picture of a game: one put in `mistry/covers/` by hand, or one that the web
+/// manager downloaded.
+pub fn cover(root: &Path, game: &Game) -> Option<PathBuf> {
+    let own = root.join("mistry/covers").join(game.system.id).join(format!("{}.png", game.title));
+    if own.exists() {
+        return Some(own);
+    }
+    let folder = root.join("mistry/library/.meta").join(game.system.id);
+    let title = fs::read_to_string(folder.join("index.json")).ok().and_then(|index| catalogued_title(&index, game));
+    let wanted = plain(title.as_deref().unwrap_or(game.short_title()));
+    let region = region(&game.title);
+    let found = fs::read_dir(&folder).ok()?.flatten().filter_map(|entry| {
+        let name = entry.file_name().into_string().ok()?;
+        let name = name.strip_suffix(".case.png")?;
+        let (title, of) = match name.rsplit_once('.') {
+            Some((title, of @ ("EU" | "US" | "JP"))) => (title, of),
+            _ => (name, ""),
+        };
+        let rank = if of == region { 0 } else { 1 + ["EU", "US", "JP", ""].iter().position(|r| *r == of)? };
+        (plain(title) == wanted).then(|| (rank, entry.path()))
+    });
+    found.min_by_key(|f| f.0).map(|f| f.1)
+}
+
+/// What the web manager calls a game: the title above its path, in its own index.
+fn catalogued_title(index: &str, game: &Game) -> Option<String> {
+    let file = game.path.to_ascii_lowercase().find(".zip/").map_or(game.path.as_str(), |i| &game.path[..i + 4]);
+    let escaped = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
+    let at = index.find(&format!("\"path\": \"{}/{}\"", game.system.id, escaped(file)))?;
+    let start = index[..at].rfind("\"title\": \"")? + 10;
+    let end = start + index[start..].find("\",\n")?;
+    Some(index[start..end].replace("\\\"", "\"").replace("\\\\", "\\"))
+}
+
+/// The boxes of the web manager are for Europe, America or Japan.
+fn region(title: &str) -> &'static str {
+    let tags = title.find('(').map_or("", |i| &title[i..]);
+    let has = |names: &[&str]| names.iter().any(|n| tags.contains(n));
+    if has(&["USA", "(U)"]) {
+        "US"
+    } else if has(&["Japan", "(J)"]) {
+        "JP"
+    } else {
+        "EU"
+    }
+}
+
+/// A list of games that Mistry keeps, in a file of its own.
+#[derive(Clone, Copy)]
+pub enum List {
+    Recent,
+    Favourites,
+}
+
+impl List {
+    fn file(self, root: &Path) -> PathBuf {
+        root.join(match self {
+            List::Recent => "mistry/recents",
+            List::Favourites => "mistry/favourites",
+        })
+    }
+
+    pub fn read(self, root: &Path) -> Vec<Game> {
+        let text = fs::read_to_string(self.file(root)).unwrap_or_default();
+        text.lines()
+            .filter_map(|line| {
+                let mut parts = line.split('\t');
+                Some(Game { system: system(parts.next()?)?, title: parts.next()?.into(), path: parts.next()?.into() })
+            })
+            .collect()
+    }
+
+    /// Without the games that are no longer there.
+    pub fn read_present(self, root: &Path) -> Vec<Game> {
+        let mut games = self.read(root);
+        games.retain(|g| g.exists(root));
+        games
+    }
+
+    fn write(self, root: &Path, games: &[Game]) -> std::io::Result<()> {
+        let text: String = games.iter().map(|g| format!("{}\t{}\t{}\n", g.system.id, g.title, g.path)).collect();
+        fs::write(self.file(root), text)
+    }
 }
 
 const RECENTS: usize = 20;
 
-pub fn recents(root: &Path) -> Vec<Game> {
-    let text = fs::read_to_string(root.join("mistry/recents")).unwrap_or_default();
-    text.lines()
-        .filter_map(|line| {
-            let mut parts = line.split('\t');
-            let game = Game { system: system(parts.next()?)?, title: parts.next()?.into(), path: parts.next()?.into() };
-            // The file, or the zip that holds it, may be gone.
-            let on_disk = game.path.split_once(".zip/").map_or(game.path.clone(), |(zip, _)| format!("{zip}.zip"));
-            root.join("games").join(game.system.id).join(on_disk).exists().then_some(game)
-        })
-        .collect()
-}
-
 pub fn remember(root: &Path, game: &Game) -> std::io::Result<()> {
-    let mut list = recents(root);
+    let mut list = List::Recent.read(root);
     list.retain(|g| g != game);
     list.insert(0, game.clone());
     list.truncate(RECENTS);
-    let text: String = list.iter().map(|g| format!("{}\t{}\t{}\n", g.system.id, g.title, g.path)).collect();
-    fs::write(root.join("mistry/recents"), text)
+    List::Recent.write(root, &list)
+}
+
+/// Adds the game to the favourites or takes it out.
+pub fn toggle_favourite(root: &Path, game: &Game) -> std::io::Result<()> {
+    let mut list = List::Favourites.read(root);
+    let before = list.len();
+    list.retain(|g| g != game);
+    if list.len() == before {
+        list.push(game.clone());
+        list.sort_by_cached_key(|g| g.title.to_lowercase());
+    }
+    List::Favourites.write(root, &list)
+}
+
+/// Lower case letters and digits without accents, and single spaces.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars().flat_map(char::to_lowercase) {
+        let ch = match ch {
+            'à'..='å' => 'a',
+            'ç' => 'c',
+            'è'..='ë' => 'e',
+            'ì'..='ï' => 'i',
+            'ñ' => 'n',
+            'ò'..='ö' | 'ō' => 'o',
+            'ù'..='ü' | 'ū' => 'u',
+            c => c,
+        };
+        if ch.is_alphanumeric() {
+            out.push(ch);
+        } else if ch != '\'' && !out.is_empty() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+/// Games whose title has every word of `query`; the ones that start with it go first.
+pub fn search<'a>(games: impl Iterator<Item = &'a Game>, query: &str) -> Vec<Game> {
+    let query = plain(query);
+    let words: Vec<&str> = query.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let mut found: Vec<(u8, String, &Game)> = games
+        .filter_map(|game| {
+            let title = plain(&game.title);
+            if !words.iter().all(|w| title.contains(w)) {
+                return None;
+            }
+            let rank = if title.starts_with(words[0]) {
+                0
+            } else if title.split(' ').any(|t| t.starts_with(words[0])) {
+                1
+            } else {
+                2
+            };
+            Some((rank, title, game))
+        })
+        .collect();
+    found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    found.into_iter().map(|f| f.2.clone()).collect()
 }
 
 #[cfg(test)]
@@ -159,36 +545,130 @@ mod tests {
         let mut end = vec![0u8; 22];
         end[..4].copy_from_slice(b"PK\x05\x06");
         end[10..12].copy_from_slice(&(names.len() as u16).to_le_bytes());
+        end[12..16].copy_from_slice(&(out.len() as u32 - start).to_le_bytes());
         end[16..20].copy_from_slice(&start.to_le_bytes());
         out.extend(end);
         out
     }
 
+    fn card(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("mistry-lib-{name}-{}", std::process::id()));
+        fs::create_dir_all(root.join("mistry")).unwrap();
+        fs::create_dir_all(root.join("_Console")).unwrap();
+        root
+    }
+
+    fn titles(games: &[Game]) -> Vec<&str> {
+        games.iter().map(|g| g.title.as_str()).collect()
+    }
+
     #[test]
     fn scans_without_changing_the_folder() {
-        let root = std::env::temp_dir().join(format!("mistry-lib-{}", std::process::id()));
+        let root = card("scan");
         let dir = root.join("games/SNES");
-        fs::create_dir_all(dir.join("Collection")).unwrap();
-        fs::create_dir_all(root.join("mistry")).unwrap();
+        fs::create_dir_all(dir.join("Japan/A")).unwrap();
         fs::write(dir.join("F-Zero (USA).sfc"), b"x").unwrap();
+        fs::write(dir.join("Japan/A/Umihara Kawase.SFC"), b"x").unwrap();
         fs::write(dir.join("boot1.rom"), b"x").unwrap();
         fs::write(dir.join("Broken.zip"), b"PK").unwrap();
-        fs::write(dir.join("Goof Troop (Europe).zip"), zip_of(&["Goof & Troop.sfc"])).unwrap();
-        fs::write(dir.join("Pack.zip"), zip_of(&["a.sfc", "b.sfc"])).unwrap();
+        fs::write(dir.join("Goof Troop (Europe).zip"), zip_of(&["Goof & Troop.sfc", "info.txt"])).unwrap();
+        fs::write(dir.join("Pack.zip"), zip_of(&["b/Zelda.sfc", "b/Contra.smc"])).unwrap();
 
-        let games = scan(&root, system("snes").unwrap());
-        let titles: Vec<_> = games.iter().map(|g| g.title.as_str()).collect();
-        assert_eq!(titles, ["F-Zero (USA)", "Goof Troop (Europe)"]);
-        assert_eq!(games[0].short_title(), "F-Zero");
-        assert!(games[1].mgl().contains("path=\"Goof Troop (Europe).zip/Goof &amp; Troop.sfc\""));
+        let snes = system("snes").unwrap();
+        assert!(has_games(&root, snes) && !has_games(&root, system("NES").unwrap()));
+        let games = scan(&root, snes);
+        assert_eq!(titles(&games), ["Contra", "F-Zero (USA)", "Goof Troop (Europe)", "Umihara Kawase", "Zelda"]);
+        assert_eq!(games[1].short_title(), "F-Zero");
+        assert_eq!(games[0].path, "Pack.zip/b/Contra.smc");
+        assert!(games[2].mgl(&root).contains("path=\"Goof Troop (Europe).zip/Goof &amp; Troop.sfc\""));
+        // The second time the zips are not opened, unless they changed.
+        assert_eq!(scan(&root, snes), games);
+        fs::write(dir.join("Pack.zip"), zip_of(&["Contra.sfc"])).unwrap();
+        assert_eq!(scan(&root, snes).len(), 4);
 
-        remember(&root, &games[1]).unwrap();
-        remember(&root, &games[0]).unwrap();
-        remember(&root, &games[1]).unwrap();
-        assert_eq!(recents(&root), [games[1].clone(), games[0].clone()]);
+        assert!(games[1].mgl(&root).contains("index=\"1\""));
+        fs::write(root.join("_Console/SNES_20250605.rbf"), b"x").unwrap();
+        assert!(games[1].mgl(&root).contains("index=\"0\""));
+        fs::write(root.join("_Console/SNES_20260823.rbf"), b"x").unwrap();
+        assert!(games[1].mgl(&root).contains("index=\"1\""));
+
+        for game in [&games[2], &games[1], &games[2]] {
+            remember(&root, game).unwrap();
+        }
+        assert_eq!(List::Recent.read_present(&root), [games[2].clone(), games[1].clone()]);
+        toggle_favourite(&root, &games[3]).unwrap();
+        toggle_favourite(&root, &games[1]).unwrap();
+        toggle_favourite(&root, &games[3]).unwrap();
+        assert_eq!(List::Favourites.read(&root), [games[1].clone()]);
         fs::remove_file(dir.join("F-Zero (USA).sfc")).unwrap();
-        assert_eq!(recents(&root), [games[1].clone()]);
+        assert_eq!(List::Recent.read_present(&root), [games[2].clone()]);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 5);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn covers_of_the_web_manager() {
+        let root = card("covers");
+        let folder = root.join("mistry/library/.meta/SNES");
+        fs::create_dir_all(&folder).unwrap();
+        for name in ["F-Zero.EU", "F-Zero.US", "Final Fantasy III.US", "Zelda"] {
+            fs::write(folder.join(format!("{name}.case.png")), b"x").unwrap();
+        }
+        let index = "{\n \"games\": {\n  \"ff\": {\n   \"title\": \"Final Fantasy III\",\n   \"versions\": [{\n    \"path\": \"SNES/ff3.sfc\",\n";
+        fs::write(folder.join("index.json"), index).unwrap();
+        let find = |title: &str, path: &str| {
+            let game = Game { system: &SYSTEMS[1], title: title.into(), path: path.into() };
+            cover(&root, &game).map(|p| p.file_name().unwrap().to_str().unwrap().to_string())
+        };
+        assert_eq!(find("F-Zero (USA)", "a.sfc").unwrap(), "F-Zero.US.case.png");
+        assert_eq!(find("F-Zero (Japan)", "a.sfc").unwrap(), "F-Zero.EU.case.png");
+        assert_eq!(find("ff3", "ff3.sfc").unwrap(), "Final Fantasy III.US.case.png");
+        assert_eq!(find("Zelda", "z.sfc").unwrap(), "Zelda.case.png");
+        assert_eq!(find("Contra", "c.sfc"), None);
+        fs::create_dir_all(root.join("mistry/covers/SNES")).unwrap();
+        fs::write(root.join("mistry/covers/SNES/Zelda.png"), b"x").unwrap();
+        assert_eq!(find("Zelda", "z.sfc").unwrap(), "Zelda.png");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn neo_geo_arcade_and_shared_cores() {
+        let root = card("kinds");
+        let xml =
+            "<romsets>\n<romset name=\"mslug,mslugh\" altname=\"Metal Slug &amp; co\" year=\"1996\"/>\n</romsets>";
+        for (file, body) in [
+            ("games/NEOGEO/romsets.xml", xml),
+            ("games/NEOGEO/pack/mslug.zip", "x"),
+            ("games/NEOGEO/pack/pacman.zip", "x"),
+            ("games/GameGear/Columns.gg", "x"),
+            ("games/PSX/Tekken 3/Tekken 3.cue", "x"),
+            ("_Arcade/1942 (Revision B).mra", "x"),
+            ("_Arcade/_alternatives/1942 (Set 2).mra", "x"),
+        ] {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), body).unwrap();
+        }
+        let first = |id: &str| scan(&root, system(id).unwrap()).remove(0);
+        assert_eq!(titles(&scan(&root, system("NEOGEO").unwrap())), ["Metal Slug & co"]);
+        assert!(first("GameGear")
+            .mgl(&root)
+            .contains("<setname>GameGear</setname>\n<file delay=\"2\" type=\"f\" index=\"2\""));
+        assert!(first("PSX").mgl(&root).contains("type=\"s\" index=\"1\" path=\"Tekken 3/Tekken 3.cue\""));
+        assert_eq!(scan(&root, system("_Arcade").unwrap()).len(), 1);
+        let launcher = first("_Arcade").launcher(&root, &root.join("x.mgl")).unwrap();
+        assert_eq!(launcher, root.join("_Arcade/1942 (Revision B).mra"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_ignores_case_accents_and_order() {
+        let snes = &SYSTEMS[1];
+        let game = |title: &str| Game { system: snes, title: title.into(), path: String::new() };
+        let all = ["Super Mario Kart", "Mario Paint", "Pokémon Stadium", "Dr. Mario", "Kirby's Fun Pak"].map(game);
+        assert_eq!(titles(&search(all.iter(), "MARIO")), ["Mario Paint", "Dr. Mario", "Super Mario Kart"]);
+        assert_eq!(titles(&search(all.iter(), "kart mar")), ["Super Mario Kart"]);
+        assert_eq!(titles(&search(all.iter(), "pokemon")), ["Pokémon Stadium"]);
+        assert_eq!(titles(&search(all.iter(), "kirbys")), ["Kirby's Fun Pak"]);
+        assert!(search(all.iter(), " ").is_empty());
     }
 }

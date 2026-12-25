@@ -79,21 +79,39 @@ index 0b940d9..787137c 100644
  void stick_swap(int num, int stick, int* num2, int* stick2)
  {
 diff --git a/user_io.cpp b/user_io.cpp
-index d1e1552..f74181a 100644
+index d1e1552..79af31f 100644
 --- a/user_io.cpp
 +++ b/user_io.cpp
-@@ -1867,6 +1867,11 @@ uint8_t user_io_ps2_ctl(uint8_t *kbd_ctl, uint8_t *mouse_ctl)
+@@ -1867,6 +1867,21 @@ uint8_t user_io_ps2_ctl(uint8_t *kbd_ctl, uint8_t *mouse_ctl)
  	return res;
  }
  
-+int mistry_has_savestates()
++static char mistry_ss_name[1024] = {};
++
++// Some cores reserve the memory without being able to save, or use other keys:
++// the ones that take Alt+F1 say so in their menu.
++const char *mistry_state_name()
 +{
-+	return ss_base != 0;
++	if (!ss_base || is_menu()) return "";
++	const char *entry;
++	for (int i = 2; (entry = user_io_get_confstr(i)); i++)
++	{
++		if (strcasestr(entry, "save state") && strcasestr(entry, "(alt") && strstr(entry, "F1")) return mistry_ss_name;
++	}
++	return "";
 +}
 +
  int process_ss(const char *rom_name, int enable)
  {
  	static char ss_name[1024] = {};
+@@ -1956,6 +1971,7 @@ int process_ss(const char *rom_name, int enable)
+ 
+ 		FileGenerateSavestatePath(ss_media, ss_name, 1);
+ 		ss_sufx = ss_name + strlen(ss_name) - 4;
++		snprintf(mistry_ss_name, sizeof(mistry_ss_name), "%.*s", (int)(strlen(ss_name) - strlen(SAVESTATE_DIR "/") - 5), ss_name + strlen(SAVESTATE_DIR "/"));
+ 		return 1;
+ 	}
+ 
 diff --git a/video.cpp b/video.cpp
 index 4ab0228..063184c 100644
 --- a/video.cpp

@@ -4,21 +4,25 @@
 mod app;
 mod canvas;
 mod device;
+mod font;
 mod library;
 mod link;
 mod scene;
+mod states;
 mod views;
+mod web;
 
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 use std::{env, fs, io, process, thread};
 
-use app::{App, CoverId, Effect, Input, Key};
+use app::{App, CoverId, Effect, Input, Key, Source, Web};
 use canvas::Image;
 use device::Device;
+use library::{Game, System};
 use views::library::Grid;
 
 const SOCKET: &str = "/tmp/mistry.sock";
@@ -29,9 +33,14 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["serve"] => serve(),
+        ["web"] => web::serve(Path::new(ROOT), web::PORT),
+        ["web", root, port] => {
+            port.parse().map_err(|_| io::Error::other("bad port")).and_then(|p| web::serve(Path::new(root), p))
+        }
         ["preview", root, size, out, screen, ref keys @ ..] => preview(root, size, out, screen, keys),
+        ["games", root, system, ref title @ ..] => games(Path::new(root), system, title.first().copied()),
         _ => {
-            eprintln!("usage: mistry serve\n       mistry preview ROOT WIDTHxHEIGHT OUT.png home|FRAME.png [KEY...]");
+            eprintln!("usage: mistry serve\n       mistry web [ROOT PORT]\n       mistry preview ROOT WIDTHxHEIGHT OUT.png home|FRAME.png [KEY...]\n       mistry games ROOT SYSTEM [TITLE]");
             process::exit(2);
         }
     };
@@ -50,6 +59,9 @@ fn key(name: &str) -> Option<Key> {
         "select" => Key::Select,
         "back" => Key::Back,
         "menu" => Key::Menu,
+        "previous" => Key::Previous,
+        "next" => Key::Next,
+        "mark" => Key::Mark,
         _ => return None,
     })
 }
@@ -58,11 +70,46 @@ enum Event {
     Message(String),
     Gone,
     Cover(CoverId, Option<Image>),
+    Games(&'static System, Vec<Game>),
+}
+
+struct Workers {
+    covers: Sender<CoverJob>,
+    library: Sender<&'static System>,
+    web: Option<web::Server>,
+}
+
+impl Workers {
+    /// Turns the web manager on or off, and remembers it for the next start.
+    fn set_web(&mut self, on: bool) -> io::Result<()> {
+        let mark = Path::new(ROOT).join("mistry/web_enabled");
+        if on && self.web.is_none() {
+            if !Path::new(ROOT).join("mistry/web/index.html").exists() {
+                return Err(io::Error::other("The web manager is not installed"));
+            }
+            self.web = Some(web::Server::start(Path::new(ROOT), web::PORT)?);
+            fs::write(mark, "")?;
+        } else if !on {
+            self.web = None;
+            let _ = fs::remove_file(mark);
+        }
+        Ok(())
+    }
+
+    fn web_state(&self) -> Web {
+        if self.web.is_none() {
+            return Web::Off;
+        }
+        match web::pin(Path::new(ROOT)) {
+            Ok(pin) => Web::On { address: web::address().map(|a| format!("http://{a}:{}", web::PORT)), pin },
+            Err(e) => Web::Failed(e.to_string()),
+        }
+    }
 }
 
 struct CoverJob {
     id: CoverId,
-    path: PathBuf,
+    source: Source,
     w: i32,
     h: i32,
 }
@@ -72,8 +119,22 @@ fn cover_loader(events: Sender<Event>) -> Sender<CoverJob> {
     let (jobs, queue) = mpsc::channel::<CoverJob>();
     thread::spawn(move || {
         for job in queue {
-            let image = Image::read_png(&job.path).map(|i| i.fitted(job.w, job.h));
+            let path = job.source.path(Path::new(ROOT));
+            let image = path.and_then(|p| Image::read_png(&p)).map(|i| i.fitted(job.w, job.h));
             if events.send(Event::Cover(job.id, image)).is_err() {
+                return;
+            }
+        }
+    });
+    jobs
+}
+
+/// Reading a folder with thousands of zips for the first time takes seconds.
+fn librarian(events: Sender<Event>) -> Sender<&'static System> {
+    let (jobs, queue) = mpsc::channel();
+    thread::spawn(move || {
+        for system in queue {
+            if events.send(Event::Games(system, library::scan(Path::new(ROOT), system))).is_err() {
                 return;
             }
         }
@@ -90,7 +151,12 @@ fn serve() -> io::Result<()> {
     fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o600))?;
     let device = Device::open()?;
     let (events, inbox) = mpsc::channel();
-    let covers = cover_loader(events.clone());
+    let mut workers = Workers { covers: cover_loader(events.clone()), library: librarian(events.clone()), web: None };
+    if Path::new(ROOT).join("mistry/web_enabled").exists() {
+        if let Err(e) = workers.set_web(true) {
+            eprintln!("cannot start the web manager: {e}");
+        }
+    }
     let mut app = App::new(ROOT.into());
     // One client at a time: the main program, which restarts with every core.
     for client in listener.incoming() {
@@ -103,7 +169,7 @@ fn serve() -> io::Result<()> {
             }
             let _ = events.send(Event::Gone);
         });
-        if let Err(e) = session(&mut app, &device, client, &inbox, &covers) {
+        if let Err(e) = session(&mut app, &device, client, &inbox, &mut workers) {
             eprintln!("session: {e}");
         }
     }
@@ -115,7 +181,7 @@ fn session(
     device: &Device,
     mut client: UnixStream,
     inbox: &Receiver<Event>,
-    covers: &Sender<CoverJob>,
+    workers: &mut Workers,
 ) -> io::Result<()> {
     let trace = Path::new("/tmp/mistry-trace").exists();
     let mut osd = Vec::new();
@@ -127,6 +193,7 @@ fn session(
                 return Ok(());
             }
             Event::Cover(id, image) => ("cover".to_string(), Input::Cover(id, image)),
+            Event::Games(system, games) => (format!("games {}", system.id), Input::Games(system, games)),
             Event::Message(message) => {
                 let fields: Vec<&str> = message.splitn(6, '\t').collect();
                 let input = match fields[..] {
@@ -135,7 +202,7 @@ fn session(
                         title: title.into(),
                         w: number(w)?,
                         h: number(h)?,
-                        states: states == "1",
+                        states: states.into(),
                         frame: device.capture(),
                     },
                     ["home", w, h] => Input::Home { w: number(w)?, h: number(h)? },
@@ -153,9 +220,15 @@ fn session(
                 (message, input)
             }
         };
-        let from_main = !matches!(input, Input::Cover(..));
-        for effect in app.handle(input) {
+        let from_main = !matches!(input, Input::Cover(..) | Input::Games(..));
+        let mut effects = std::collections::VecDeque::from(app.handle(input));
+        while let Some(effect) = effects.pop_front() {
             match effect {
+                Effect::Web(change) => {
+                    let changed = change.map_or(Ok(()), |on| workers.set_web(on));
+                    let state = changed.map_or_else(|e| Web::Failed(e.to_string()), |()| workers.web_state());
+                    effects.extend(app.handle(Input::Web(state)));
+                }
                 Effect::Screen(damage) => {
                     let drawn = start.elapsed();
                     osd.clear();
@@ -176,11 +249,21 @@ fn session(
                 Effect::Close => link::send(&mut client, b"close")?,
                 Effect::Classic => link::send(&mut client, b"classic")?,
                 Effect::Exit => link::send(&mut client, b"exit")?,
-                Effect::SaveState => link::send(&mut client, b"save")?,
-                Effect::LoadState => link::send(&mut client, b"load")?,
+                Effect::SaveState(slot) => link::send(&mut client, format!("save\t{}", slot + 1).as_bytes())?,
+                Effect::LoadState(slot) => link::send(&mut client, format!("load\t{}", slot + 1).as_bytes())?,
+                Effect::KeepPicture { states, slot, frame } => {
+                    thread::spawn(move || {
+                        if let Err(e) = states::keep_picture(Path::new(ROOT), &states, slot, &frame) {
+                            eprintln!("cannot keep the picture of a save state: {e}");
+                        }
+                    });
+                }
                 Effect::Load(path) => link::send(&mut client, format!("launch\t{}", path.display()).as_bytes())?,
-                Effect::LoadCover { id, path, w, h } => {
-                    let _ = covers.send(CoverJob { id, path, w, h });
+                Effect::Scan(system) => {
+                    let _ = workers.library.send(system);
+                }
+                Effect::LoadCover { id, source, w, h } => {
+                    let _ = workers.covers.send(CoverJob { id, source, w, h });
                 }
             }
         }
@@ -227,6 +310,19 @@ fn with_osd(mut frame: Image, osd: &[u8]) -> Image {
     frame
 }
 
+/// Lists the games of a system, or prints the file that launches one.
+fn games(root: &Path, system: &str, title: Option<&str>) -> io::Result<()> {
+    let missing = |what: &str| io::Error::new(io::ErrorKind::NotFound, format!("no {what:?}"));
+    let games = library::scan(root, library::system(system).ok_or_else(|| missing(system))?);
+    let Some(title) = title else {
+        games.iter().for_each(|g| println!("{}\t{}", g.title, g.path));
+        return Ok(());
+    };
+    let game = games.iter().find(|g| g.title == title).ok_or_else(|| missing(title))?;
+    println!("{}", game.launcher(root, &env::temp_dir().join("mistry.mgl"))?.display());
+    Ok(())
+}
+
 /// Draws a screen without a MiSTer. ROOT is a folder laid out like the SD card.
 fn preview(root: &str, size: &str, out: &str, screen: &str, keys: &[&str]) -> io::Result<()> {
     let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidInput, format!("bad {what}"));
@@ -237,17 +333,27 @@ fn preview(root: &str, size: &str, out: &str, screen: &str, keys: &[&str]) -> io
         Input::Home { w, h }
     } else {
         let frame = Some(Image::read_png(Path::new(screen)).ok_or_else(|| bad("frame"))?);
-        Input::Pause { core: "SNES".into(), title: "F-Zero (USA)".into(), w, h, states: false, frame }
+        let title = "F-Zero (USA)";
+        Input::Pause { core: "SNES".into(), title: title.into(), w, h, states: format!("SNES/{title}"), frame }
     }];
     for name in keys {
         inputs.push(Input::Key(key(name).ok_or_else(|| bad("key"))?));
     }
     let mut osd = None;
     for input in inputs {
-        for effect in app.handle(input) {
+        let mut effects = std::collections::VecDeque::from(app.handle(input));
+        while let Some(effect) = effects.pop_front() {
             match effect {
-                Effect::LoadCover { id, path, w, h } => {
-                    app.handle(Input::Cover(id, Image::read_png(&path).map(|i| i.fitted(w, h))));
+                Effect::LoadCover { id, source, w, h } => {
+                    let image = source.path(Path::new(root)).and_then(|p| Image::read_png(&p));
+                    effects.extend(app.handle(Input::Cover(id, image.map(|i| i.fitted(w, h)))));
+                }
+                Effect::Web(change) => {
+                    let on = Web::On { address: Some("http://192.168.1.20:8779".into()), pin: "123456".into() };
+                    effects.extend(app.handle(Input::Web(if change == Some(true) { on } else { Web::Off })));
+                }
+                Effect::Scan(system) => {
+                    effects.extend(app.handle(Input::Games(system, library::scan(Path::new(root), system))));
                 }
                 Effect::Osd(image) => osd = Some(image),
                 Effect::Screen(_) => osd = None,
