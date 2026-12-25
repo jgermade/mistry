@@ -5,7 +5,7 @@
 //! deleted. Every request needs the PIN once; it is in `mistry/web_pin`. The ones that come
 //! through the tunnel of `remote` do not: signing in there is what lets them pass.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
@@ -373,8 +373,9 @@ impl Site {
         let games = library::catalogue(&self.root, system).into_iter().map(|(game, crc)| {
             let crc = crc.map_or("null".to_string(), |crc| format!("\"{crc:08X}\""));
             format!(
-                "{{\"title\":{},\"path\":{},\"crc\":{crc},\"cover\":{},\"facts\":[{}]}}",
+                "{{\"title\":{},\"group\":{},\"path\":{},\"crc\":{crc},\"cover\":{},\"facts\":[{}]}}",
                 quoted(&game.title),
+                quoted(&library::group(&game.title)),
                 quoted(&game.path),
                 covers.find(&game).map_or("null".into(), |name| cover_path(system, name)),
                 known.facts(&self.root, &game).map(|fact| quoted(&fact)).join(",")
@@ -399,6 +400,7 @@ impl Site {
         let systems =
             SYSTEMS.iter().filter(|s| shown(s.id) && library::has_games(&self.root, s)).filter_map(|system| {
                 let games = library::scan(&self.root, system);
+                let count = games.iter().map(|g| library::group(&g.title)).collect::<HashSet<_>>().len();
                 let covers = Covers::open(&self.root, system);
                 // From all over the list, not four of the same series.
                 let step = (games.len() / SAMPLE).max(1);
@@ -417,7 +419,7 @@ impl Site {
                     system.id,
                     quoted(system.name),
                     system.colour & 0xFF_FFFF,
-                    games.len(),
+                    count,
                     some.join(",")
                 );
                 (!games.is_empty()).then_some(entry)
@@ -797,7 +799,7 @@ mod tests {
         assert_eq!(client.get("/api/crc32?path=SNES/F-Zero%20(USA).sfc").1, "\"CBF43926\"");
         assert_eq!(
             client.get("/api/games?path=SNES").1,
-            "[{\"title\":\"F-Zero (USA)\",\"path\":\"F-Zero (USA).sfc\",\"crc\":null,\
+            "[{\"title\":\"F-Zero (USA)\",\"group\":\"f zero\",\"path\":\"F-Zero (USA).sfc\",\"crc\":null,\
               \"cover\":\".meta/SNES/F-Zero.EU.case.png\",\"facts\":[\"1991\",\"Nintendo\",\"Racing\",\"1\"]}]"
         );
         assert_eq!(client.get("/api/games?path=..").0, 404);

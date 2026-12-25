@@ -40,16 +40,17 @@ index 0000000..835a41c
 +</div>
 diff --git a/src/helpers/mister-library.test.ts b/src/helpers/mister-library.test.ts
 new file mode 100644
-index 0000000..d448b6e
+index 0000000..1019233
 --- /dev/null
 +++ b/src/helpers/mister-library.test.ts
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,62 @@
 +import { describe, expect, it } from 'vitest';
-+import { factsOf, fileOfGame, plainTitle, tagsOfTwins, misterGameOf, type MisterGame, readShowAll, treeGameOf, writeShowAll } from './mister-library';
++import { factsOf, fileOfGame, groupGames, groupWith, plainTitle, misterGameOf, type MisterGame, readShowAll, treeGameOf, writeShowAll } from './mister-library';
 +import type { WizardNode } from './wizard-tree';
 +
 +const game = (path: string, ...facts: string[]): MisterGame => ({
 +  title: path,
++  group: path.replace(/ [([].*|\.\w+$/, ''),
 +  path,
 +  crc: null,
 +  cover: null,
@@ -84,8 +85,17 @@ index 0000000..d448b6e
 +    expect(factsOf(one, (count) => `${count} players`)).toEqual(['1993', 'Puzzle', '2 players']);
 +    expect(factsOf(game('a.sfc'), String)).toEqual([]);
 +    expect(plainTitle('F-Zero (USA) (Rev 1)')).toBe('F-Zero');
++    expect(plainTitle('golden_axe_(world)_v1.1')).toBe('golden axe');
 +    expect(plainTitle('[BIOS]')).toBe('[BIOS]');
-+    expect([...tagsOfTwins([one, game('Goof Troop (USA)'), game('F-Zero (USA)')]).values()]).toEqual(['Europe', 'USA']);
++  });
++
++  it('gathers the versions of a game', () => {
++    const [a, b, c, d] = [game('Sonic.bin'), game('Sonic (EU).md', '1991'), game('Tetris.md'), { ...game('pack.zip/Sonic.bin'), title: 'sonic.bin', group: 'Sonic', cover: 'x' }];
++    const [sonic, tetris] = groupGames([a, b, c, d]);
++    expect(sonic).toMatchObject({ title: 'Sonic', cover: 'x', best: b, files: [a, b, d], versions: 2 });
++    expect(tetris).toMatchObject({ files: [c], versions: 1, cover: null });
++    expect(groupWith([a, b, c, d], a).files).toEqual([a, b, d]);
++    expect(groupWith(undefined, a).files).toEqual([a]);
 +  });
 +
 +  it('remembers which systems to show', () => {
@@ -98,15 +108,17 @@ index 0000000..d448b6e
 +});
 diff --git a/src/helpers/mister-library.ts b/src/helpers/mister-library.ts
 new file mode 100644
-index 0000000..87bba28
+index 0000000..33ac9af
 --- /dev/null
 +++ b/src/helpers/mister-library.ts
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,118 @@
 +import type { WizardGame, WizardNode } from './wizard-tree';
 +
 +/** A game as Mistry lists it. The path starts at the folder of its system and may go into a zip. */
 +export interface MisterGame {
 +  title: string;
++  /** The same for all the versions of a game. */
++  group: string;
 +  path: string;
 +  /** Only known for free inside a zip. */
 +  crc: string | null;
@@ -141,8 +153,7 @@ index 0000000..87bba28
 +/** What Mistry knows of the game that has one of these files: the one with most to say. */
 +export function misterGameOf(games: readonly MisterGame[] | undefined, system: string, files: readonly string[]): MisterGame | undefined {
 +  const own = games?.filter((game) => files.includes(fileOfGame(system, game))) ?? [];
-+  const known = (game: MisterGame) => game.facts.filter(Boolean).length;
-+  return own.reduce<MisterGame | undefined>((best, game) => (best && known(best) >= known(game) ? best : game), undefined);
++  return own.reduce<MisterGame | undefined>((best, game) => (best && factCount(best) >= factCount(game) ? best : game), undefined);
 +}
 +
 +/** Year, maker, genre and players as words, without the ones not known. `players` words the last. */
@@ -152,21 +163,53 @@ index 0000000..87bba28
 +  return [year, maker, genre, count && players(count)].filter(Boolean);
 +}
 +
-+/** A title without the tags of its dump: `F-Zero (USA) (Rev 1)`. */
++/** A title without the tags of its dump: `F-Zero (USA) (Rev 1)`, `golden_axe_(world)`. */
 +export function plainTitle(title: string): string {
-+  return title.replace(/\s*[([].*$/, '') || title;
++  const spaced = title.replace(/_/g, ' ');
++  return spaced.replace(/\s*[([].*$/, '') || spaced;
 +}
 +
-+/** The first tag of each game that shares its plain title with another, by path: it tells them apart. */
-+export function tagsOfTwins(games: readonly MisterGame[]): Map<string, string> {
-+  const seen = new Map<string, number>();
-+  for (const game of games) seen.set(plainTitle(game.title), (seen.get(plainTitle(game.title)) ?? 0) + 1);
-+  const tags = new Map<string, string>();
++/** A game with all its versions: regions, revisions, hacks, and copies in more than one place. */
++export interface MisterGroup {
++  key: string;
++  title: string;
++  cover: string | null;
++  /** The one that says most of the game, which is the one to open. */
++  best: MisterGame;
++  files: MisterGame[];
++  /** Without counting copies. */
++  versions: number;
++}
++
++const factCount = (game: MisterGame) => game.facts.filter(Boolean).length;
++
++function groupOf(files: MisterGame[]): MisterGroup {
++  const best = files.reduce((a, b) => (factCount(b) > factCount(a) || (factCount(b) === factCount(a) && b.cover && !a.cover) ? b : a));
++  return {
++    key: best.group,
++    title: plainTitle(best.title),
++    cover: best.cover ?? files.find((file) => file.cover)?.cover ?? null,
++    best,
++    files,
++    versions: new Set(files.map((file) => file.title.toLowerCase())).size,
++  };
++}
++
++/** One entry per game, in the order of the list. */
++export function groupGames(games: readonly MisterGame[]): MisterGroup[] {
++  const groups = new Map<string, MisterGame[]>();
 +  for (const game of games) {
-+    const tag = /[([]([^)\]]+)/.exec(game.title)?.[1];
-+    if (tag && (seen.get(plainTitle(game.title)) ?? 0) > 1) tags.set(game.path, tag);
++    const files = groups.get(game.group);
++    if (files) files.push(game);
++    else groups.set(game.group, [game]);
 +  }
-+  return tags;
++  return Array.from(groups.values(), groupOf);
++}
++
++/** The game a file is a version of. */
++export function groupWith(games: readonly MisterGame[] | undefined, game: MisterGame): MisterGroup {
++  const files = games?.filter((it) => it.group === game.group) ?? [];
++  return groupOf(files.length > 0 ? files : [game]);
 +}
 +
 +const KEY = 'rom-manager:systems';
@@ -626,7 +669,7 @@ index 7926a9f..d62d7cb 100644
  /** The launcher's root, same origin: rom-manager sits at `/roms/` under it. */
  export const LAUNCHER_BASE = '/';
 diff --git a/src/lib/messages/en.yaml b/src/lib/messages/en.yaml
-index 09a2005..18197fb 100644
+index 09a2005..fe0e20b 100644
 --- a/src/lib/messages/en.yaml
 +++ b/src/lib/messages/en.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -645,7 +688,7 @@ index 09a2005..18197fb 100644
    key: 'System key'
    medium:
      disc: 'Disc System'
-@@ -402,6 +404,42 @@ mobile:
+@@ -402,6 +404,44 @@ mobile:
    versions: '{count} files'
    oneVersion: '1 file'
  
@@ -660,6 +703,8 @@ index 09a2005..18197fb 100644
 +  inside: 'Inside the zip'
 +  players: '{count} players'
 +  onePlayer: '1 player'
++  versions: '{count} versions'
++  versionsTitle: 'Versions'
 +  filter:
 +    label: 'Systems to show'
 +    games: 'With games'
@@ -688,7 +733,7 @@ index 09a2005..18197fb 100644
  errors:
    library: "Could not open this browser's library"
    sync: 'Could not sync with the library'
-@@ -437,6 +475,8 @@ progress:
+@@ -437,6 +477,8 @@ progress:
    copyingOf: 'Copying {file} ({done} of {total})…'
    adding: 'Adding {file}…'
    addingOf: 'Adding {file} ({done} of {total})…'
@@ -698,7 +743,7 @@ index 09a2005..18197fb 100644
  modal:
    confirm: 'Confirm'
 diff --git a/src/lib/messages/es.yaml b/src/lib/messages/es.yaml
-index 9bce088..b1369fe 100644
+index 9bce088..06a3f81 100644
 --- a/src/lib/messages/es.yaml
 +++ b/src/lib/messages/es.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -717,7 +762,7 @@ index 9bce088..b1369fe 100644
    key: 'Clave del Sistema'
    medium:
      disc: 'Sistema de disco'
-@@ -401,6 +403,42 @@ mobile:
+@@ -401,6 +403,44 @@ mobile:
    versions: '{count} archivos'
    oneVersion: '1 archivo'
  
@@ -732,6 +777,8 @@ index 9bce088..b1369fe 100644
 +  inside: 'Dentro del zip'
 +  players: '{count} jugadores'
 +  onePlayer: '1 jugador'
++  versions: '{count} versiones'
++  versionsTitle: 'Versiones'
 +  filter:
 +    label: 'Sistemas que se muestran'
 +    games: 'Con juegos'
@@ -760,7 +807,7 @@ index 9bce088..b1369fe 100644
  errors:
    openFolder: 'No se ha podido abrir la carpeta'
    library: 'No se ha podido abrir la biblioteca de este navegador'
-@@ -436,6 +474,8 @@ progress:
+@@ -436,6 +476,8 @@ progress:
    copyingOf: 'Copiando {file} ({done} de {total})…'
    adding: 'Añadiendo {file}…'
    addingOf: 'Añadiendo {file} ({done} de {total})…'
@@ -770,7 +817,7 @@ index 9bce088..b1369fe 100644
  modal:
    confirm: 'Confirmar'
 diff --git a/src/styles/index.css b/src/styles/index.css
-index c3e278e..97353e6 100644
+index c3e278e..f632a25 100644
 --- a/src/styles/index.css
 +++ b/src/styles/index.css
 @@ -3342,6 +3342,11 @@ code {
@@ -785,7 +832,7 @@ index c3e278e..97353e6 100644
    .explorer-title {
      font-size: 1.1rem;
    }
-@@ -3393,3 +3398,529 @@ code {
+@@ -3393,3 +3398,579 @@ code {
      padding: 0.25rem 0.75rem;
    }
  }
@@ -1315,6 +1362,56 @@ index c3e278e..97353e6 100644
 +.remote-state.not-private::before {
 +  background-color: var(--danger);
 +}
++
++.mister-versions {
++  margin-top: 1.5rem;
++}
++
++.mister-versions h3 {
++  margin: 0 0 0.5rem;
++  font-size: 1rem;
++}
++
++.mister-versions ul {
++  display: grid;
++  gap: 0.35rem;
++  margin: 0;
++  padding: 0;
++  list-style: none;
++}
++
++.mister-versions button {
++  display: grid;
++  width: 100%;
++  padding: 0.55rem 0.75rem;
++  border: 1px solid var(--border);
++  border-radius: 0.35rem;
++  background-color: var(--surface);
++  color: var(--text);
++  font: inherit;
++  text-align: left;
++  overflow-wrap: anywhere;
++  cursor: pointer;
++}
++
++.mister-versions button:hover {
++  background-color: var(--surface-2);
++}
++
++.mister-versions button.on {
++  border-color: var(--accent);
++  box-shadow: inset 3px 0 var(--accent);
++}
++
++.mister-versions strong {
++  font-size: 0.9rem;
++  font-weight: 500;
++}
++
++.mister-versions small {
++  color: var(--text-dim);
++  font-size: 0.78rem;
++}
 diff --git a/src/views/FileTree.html b/src/views/FileTree.html
 index b66f935..cc6632d 100644
 --- a/src/views/FileTree.html
@@ -1493,15 +1590,16 @@ index 045cfab..ddabbcc 100644
        :labels="{ reconnect: t('tabs.reconnect'), close: t('tabs.close') }"
 diff --git a/src/views/MisterGame.html b/src/views/MisterGame.html
 new file mode 100644
-index 0000000..1229fd3
+index 0000000..4e6d236
 --- /dev/null
 +++ b/src/views/MisterGame.html
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,60 @@
 +<!--
 +  A game of a MiSTer that the tree has no row for: inside a zip with others, or unknown to the
-+  catalogue. What Mistry knows of it. Events: select-file (path).
++  catalogue, or with more than one version. What Mistry knows of it.
++  Events: select-file (path), pick-version (MisterGame).
 +-->
-+<script :setup="{ system, game, facts = [], opensFile = false }" lang="ts">
++<script :setup="{ system, game, group = undefined, facts = [], opensFile = false }" lang="ts">
 +  const [Icon, { pictureUrl }, { fileOfGame }, { systemAspectRatio }, { t }] = await $importAll([
 +    '../components/Icon.html',
 +    '../lib/MisterAdapter',
@@ -1510,7 +1608,8 @@ index 0000000..1229fd3
 +    '../lib/ui-state',
 +  ])
 +
-+  $: url = game.cover ? pictureUrl(game.cover) : undefined
++  $: cover = game.cover ?? group?.cover
++  $: url = cover ? pictureUrl(cover) : undefined
 +  $: file = fileOfGame(system.id, game)
 +  $: inside = `${system.id}/${game.path}`.slice(file.length + 1)
 +</script>
@@ -1543,6 +1642,17 @@ index 0000000..1229fd3
 +      <span class="fact-value"><code>{{ game.crc }}</code></span>
 +    </div>
 +  </div>
++  <section :if="group && group.files.length > 1" class="mister-versions">
++    <h3>{{ t('mister.versionsTitle') }}</h3>
++    <ul>
++      <li :each="file in group.files" :key="file.path">
++        <button :class="file.path === game.path ? 'on' : ''" :aria-pressed="file.path === game.path ? 'true' : 'false'" @click="$emit('pick-version', file)">
++          <strong>{{ file.title }}</strong>
++          <small>{{ file.path }}</small>
++        </button>
++      </li>
++    </ul>
++  </section>
 +</div>
 diff --git a/src/views/MisterHome.html b/src/views/MisterHome.html
 new file mode 100644
@@ -1696,10 +1806,10 @@ index 0000000..496d08a
 +</section>
 diff --git a/src/views/MisterSystem.html b/src/views/MisterSystem.html
 new file mode 100644
-index 0000000..8e9fa1c
+index 0000000..2af3209
 --- /dev/null
 +++ b/src/views/MisterSystem.html
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,50 @@
 +<!--
 +  A system of a MiSTer that has games: what it is in one low band, and below, its games.
 +  `games` is undefined while they are read.
@@ -1707,7 +1817,7 @@ index 0000000..8e9fa1c
 +  Events: pick-game (MisterGame), fetch-covers.
 +-->
 +<script :setup="{ system, games = undefined, coversReady = false, coversNotice = undefined }" lang="ts">
-+  const [SystemLogo, { pictureUrl }, { getSystemInfo }, { systemAspectRatio }, { t }, { plainTitle, tagsOfTwins }] = await $importAll([
++  const [SystemLogo, { pictureUrl }, { getSystemInfo }, { systemAspectRatio }, { t }, { groupGames }] = await $importAll([
 +    '../components/SystemLogo.html',
 +    '../lib/MisterAdapter',
 +    '../helpers/system-info',
@@ -1718,8 +1828,9 @@ index 0000000..8e9fa1c
 +
 +  $: info = getSystemInfo(system.id)
 +  $: line = info ? `${info.manufacturer} · ${info.releaseYear}` : ''
-+  $: twins = tagsOfTwins(games ?? [])
-+  const lineOf = (game: any) => [twins.get(game.path), game.facts[0], game.facts[1]].filter(Boolean).join(' · ')
++  $: groups = groupGames(games ?? [])
++  const lineOf = ({ best, versions }: any) =>
++    [versions > 1 && t('mister.versions', { count: String(versions) }), best.facts[0], best.facts[1]].filter(Boolean).join(' · ')
 +</script>
 +
 +<div class="mister-page" :style="`--tint: ${system.colour}; --box: ${systemAspectRatio(system.id)}`">
@@ -1737,20 +1848,20 @@ index 0000000..8e9fa1c
 +
 +  <p :if="!games" class="mister-empty">{{ t('mobile.reading') }}</p>
 +  <ul :else class="mister-games">
-+    <li :each="game in games" :key="game.path">
-+      <button class="mister-game" @click="$emit('pick-game', game)" :title="game.title">
++    <li :each="game in groups" :key="game.key">
++      <button class="mister-game" @click="$emit('pick-game', game.best)" :title="game.title">
 +        <span class="mister-box">
 +          <img :if="game.cover" :src="pictureUrl(game.cover)" alt="" loading="lazy" />
-+          <span :else class="mister-box-blank">{{ plainTitle(game.title) }}</span>
++          <span :else class="mister-box-blank">{{ game.title }}</span>
 +        </span>
-+        <strong>{{ plainTitle(game.title) }}</strong>
++        <strong>{{ game.title }}</strong>
 +        <small>{{ lineOf(game) }}</small>
 +      </button>
 +    </li>
 +  </ul>
 +</div>
 diff --git a/src/views/MobilePanels.html b/src/views/MobilePanels.html
-index 945a4cb..438d4c3 100644
+index 945a4cb..bd12d3f 100644
 --- a/src/views/MobilePanels.html
 +++ b/src/views/MobilePanels.html
 @@ -8,18 +8,25 @@
@@ -1766,7 +1877,7 @@ index 945a4cb..438d4c3 100644
    import type { WizardGame } from '../helpers/wizard-tree'
  
 -  const [Icon, SystemLogo, { PANELS, panelOf, readPanelState, writePanelState }, { getSystemInfo }, { pickCover }, { t }] = await $importAll([
-+  const [Icon, SystemLogo, { PANELS, panelOf, readPanelState, writePanelState }, { getSystemInfo }, { pickCover }, { t }, MisterHome, MisterSystem, MisterGame, SystemsFilter, { factsOf, fileOfGame, treeGameOf }, { isMistry }] = await $importAll([
++  const [Icon, SystemLogo, { PANELS, panelOf, readPanelState, writePanelState }, { getSystemInfo }, { pickCover }, { t }, MisterHome, MisterSystem, MisterGame, SystemsFilter, { factsOf, fileOfGame, groupWith, treeGameOf }, { isMistry }] = await $importAll([
      '../components/Icon.html',
      '../components/SystemLogo.html',
      '../helpers/mobile-panels',
@@ -1782,7 +1893,7 @@ index 945a4cb..438d4c3 100644
    ])
  
    let state = readPanelState(location.search)
-@@ -47,7 +54,19 @@
+@@ -47,7 +54,23 @@
    $: listSystems(refreshToken, knownSystems)
  
    // The chosen system's games are read the way the tree reads a folder.
@@ -1795,15 +1906,32 @@ index 945a4cb..438d4c3 100644
 +  $: if (misterSystem) $emit('games-needed', misterSystem.id)
 +  $: own = misterSystem ? misterGames.get(misterSystem.id) : undefined
 +  $: lone = !game && misterSystem ? own?.find((it: any) => state.game === `${state.system}/${it.path}`) : undefined
++  $: loneGroup = lone ? groupWith(own, lone) : undefined
++  $: loneRow = lone ? treeGameOf(groupedRows.get(misterSystem.id), fileOfGame(misterSystem.id, lone)) : undefined
 +  const pickMisterGame = (picked: any) => {
-+    const row = treeGameOf(groupedRows.get(misterSystem.id), fileOfGame(misterSystem.id, picked))
++    // With more than one version, the page that lists them comes first.
++    const alone = groupWith(own, picked).files.length === 1
++    const row = alone ? treeGameOf(groupedRows.get(misterSystem.id), fileOfGame(misterSystem.id, picked)) : undefined
 +    go({ system: misterSystem.id, game: row?.id ?? `${misterSystem.id}/${picked.path}` })
 +  }
 +  const playersOf = (count: string) => (count === '1' ? t('mister.onePlayer') : t('mister.players', { count }))
  
    // The game in the URL is loaded once its system's rows are there (or dropped when gone).
    const reported = (() => {
-@@ -94,10 +113,10 @@
+@@ -78,6 +101,12 @@
+     // After the panel's content is there, so it slides onto something.
+     requestAnimationFrame(() => scrollTo(panelOf(next)))
+   }
++  /** Another version takes the place of this one: Back leaves the game. */
++  const pickVersion = (picked: any) => {
++    const next = { system: misterSystem.id, game: `${misterSystem.id}/${picked.path}` }
++    history.replaceState(null, '', `${location.pathname}${writePanelState(location.search, next)}`)
++    state = next
++  }
+   const pickSystem = (system: string) => go({ system })
+   const pickGame = (row: WizardGame) => go({ system: state.system, game: row.id })
+ 
+@@ -94,10 +123,10 @@
  
    $: title =
      current === 'game'
@@ -1816,7 +1944,7 @@ index 945a4cb..438d4c3 100644
            : t('mobile.games')
          : t('mobile.systems')
  
-@@ -165,7 +184,18 @@
+@@ -165,7 +194,18 @@
  
    <div class="mobile-panels">
      <section class="mobile-panel" data-panel="systems">
@@ -1836,7 +1964,7 @@ index 945a4cb..438d4c3 100644
        <p :elseif="systems.length === 0" class="mobile-empty">{{ t('mobile.noSystems') }}</p>
        <ul :else class="mobile-list">
          <li :each="system in systems" :key="system">
-@@ -182,6 +212,16 @@
+@@ -182,6 +222,16 @@
  
      <section class="mobile-panel" data-panel="games">
        <p :if="!state.system" class="mobile-empty">{{ t('mobile.pickSystem') }}</p>
@@ -1853,11 +1981,11 @@ index 945a4cb..438d4c3 100644
        <p :elseif="!groupedRows.has(state.system)" class="mobile-empty">{{ t('mobile.reading') }}</p>
        <p :elseif="games.length === 0" class="mobile-empty">{{ t('mobile.noGames') }}</p>
        <ul :else class="mobile-list">
-@@ -202,6 +242,7 @@
+@@ -202,6 +252,7 @@
  
      <section class="mobile-panel" data-panel="game">
        <slot :if="game"></slot>
-+      <MisterGame :elseif="lone" :system="misterSystem" :game="lone" :facts="factsOf(lone, playersOf)" />
++      <MisterGame :elseif="lone" :system="misterSystem" :game="lone" :group="loneGroup" :facts="factsOf(loneGroup.best, playersOf)" :opens-file="Boolean(loneRow)" @select-file="go({ system: misterSystem.id, game: loneRow.id })" @pick-version="pickVersion($event.detail)" />
        <p :else class="mobile-empty">{{ t('mobile.pickGame') }}</p>
      </section>
    </div>
@@ -1895,7 +2023,7 @@ index f71f274..4a2576e 100644
        <div :if="storage?.usage != null && storage.quota != null" class="prefs-storage-meter" aria-hidden="true">
          <span :style="`width: ${Math.min(100, (storage.usage / storage.quota) * 100)}%`"></span>
 diff --git a/src/views/ROMExplorer.html b/src/views/ROMExplorer.html
-index 975da44..fb0b818 100644
+index 975da44..1e63a1b 100644
 --- a/src/views/ROMExplorer.html
 +++ b/src/views/ROMExplorer.html
 @@ -14,13 +14,15 @@
@@ -1911,7 +2039,7 @@ index 975da44..fb0b818 100644
      { buildWizardTree }, { isSharedCover, pickCover }, { imageExtensionOf, isImageName, regionOfScope }, { filterPlanForPath }, { storeService }, { ui, t },
 -    { LibraryIndexService }, { ModService }, { gameIdOf }, { isPatchName }, { isPlayGermade, LAUNCHER_BASE }, { PlayGermadeMigration },
 +    { LibraryIndexService }, { ModService }, { gameIdOf }, { isPatchName }, { isPlayGermade, isMistry, LAUNCHER_BASE }, { PlayGermadeMigration },
-+    Icon, MisterHome, MisterSystem, MisterGameView, { factsOf, fileOfGame, misterGameOf, readShowAll, treeGameOf, writeShowAll },
++    Icon, MisterHome, MisterSystem, MisterGameView, { factsOf, fileOfGame, groupWith, misterGameOf, readShowAll, treeGameOf, writeShowAll },
    ] = await $importAll([
      './Header.html', './WelcomePanel.html', './FileTree.html', './RomDetails.html', './MobilePanels.html',
      './PreferencesModal.html', './MediaDropModal.html', './RomIntakeModal.html', './OrganizePanel.html', '../components/ConfirmModal.html',
@@ -1932,7 +2060,7 @@ index 975da44..fb0b818 100644
      /** Object URLs minted for local covers, revoked when they are replaced. */
      objectUrls: string[] = []
      /** Persisted handles restored from IndexedDB on startup. */
-@@ -215,6 +220,131 @@
+@@ -215,6 +220,160 @@
    }
    $: cacheCovers(activeNode, game, records)
  
@@ -2029,9 +2157,25 @@ index 975da44..fb0b818 100644
 +  $: atSystem = Boolean(misterPlace && folder === misterPlace.id)
 +  /** A game picked in the pane that the tree has no row for, and the file it is in. */
 +  let loneGame: { file: string; game: MisterGame } | undefined = undefined
-+  $: lone = loneGame && !game && !folder && selection.length === 1 && selection[0] === loneGame.file ? loneGame.game : undefined
++  $: lone = loneGame && !folder && selection.length === 1 && selection[0] === loneGame.file ? loneGame.game : undefined
++  $: loneGroup = lone && misterPlace ? groupWith(misterGames.get(misterPlace.id), lone) : undefined
++  // A game opens at its top, and going back finds its system where it was left.
++  const keepScroll = (() => {
++    const left = new Map<string, number>()
++    let last: string | undefined
++    return (place: string | undefined, list: boolean) => {
++      if (!isMistry) return
++      const pane = $self('.details-pane') as HTMLElement | null
++      const page = `${list ? 'list' : 'one'}:${place ?? ''}`
++      if (!pane || page === last) return
++      if (last) left.set(last, pane.scrollTop)
++      last = page
++      requestAnimationFrame(() => { pane.scrollTop = list ? (left.get(page) ?? 0) : 0 })
++    }
++  })()
++  $: keepScroll(lone?.path ?? placePath, atHome || atSystem)
 +  $: gameFacts = factsOf(
-+    lone ?? (misterPlace && game ? misterGameOf(misterGames.get(misterPlace.id), misterPlace.id, game.paths) : undefined),
++    loneGroup?.best ?? (misterPlace && game ? misterGameOf(misterGames.get(misterPlace.id), misterPlace.id, game.paths) : undefined),
 +    (count: string) => (count === '1' ? t('mister.onePlayer') : t('mister.players', { count })),
 +  )
 +  // The rows of the tree, ready for when a game is picked.
@@ -2049,9 +2193,22 @@ index 975da44..fb0b818 100644
 +    loneGame = undefined
 +    void selectionChange([path])
 +  }
++  /** From the page of a game to one of its files: the tree's own page of it, if there is one. */
++  const openLoneFile = (system: string, path: string) => {
++    const found = treeGameOf(groupedRows.get(system), path)
++    if (!found) return openFile(path)
++    loneGame = undefined
++    panelGame(found)
++  }
++  const treeSelection = (paths: string[]) => {
++    loneGame = undefined
++    void selectionChange(paths)
++  }
 +  const openMisterGame = (system: string, picked: MisterGame) => {
 +    const path = fileOfGame(system, picked)
-+    const found = treeGameOf(groupedRows.get(system), path)
++    // With more than one version, the page that lists them comes first.
++    const alone = groupWith(misterGames.get(system), picked).files.length === 1
++    const found = alone ? treeGameOf(groupedRows.get(system), path) : undefined
 +    if (!found) {
 +      openFile(path)
 +      loneGame = { file: path, game: picked }
@@ -2064,7 +2221,7 @@ index 975da44..fb0b818 100644
    const releaseCovers = () => {
      for (const url of book.objectUrls) URL.revokeObjectURL(url)
      book.objectUrls = []
-@@ -966,7 +1096,8 @@
+@@ -966,7 +1125,8 @@
        editing = false
        notice = undefined
        organize = undefined
@@ -2074,7 +2231,7 @@ index 975da44..fb0b818 100644
      })
  
    /** A game picked in the phone panels: loaded the way the tree loads one. */
-@@ -1022,8 +1153,13 @@
+@@ -1022,8 +1182,13 @@
        const node = storageService.createNodeInstance()
        await node.initializeLibrary()
        storageNodes = new Map(storageNodes).set(LIBRARY_ORIGIN_ID, node)
@@ -2089,7 +2246,7 @@ index 975da44..fb0b818 100644
      } catch (err) {
        storeService.setError(err instanceof Error ? err.message : t('errors.library'))
      }
-@@ -1095,6 +1231,15 @@
+@@ -1095,6 +1260,15 @@
        :known-systems="ui.knownSystems"
        :grouped-rows="groupedRows"
        :region-order="regionOrder"
@@ -2105,7 +2262,7 @@ index 975da44..fb0b818 100644
        @grouping-needed="groupingNeeded($event.detail)"
        @pick-game="panelGame($event.detail)"
      >
-@@ -1103,6 +1248,8 @@
+@@ -1103,6 +1277,8 @@
          :game="detailsGame"
          :folder="folder"
          :wizard-folder="wizardFolder"
@@ -2114,7 +2271,7 @@ index 975da44..fb0b818 100644
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1111,9 +1258,10 @@
+@@ -1111,9 +1287,10 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"
@@ -2127,7 +2284,7 @@ index 975da44..fb0b818 100644
          :mods="gameMods?.mods ?? []"
          :mod-actions="modActions"
          @edit="editing = true"
-@@ -1135,9 +1283,12 @@
+@@ -1135,10 +1312,13 @@
        :can-group="canGroup"
        :is-grouped="isGrouped"
        :grouped-rows="groupedRows"
@@ -2136,13 +2293,15 @@ index 975da44..fb0b818 100644
 +      :can-organize="!isMistry"
 +      :notice="coversNotice ?? notice ?? (organize ? undefined : organizeBusy)"
        :refresh-token="refreshToken"
+-      @selection-change="selectionChange($event.detail)"
 +      :mister-systems="misterSystems"
 +      :show-all="showAll"
 +      @show-all="changeShowAll($event.detail)"
-       @selection-change="selectionChange($event.detail)"
++      @selection-change="treeSelection($event.detail)"
        @game-change="gameChange($event.detail)"
        @folder-change="folder = $event.detail ?? undefined"
-@@ -1150,12 +1301,45 @@
+       @visible-change="visibleChange($event.detail)"
+@@ -1150,12 +1330,45 @@
      />
  
      <!-- The pane takes files from outside: an image for the game on screen, or anything for the folder picked. -->
@@ -2177,7 +2336,7 @@ index 975da44..fb0b818 100644
 +        @pick-game="openMisterGame(misterPlace.id, $event.detail)"
 +        @fetch-covers="fetchCovers(misterPlace.id)"
 +      />
-+      <MisterGameView :elseif="lone && misterPlace" :system="misterPlace" :game="lone" :facts="gameFacts" :opens-file="true" @select-file="openFile($event.detail)" />
++      <MisterGameView :elseif="lone && misterPlace" :system="misterPlace" :game="lone" :group="loneGroup" :facts="gameFacts" :opens-file="true" @pick-version="openMisterGame(misterPlace.id, $event.detail)" @select-file="openLoneFile(misterPlace.id, $event.detail)" />
        <RomDetails
 +        :else
          :paths="detailsPaths"
@@ -2189,7 +2348,7 @@ index 975da44..fb0b818 100644
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1164,9 +1348,10 @@
+@@ -1164,9 +1377,10 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"

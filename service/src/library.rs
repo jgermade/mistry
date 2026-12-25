@@ -597,6 +597,23 @@ fn plain(text: &str) -> String {
     out
 }
 
+/// What the versions of a game have in common: its title without the tags of the dump, such as
+/// the region, nor the ones a file may start with.
+pub fn group(title: &str) -> String {
+    let mut name = title.trim();
+    while let Some(end) = name.strip_prefix('[').and_then(|rest| rest.find(']')) {
+        name = name[end + 2..].trim_start();
+    }
+    let name = plain(&name.split(['(', '[']).next().unwrap_or_default().replace('&', " and "));
+    let name = name.trim_end();
+    let name = name.strip_suffix(" the").or_else(|| name.strip_prefix("the ")).unwrap_or(name);
+    if name.is_empty() {
+        plain(title).trim_end().to_string()
+    } else {
+        name.to_string()
+    }
+}
+
 /// Games whose title has every word of `query`; the ones that start with it go first.
 pub fn search<'a>(games: impl Iterator<Item = &'a Game>, query: &str) -> Vec<Game> {
     let query = plain(query);
@@ -627,6 +644,22 @@ pub fn search<'a>(games: impl Iterator<Item = &'a Game>, query: &str) -> Vec<Gam
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versions_of_a_game() {
+        let sonic = group("Sonic The Hedgehog 2 (World) (Rev A) (patched - Prototype Sprites)");
+        assert_eq!(sonic, "sonic the hedgehog 2");
+        assert_eq!(group("Sonic the Hedgehog 2"), sonic);
+        assert_eq!(group("Sonic_the_Hedgehog_2 [!]"), sonic);
+        assert_ne!(group("Sonic the Hedgehog 3"), sonic);
+        assert_eq!(group("Sonic & Knuckles (World)"), group("Sonic and Knuckles"));
+        assert_ne!(group("Sonic & Knuckles + Sonic The Hedgehog 2 (World)"), sonic);
+        assert_eq!(group("Legend of Zelda, The (USA)"), group("The Legend of Zelda"));
+        assert_eq!(group("[SHC] [expo2022] 773 - Sonic 2 (By X)"), "773 sonic 2");
+        assert_eq!(group("[BIOS]"), "bios");
+        assert_eq!(group("(E)"), "e");
+        assert_eq!(group("ロックマン"), "ロックマン");
+    }
 
     fn zip_of(names: &[&str]) -> Vec<u8> {
         let mut out = b"body".to_vec();
