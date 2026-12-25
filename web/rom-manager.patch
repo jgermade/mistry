@@ -1316,7 +1316,7 @@ index c3e278e..97353e6 100644
 +  background-color: var(--danger);
 +}
 diff --git a/src/views/FileTree.html b/src/views/FileTree.html
-index b66f935..1b53f1f 100644
+index b66f935..cc6632d 100644
 --- a/src/views/FileTree.html
 +++ b/src/views/FileTree.html
 @@ -19,7 +19,7 @@
@@ -1353,13 +1353,15 @@ index b66f935..1b53f1f 100644
    ])
  
    type Row = VisibleRow & { open: boolean }
-@@ -130,9 +136,13 @@
+@@ -130,9 +136,15 @@
      return map
    })()
  
 +  /** On a MiSTer, how many games each system has; the others are left out unless all are wanted. */
 +  $: gameCounts = new Map<string, number>((misterSystems ?? []).map((it: any) => [it.id, it.games]))
-+  $: withGames = misterSystems && !showAll ? gameCounts : undefined
++  $: withGames = isMistry && !showAll ? gameCounts : undefined
++  /** Nothing is listed until it is known which have games: a list that shrinks is worse than a short wait. */
++  $: waiting = Boolean(withGames && !misterSystems)
 +
    $: rows = (() => {
      const result: Row[] = []
@@ -1368,7 +1370,7 @@ index b66f935..1b53f1f 100644
      const push = (row: VisibleRow) => result.push({ ...row, open: expanded.has(row.key) })
  
      const pushEntry = (entry: StorageEntryData, depth: number) => {
-@@ -156,7 +166,10 @@
+@@ -156,7 +168,10 @@
            push({ key: `${path}/…`, depth, label: reading, kind: 'pending', paths: [], expandable: false })
            return
          }
@@ -1380,7 +1382,16 @@ index b66f935..1b53f1f 100644
          return
        }
        for (const wizard of grouped as any[]) {
-@@ -251,8 +264,11 @@
+@@ -180,7 +195,7 @@
+       }
+     }
+ 
+-    walk(ROOT, 0)
++    if (!waiting) walk(ROOT, 0)
+     return result
+   })()
+ 
+@@ -251,8 +266,11 @@
      marks.active = new Set(files)
      const current = Array.from(marks.selection)
      const same = current.length === files.length && current.every((path, i) => path === files[i])
@@ -1393,7 +1404,7 @@ index b66f935..1b53f1f 100644
        markGameOfSelection()
        for (const path of files) {
          const parent = parentOf(path)
-@@ -433,7 +449,7 @@
+@@ -433,7 +451,7 @@
    }
  
    const moveInto = async (directory: string, paths: string[]) => {
@@ -1402,7 +1413,7 @@ index b66f935..1b53f1f 100644
      const valid = paths.filter((path) => !contains(path, directory))
      if (valid.length === 0) return
      await run(async () => {
-@@ -533,13 +549,17 @@
+@@ -533,13 +551,17 @@
  
  <div class="file-tree">
    <FileTreeHeader
@@ -1421,7 +1432,7 @@ index b66f935..1b53f1f 100644
  
    <input type="file" multiple class="file-tree-input" @change="onFilesPicked" />
  
-@@ -571,6 +591,7 @@
+@@ -571,6 +593,7 @@
  
          <span class="tree-icon">
            <span :if="row.kind === 'pending'" class="tree-spinner"></span>
@@ -1429,7 +1440,7 @@ index b66f935..1b53f1f 100644
            <SystemFolderIcon :elseif="rowIcon(row).name === 'system-folder'" :system-id="rowIcon(row).systemId" />
            <Icon :else :name="rowIcon(row).name" :system-id="rowIcon(row).systemId" />
          </span>
-@@ -578,6 +599,8 @@
+@@ -578,6 +601,8 @@
        </div>
  
        <div class="tree-item-actions">
@@ -1438,6 +1449,16 @@ index b66f935..1b53f1f 100644
          <span :if="row.status && row.status !== 'complete'" class="tree-status" :title="statusLabels[row.status] ?? row.status">
            <Icon name="status" :status="row.status" />
          </span>
+@@ -606,7 +631,8 @@
+       </div>
+     </li>
+ 
+-    <li :if="rows.length === 0 && children.has(ROOT)" class="tree-empty">Empty directory</li>
++    <li :if="waiting" class="tree-empty">{{ t('mobile.reading') }}</li>
++    <li :elseif="rows.length === 0 && children.has(ROOT)" class="tree-empty">Empty directory</li>
+   </ul>
+ 
+   <PromptModal
 diff --git a/src/views/Header.html b/src/views/Header.html
 index 045cfab..ddabbcc 100644
 --- a/src/views/Header.html

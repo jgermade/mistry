@@ -12,17 +12,23 @@
           color: inherit; background: #141622; border: 1px solid #5a6078; border-radius: .3em; }
   input:focus { outline: 3px solid #ffe65a; }
   #error { color: #ffe65a; min-height: 1.5em; }
+  small { color: #a5a9bd; }
+  code { display: block; margin-top: .4rem; padding: .5em .7em; font: .85rem/1.5 ui-monospace, monospace; color: #f5f5fa;
+         background: #141622; border-radius: .3em; overflow-wrap: anywhere; user-select: all; -webkit-user-select: all; }
 </style>
 <h1>Mistry</h1>
 <p id="hint">Type the PIN shown on the MiSTer, in Home, under Web</p>
 <form><input id="pin" aria-labelledby="hint" inputmode="numeric" autocomplete="off" maxlength="6" autofocus></form>
 <p id="error" role="alert"></p>
+<small><span id="tip">Or read it over SSH:</span><code id="command"></code></small>
 <script>
   const text = navigator.language.startsWith('es')
-    ? { hint: 'Escribe el PIN que sale en la MiSTer, en Home, en Web', wrong: 'Ese no es el PIN', gone: 'La MiSTer no responde' }
-    : { hint: document.getElementById('hint').textContent, wrong: 'That is not the PIN', gone: 'The MiSTer does not answer' };
-  const [hint, pin, error] = ['hint', 'pin', 'error'].map((id) => document.getElementById(id));
+    ? { hint: 'Escribe el PIN que sale en la MiSTer, en Home, en Web', tip: 'O míralo por SSH:', wrong: 'Ese no es el PIN', gone: 'La MiSTer no responde' }
+    : { hint: document.getElementById('hint').textContent, tip: 'Or read it over SSH:', wrong: 'That is not the PIN', gone: 'The MiSTer does not answer' };
+  const [hint, pin, error, tip, command] = ['hint', 'pin', 'error', 'tip', 'command'].map((id) => document.getElementById(id));
   hint.textContent = text.hint;
+  tip.textContent = text.tip;
+  command.textContent = `ssh root@${location.hostname} cat /media/fat/mistry/web_pin`;
   async function enter(event) {
     event?.preventDefault();
     if (pin.value.trim().length < 6 || pin.disabled) return;
