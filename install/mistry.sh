@@ -3,6 +3,7 @@
 #
 #   mistry.sh                          asks what to do
 #   mistry.sh on|off|status
+#   mistry.sh pin                      the address and PIN of the web page
 #   mistry.sh uninstall [--all]        --all also deletes covers, favourites and settings
 #
 # Games, saves and save states are never touched.
@@ -53,7 +54,7 @@ uninstall() {
   rm -rf $DIR/web
   if [ "${1:-}" = --all ]; then
     rm -rf $DIR/library $DIR/covers $DIR/zips $DIR/states
-    rm -f $DIR/{favourites,recents,pause_style,theme,web_enabled,web_pin,MiSTer.ini}
+    rm -f $DIR/{favourites,recents,pause_style,theme,web_enabled,web_pin,web_domain,web_key,web_key.pub,MiSTer.ini}
   fi
   rmdir $DIR 2>/dev/null
   rm -f $FAT/Scripts/mistry.sh
@@ -71,10 +72,11 @@ menu() {
   local now other choice all=
   now=$("$DIR/mistry" status) || { echo "Mistry is not complete: run the update script."; return 1; }
   if [ "$now" = on ]; then other=off; else other=on; fi
-  choice=$(ask --menu "Mistry is $now.\n\nThe classic menu, your games and your saves stay as they are." 14 60 3 \
-    "$other" "Turn Mistry $other" uninstall "Uninstall Mistry" exit "Leave it as it is") || return 0
+  choice=$(ask --menu "Mistry is $now.\n\nThe classic menu, your games and your saves stay as they are." 15 60 4 \
+    "$other" "Turn Mistry $other" pin "Address and PIN of the web page" uninstall "Uninstall Mistry" exit "Leave it as it is") || return 0
   case "$choice" in
     on|off) turn "$choice" ;;
+    pin) ask --msgbox "$("$DIR/mistry" pin)" 8 60 ;;
     uninstall)
       ask --defaultno --yesno "Uninstall Mistry?\n\nGames, saves and save states are not touched." 9 60 || return 0
       ask --defaultno --yesno "Also delete covers, favourites and settings?\n\nChoose No to keep them for another time." 9 60 && all=--all
@@ -87,9 +89,9 @@ main() {
   case "${1:-}" in
     "") menu ;;
     on|off) turn "$1" ;;
-    status) "$DIR/mistry" status ;;
+    status|pin) "$DIR/mistry" "$1" ;;
     uninstall) uninstall "${2:-}" ;;
-    *) echo "usage: mistry.sh [on|off|status|uninstall [--all]]"; return 2 ;;
+    *) echo "usage: mistry.sh [on|off|status|pin|uninstall [--all]]"; return 2 ;;
   esac
 }
 

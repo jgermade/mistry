@@ -8,6 +8,7 @@ mod font;
 mod install;
 mod library;
 mod link;
+mod remote;
 mod scene;
 mod states;
 mod views;
@@ -37,6 +38,7 @@ fn main() {
         ["on"] => install::set(Path::new(ROOT), true),
         ["off"] => install::set(Path::new(ROOT), false),
         ["status"] => install::status(Path::new(ROOT)).map(|on| println!("{}", if on { "on" } else { "off" })),
+        ["pin"] => pin(Path::new(ROOT)).map(|text| println!("{text}")),
         ["web"] => web::serve(Path::new(ROOT), web::PORT),
         ["web", root, port] => {
             port.parse().map_err(|_| io::Error::other("bad port")).and_then(|p| web::serve(Path::new(root), p))
@@ -44,7 +46,7 @@ fn main() {
         ["preview", root, size, out, screen, ref keys @ ..] => preview(root, size, out, screen, keys),
         ["games", root, system, ref title @ ..] => games(Path::new(root), system, title.first().copied()),
         _ => {
-            eprintln!("usage: mistry serve\n       mistry on|off|status\n       mistry web [ROOT PORT]\n       mistry preview ROOT WIDTHxHEIGHT OUT.png home|FRAME.png [KEY...]\n       mistry games ROOT SYSTEM [TITLE]");
+            eprintln!("usage: mistry serve\n       mistry on|off|status\n       mistry pin\n       mistry web [ROOT PORT]\n       mistry preview ROOT WIDTHxHEIGHT OUT.png home|FRAME.png [KEY...]\n       mistry games ROOT SYSTEM [TITLE]");
             process::exit(2);
         }
     };
@@ -52,6 +54,15 @@ fn main() {
         eprintln!("mistry: {e}");
         process::exit(1);
     }
+}
+
+/// How to open the web page, for somebody with a terminal.
+fn pin(root: &Path) -> io::Result<String> {
+    if !root.join("mistry/web_enabled").exists() {
+        return Ok("The web page is off. Turn it on in Mistry's settings, on the TV.".into());
+    }
+    let address = web::address().unwrap_or_else(|| "this MiSTer".into());
+    Ok(format!("http://{address}:{}\nPIN: {}", web::PORT, web::pin(root)?))
 }
 
 fn key(name: &str) -> Option<Key> {

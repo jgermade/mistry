@@ -2,7 +2,8 @@
 //!
 //! The page sees one tree. `.meta/` and `.vfs/`, its own notes, live in Mistry's folder;
 //! everything else is `games/`, where files can be added but never changed, moved or
-//! deleted. Every request needs the PIN once; it is in `mistry/web_pin`.
+//! deleted. Every request needs the PIN once; it is in `mistry/web_pin`. The ones that come
+//! through the tunnel of `remote` do not: signing in there is what lets them pass.
 
 use std::collections::HashMap;
 use std::fs;
@@ -14,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::library::{self, Covers, Encyclopedia, System, SYSTEMS};
+use crate::remote::{Address, Remote};
 
 pub const PORT: u16 = 8779;
 const CONNECTIONS: usize = 24;
@@ -31,6 +33,14 @@ struct Site {
     delay: Duration,
     connections: AtomicUsize,
     uploads: AtomicU64,
+    remote: Remote,
+}
+
+/// Which way a visitor came.
+#[derive(Clone, Copy, PartialEq)]
+enum Door {
+    Home,
+    Remote,
 }
 
 struct Request {
@@ -119,13 +129,16 @@ pub fn serve(root: &Path, port: u16) -> io::Result<()> {
     let site = Arc::new(Site::open(root, Duration::from_secs(1))?);
     let listener = TcpListener::bind(("0.0.0.0", port))?;
     eprintln!("web ROM manager on port {port}");
-    site.run(listener, &AtomicBool::new(false))
+    site.open_remote(&Arc::new(AtomicBool::new(false)))?;
+    site.run(listener, &AtomicBool::new(false), Door::Home)
 }
 
 /// The server as a part of the service. Dropping it closes the door; a transfer under way ends.
 pub struct Server {
     stop: Arc<AtomicBool>,
     port: u16,
+    remote_port: u16,
+    site: Arc<Site>,
 }
 
 impl Server {
@@ -133,8 +146,10 @@ impl Server {
         let site = Arc::new(Site::open(root, Duration::from_secs(1))?);
         let listener = TcpListener::bind(("0.0.0.0", port))?;
         let stop = Arc::new(AtomicBool::new(false));
-        let server = Server { stop: stop.clone(), port: listener.local_addr()?.port() };
-        std::thread::spawn(move || site.run(listener, &stop));
+        let remote_port = site.open_remote(&stop)?;
+        let server =
+            Server { stop: stop.clone(), port: listener.local_addr()?.port(), remote_port, site: site.clone() };
+        std::thread::spawn(move || site.run(listener, &stop, Door::Home));
         Ok(server)
     }
 }
@@ -142,8 +157,10 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        // Wakes up the listener, so that it sees it.
+        self.site.remote.stop();
+        // Wakes up the listeners, so that they see it.
         let _ = TcpStream::connect(("127.0.0.1", self.port));
+        let _ = TcpStream::connect(("127.0.0.1", self.remote_port));
     }
 }
 
@@ -164,10 +181,22 @@ impl Site {
             delay,
             connections: AtomicUsize::new(0),
             uploads: AtomicU64::new(0),
+            remote: Remote::new(root, random_hex(16)?),
         })
     }
 
-    fn run(self: Arc<Site>, listener: TcpListener, stop: &AtomicBool) -> io::Result<()> {
+    /// The door for the tunnel, on this machine only, and the tunnel itself.
+    fn open_remote(self: &Arc<Site>, stop: &Arc<AtomicBool>) -> io::Result<u16> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let port = listener.local_addr()?.port();
+        let (site, stop) = (self.clone(), stop.clone());
+        std::thread::spawn(move || site.run(listener, &stop, Door::Remote));
+        let site = self.clone();
+        std::thread::spawn(move || site.remote.run(port));
+        Ok(port)
+    }
+
+    fn run(self: Arc<Site>, listener: TcpListener, stop: &AtomicBool, door: Door) -> io::Result<()> {
         for stream in listener.incoming() {
             if stop.load(Ordering::Relaxed) {
                 break;
@@ -182,14 +211,14 @@ impl Site {
                 // Behind the game and the menus.
                 // SAFETY: plain call; 0 is this thread.
                 unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
-                let _ = site.talk(stream);
+                let _ = site.talk(stream, door);
                 site.connections.fetch_sub(1, Ordering::Relaxed);
             });
         }
         Ok(())
     }
 
-    fn talk(&self, stream: TcpStream) -> io::Result<()> {
+    fn talk(&self, stream: TcpStream, door: Door) -> io::Result<()> {
         stream.set_read_timeout(Some(Duration::from_secs(30)))?;
         stream.set_write_timeout(Some(Duration::from_secs(30)))?;
         stream.set_nodelay(true)?;
@@ -199,7 +228,7 @@ impl Site {
             let length = request.length.unwrap_or(0);
             let mut body = (&mut reader).take(length);
             let head = request.method == "HEAD";
-            let reply = self.answer(&request, &mut body).unwrap_or_else(|reply| reply);
+            let reply = self.answer(&request, &mut body, door).unwrap_or_else(|reply| reply);
             // What is left of a refused upload is not worth reading: the connection ends.
             let left = body.limit();
             let close = left > 0 || request.headers.get("connection").is_some_and(|c| c.eq_ignore_ascii_case("close"));
@@ -211,7 +240,13 @@ impl Site {
         Ok(())
     }
 
-    fn answer(&self, request: &Request, body: &mut impl Read) -> Result<Reply, Reply> {
+    fn answer(&self, request: &Request, body: &mut impl Read, door: Door) -> Result<Reply, Reply> {
+        if door == Door::Remote {
+            let host = request.headers.get("host").map_or("", String::as_str);
+            if let Some((status, text)) = self.remote.stops(&request.path, host) {
+                return Ok(Reply::new(status, "text/plain", text).with("Cache-Control", "no-store"));
+            }
+        }
         let changes = !matches!(request.method.as_str(), "GET" | "HEAD");
         // Other sites cannot set this header, so they cannot act through the player's browser.
         if changes && !request.headers.contains_key("x-mistry") {
@@ -219,7 +254,7 @@ impl Site {
         }
         let cookies = request.headers.get("cookie").map_or("", String::as_str);
         let session = cookies.split(';').filter_map(|c| c.trim().strip_prefix("mistry=")).next();
-        let known = session.is_some_and(|s| same(s, &self.token));
+        let known = door == Door::Remote || session.is_some_and(|s| same(s, &self.token));
         let Some(call) = request.path.strip_prefix("/api/") else {
             if changes {
                 return Err(Reply::error(405, "read only"));
@@ -247,6 +282,20 @@ impl Site {
             ("GET" | "HEAD", "file") => self.read(path, &request.headers),
             ("GET", "crc32") => self.crc32(path),
             ("GET", "games") => self.games(path),
+            ("GET", "remote") => self.remote_state(door),
+            ("POST", "remote") => {
+                // From outside it could only shut the door behind itself.
+                if door == Door::Remote {
+                    return Err(Reply::error(403, "only from the local network"));
+                }
+                let text = request.query.get("domain").map_or("", |d| d.trim());
+                let address = Address::parse(text);
+                if address.is_none() && !text.is_empty() {
+                    return Err(Reply::error(400, "bad address"));
+                }
+                self.remote.set_address(address.as_ref())?;
+                self.remote_state(door)
+            }
             ("GET", "systems") => Ok(self.systems()),
             ("PUT", "file") => self.write(path, body, request.length, request.query.contains_key("append")),
             ("POST", "mkdir") => {
@@ -332,6 +381,17 @@ impl Site {
             )
         });
         Ok(Reply::json(format!("[{}]", games.collect::<Vec<_>>().join(","))))
+    }
+
+    fn remote_state(&self, door: Door) -> Result<Reply, Reply> {
+        let domain = self.remote.address().map_or(String::new(), |a| a.host);
+        Ok(Reply::json(format!(
+            "{{\"domain\":{},\"state\":\"{}\",\"key\":{},\"here\":{}}}",
+            quoted(&domain),
+            self.remote.state().name(),
+            quoted(&self.remote.key()?),
+            door == Door::Home
+        )))
     }
 
     /// The systems that have games, with how many and some of their covers.
@@ -716,7 +776,7 @@ mod tests {
         let site = Arc::new(Site::open(&root, Duration::ZERO).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || site.run(listener, &AtomicBool::new(false)));
+        std::thread::spawn(move || site.run(listener, &AtomicBool::new(false), Door::Home));
         let mut client = Client { port, cookie: String::new() };
 
         // The page is open, the card is not.

@@ -202,12 +202,23 @@ index 9e21ce5..a320438 100644
      result.push({ path: file.path, size: stat.size, crc32 });
 diff --git a/src/lib/MisterAdapter.ts b/src/lib/MisterAdapter.ts
 new file mode 100644
-index 0000000..394fe2f
+index 0000000..5e217b7
 --- /dev/null
 +++ b/src/lib/MisterAdapter.ts
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,138 @@
 +import type { ByteRange, VFSAdapter, VFSListEntry, VFSStat } from '@cloudauthn/vfs-sync';
 +import type { MisterGame, MisterSystem } from '../helpers/mister-library';
++
++/** How the MiSTer is reached from outside the home. */
++export interface RemoteAccess {
++  /** The address, or nothing when it is off. */
++  domain: string;
++  state: 'off' | 'connecting' | 'on' | 'unreachable' | 'key' | 'not-private' | 'failed';
++  /** The MiSTer's public key, for the subdomain. */
++  key: string;
++  /** False when this page itself came that way: it can only be changed from home. */
++  here: boolean;
++}
 +
 +/** Where the page can show a picture of the library from. */
 +export const pictureUrl = (path: string): string => `/api/file?path=${encodeURIComponent(path)}`;
@@ -248,10 +259,11 @@ index 0000000..394fe2f
 +      ...init,
 +      method,
 +      headers: { ...init.headers, 'X-Mistry': '1' },
++      redirect: 'manual',
 +    });
 +    if (response.ok) return response;
-+    // The PIN changed: the server answers the page itself with the question.
-+    if (response.status === 401) location.reload();
++    // The PIN changed, or outside the home, it is time to sign in again: loading the page asks for it.
++    if (response.status === 401 || response.type === 'opaqueredirect') location.reload();
 +    const reason = await response.json().then((it) => it.error as string).catch(() => `HTTP ${response.status}`);
 +    throw new Error(reason);
 +  }
@@ -275,6 +287,15 @@ index 0000000..394fe2f
 +
 +  games(system: string): Promise<MisterGame[]> {
 +    return this.json('GET', 'games', { path: system });
++  }
++
++  remote(): Promise<RemoteAccess> {
++    return this.json('GET', 'remote', {});
++  }
++
++  /** Where the MiSTer is reached from outside; an empty address turns it off. */
++  setRemote(domain: string): Promise<RemoteAccess> {
++    return this.json('POST', 'remote', { domain });
 +  }
 +
 +  systems(): Promise<MisterSystem[]> {
@@ -605,7 +626,7 @@ index 7926a9f..d62d7cb 100644
  /** The launcher's root, same origin: rom-manager sits at `/roms/` under it. */
  export const LAUNCHER_BASE = '/';
 diff --git a/src/lib/messages/en.yaml b/src/lib/messages/en.yaml
-index 09a2005..7761eba 100644
+index 09a2005..18197fb 100644
 --- a/src/lib/messages/en.yaml
 +++ b/src/lib/messages/en.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -624,7 +645,7 @@ index 09a2005..7761eba 100644
    key: 'System key'
    medium:
      disc: 'Disc System'
-@@ -402,6 +404,22 @@ mobile:
+@@ -402,6 +404,42 @@ mobile:
    versions: '{count} files'
    oneVersion: '1 file'
  
@@ -644,10 +665,30 @@ index 09a2005..7761eba 100644
 +    games: 'With games'
 +    all: 'All'
 +
++remote:
++  title: 'Access from outside'
++  hint: 'Open this page away from home through your own intergate. Its subdomain has to be private: there you sign in with intergate, and the PIN is not asked for.'
++  address: 'Address'
++  connect: 'Connect'
++  off: 'Turn off'
++  key: 'Add this key to the subdomain in intergate:'
++  copy: 'Copy'
++  copied: 'Copied'
++  fromHome: 'This can only be changed from your home network.'
++  badAddress: 'Write the whole address, like mister.gate.example.com'
++  state:
++    off: 'Off'
++    connecting: 'Connecting…'
++    on: 'Connected'
++    unreachable: 'The gate does not answer. Trying again…'
++    key: 'The subdomain does not accept the key of this MiSTer yet. Trying again…'
++    not-private: 'Closed: the subdomain is not private. Change it in intergate, and it connects by itself.'
++    failed: 'It could not connect. Trying again…'
++
  errors:
    library: "Could not open this browser's library"
    sync: 'Could not sync with the library'
-@@ -437,6 +455,8 @@ progress:
+@@ -437,6 +475,8 @@ progress:
    copyingOf: 'Copying {file} ({done} of {total})…'
    adding: 'Adding {file}…'
    addingOf: 'Adding {file} ({done} of {total})…'
@@ -657,7 +698,7 @@ index 09a2005..7761eba 100644
  modal:
    confirm: 'Confirm'
 diff --git a/src/lib/messages/es.yaml b/src/lib/messages/es.yaml
-index 9bce088..70bae42 100644
+index 9bce088..b1369fe 100644
 --- a/src/lib/messages/es.yaml
 +++ b/src/lib/messages/es.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -676,7 +717,7 @@ index 9bce088..70bae42 100644
    key: 'Clave del Sistema'
    medium:
      disc: 'Sistema de disco'
-@@ -401,6 +403,22 @@ mobile:
+@@ -401,6 +403,42 @@ mobile:
    versions: '{count} archivos'
    oneVersion: '1 archivo'
  
@@ -696,10 +737,30 @@ index 9bce088..70bae42 100644
 +    games: 'Con juegos'
 +    all: 'Todos'
 +
++remote:
++  title: 'Acceso desde fuera'
++  hint: 'Abre esta página fuera de casa a través de tu propio intergate. El subdominio tiene que ser privado: allí inicias sesión con intergate y no se pide el PIN.'
++  address: 'Dirección'
++  connect: 'Conectar'
++  off: 'Apagar'
++  key: 'Añade esta clave al subdominio en intergate:'
++  copy: 'Copiar'
++  copied: 'Copiada'
++  fromHome: 'Esto solo se puede cambiar desde la red de casa.'
++  badAddress: 'Escribe la dirección completa, como mister.gate.example.com'
++  state:
++    off: 'Apagado'
++    connecting: 'Conectando…'
++    on: 'Conectado'
++    unreachable: 'El gate no responde. Reintentando…'
++    key: 'El subdominio todavía no acepta la clave de esta MiSTer. Reintentando…'
++    not-private: 'Cerrado: el subdominio no es privado. Cámbialo en intergate y se conectará solo.'
++    failed: 'No se ha podido conectar. Reintentando…'
++
  errors:
    openFolder: 'No se ha podido abrir la carpeta'
    library: 'No se ha podido abrir la biblioteca de este navegador'
-@@ -436,6 +454,8 @@ progress:
+@@ -436,6 +474,8 @@ progress:
    copyingOf: 'Copiando {file} ({done} de {total})…'
    adding: 'Añadiendo {file}…'
    addingOf: 'Añadiendo {file} ({done} de {total})…'
@@ -709,7 +770,7 @@ index 9bce088..70bae42 100644
  modal:
    confirm: 'Confirmar'
 diff --git a/src/styles/index.css b/src/styles/index.css
-index c3e278e..7eb5429 100644
+index c3e278e..97353e6 100644
 --- a/src/styles/index.css
 +++ b/src/styles/index.css
 @@ -3342,6 +3342,11 @@ code {
@@ -724,7 +785,7 @@ index c3e278e..7eb5429 100644
    .explorer-title {
      font-size: 1.1rem;
    }
-@@ -3393,3 +3398,458 @@ code {
+@@ -3393,3 +3398,529 @@ code {
      padding: 0.25rem 0.75rem;
    }
  }
@@ -1183,6 +1244,77 @@ index c3e278e..7eb5429 100644
 +    transition: none;
 +  }
 +}
++
++/* Its own component, so not next to the other groups. */
++.remote-group {
++  margin-top: 1.5rem;
++}
++
++.remote-form,
++.remote-row {
++  display: flex;
++  gap: 0.5rem;
++}
++
++.remote-form {
++  flex-direction: column;
++  margin-top: 0.6rem;
++}
++
++.remote-row {
++  align-items: flex-start;
++}
++
++.remote-row .prefs-segment {
++  flex: none;
++  padding: 0.5rem 0.75rem;
++  border: 1px solid var(--border);
++  border-radius: 0.25rem;
++}
++
++.remote-row input,
++.remote-row textarea {
++  flex: 1;
++  min-width: 0;
++  padding: 0.5rem 0.6rem;
++  border: 1px solid var(--border);
++  border-radius: 0.25rem;
++  background-color: var(--surface);
++  color: var(--text);
++  font: inherit;
++  font-size: 0.875rem;
++}
++
++.remote-row textarea {
++  resize: none;
++  font-family: monospace;
++  font-size: 0.75rem;
++  overflow-wrap: anywhere;
++}
++
++.remote-state {
++  margin: 0.6rem 0 0;
++  color: var(--text-2);
++  font-size: 0.875rem;
++}
++
++.remote-state::before {
++  content: '';
++  display: inline-block;
++  width: 0.6rem;
++  height: 0.6rem;
++  margin-right: 0.35rem;
++  border-radius: 50%;
++  background-color: var(--warn);
++}
++
++.remote-state.on::before {
++  background-color: var(--ok);
++}
++
++.remote-state.not-private::before {
++  background-color: var(--danger);
++}
 diff --git a/src/views/FileTree.html b/src/views/FileTree.html
 index b66f935..1b53f1f 100644
 --- a/src/views/FileTree.html
@@ -1459,6 +1591,88 @@ index 0000000..036c259
 +    </ul>
 +  </section>
 +</div>
+diff --git a/src/views/MisterRemote.html b/src/views/MisterRemote.html
+new file mode 100644
+index 0000000..496d08a
+--- /dev/null
++++ b/src/views/MisterRemote.html
+@@ -0,0 +1,76 @@
++<!-- Reaching the MiSTer from outside, through an intergate: a part of the preferences. `open` while they are. -->
++<script :setup="{ open = false }" lang="ts">
++  import type { RemoteAccess } from '../lib/MisterAdapter'
++
++  const [{ MisterAdapter }, { t }] = await $importAll(['../lib/MisterAdapter', '../lib/ui-state'])
++
++  const adapter = new MisterAdapter()
++  let remote: RemoteAccess | undefined = undefined
++  let domain = ''
++  let error: string | undefined = undefined
++  let copied = false
++
++  const show = (now: RemoteAccess) => {
++    remote = now
++    error = undefined
++  }
++  const fail = (err: unknown) => {
++    error = err instanceof Error ? err.message : String(err)
++  }
++  const look = () => adapter.remote().then(show).catch(fail)
++
++  // What it is doing now is told while it is on screen.
++  const follow = (() => {
++    let timer: ReturnType<typeof setInterval> | undefined
++    return (isOpen: boolean) => {
++      clearInterval(timer)
++      timer = undefined
++      if (!isOpen) return
++      timer = setInterval(look, 2000)
++      queueMicrotask(() =>
++        adapter.remote().then((now: RemoteAccess) => { show(now); domain = now.domain }).catch(fail))
++    }
++  })()
++  $: follow(open)
++  $destroyed(() => follow(false))
++
++  const save = (address: string) =>
++    adapter.setRemote(address).then((now: RemoteAccess) => { show(now); domain = now.domain }).catch(() => { error = t('remote.badAddress') })
++
++  /** The clipboard is only for HTTPS pages, and at home this is not one. */
++  const copy = async () => {
++    const field = $self('.remote-key') as HTMLTextAreaElement
++    field.select()
++    try {
++      await navigator.clipboard.writeText(field.value)
++      copied = true
++    } catch {
++      copied = document.execCommand('copy')
++    }
++  }
++</script>
++
++<section class="prefs-group remote-group">
++  <h4>{{ t('remote.title') }}</h4>
++  <p class="prefs-hint">{{ t('remote.hint') }}</p>
++  <p :if="remote && remote.domain" :class="`remote-state ${remote.state}`" role="status">
++    {{ t(`remote.state.${remote.state}`) }}
++    <a :if="remote.state === 'on' && remote.here" :href="`https://${remote.domain}/`" target="_blank" rel="noopener">{{ remote.domain }}</a>
++  </p>
++  <div :if="remote && remote.here" class="remote-form">
++    <form class="remote-form" @submit.prevent="save(domain)">
++      <div class="remote-row"><input type="text" inputmode="url" autocapitalize="none" spellcheck="false" placeholder="mister.gate.example.com" :aria-label="t('remote.address')" :value="domain" @input="domain = $event.target.value" /></div>
++      <div class="remote-row">
++      <button type="submit" class="prefs-segment on" :disabled="!domain.trim()">{{ t('remote.connect') }}</button>
++      <button :if="remote.domain" type="button" class="prefs-segment" @click="save('')">{{ t('remote.off') }}</button>
++      </div>
++    </form>
++    <p class="prefs-hint">{{ t('remote.key') }}</p>
++    <div class="remote-row">
++      <textarea class="remote-key" readonly rows="4" :aria-label="t('remote.key')" :value="remote.key"></textarea>
++      <button class="prefs-segment" @click="copy()">{{ copied ? t('remote.copied') : t('remote.copy') }}</button>
++    </div>
++  </div>
++  <p :elseif="remote" class="prefs-hint">{{ t('remote.fromHome') }}</p>
++  <p :if="error" class="fact-error" role="alert">{{ error }}</p>
++</section>
 diff --git a/src/views/MisterSystem.html b/src/views/MisterSystem.html
 new file mode 100644
 index 0000000..8e9fa1c
@@ -1626,6 +1840,39 @@ index 945a4cb..438d4c3 100644
        <p :else class="mobile-empty">{{ t('mobile.pickGame') }}</p>
      </section>
    </div>
+diff --git a/src/views/PreferencesModal.html b/src/views/PreferencesModal.html
+index f71f274..4a2576e 100644
+--- a/src/views/PreferencesModal.html
++++ b/src/views/PreferencesModal.html
+@@ -9,13 +9,15 @@
+   :setup="{ open = false, themeMode = 'auto', locale = 'auto', regionOrder = [], canChangeRegions = false, library = false }"
+   lang="ts"
+ >
+-  const [Icon, { THEME_MODES }, { LOCALE_LABELS, LOCALE_PREFERENCES }, { LibraryStorageService, formatBytes }, { REGION_ORDERS, parseRegionOrder, regionOrderKey }, { t }] = await $importAll([
++  const [Icon, { THEME_MODES }, { LOCALE_LABELS, LOCALE_PREFERENCES }, { LibraryStorageService, formatBytes }, { REGION_ORDERS, parseRegionOrder, regionOrderKey }, { t }, { isMistry }, MisterRemote] = await $importAll([
+     '../components/Icon.html',
+     '../helpers/theme',
+     '../helpers/i18n',
+     '../lib/LibraryStorageService',
+     '../helpers/rom-regions',
+     '../lib/ui-state',
++    '../lib/host',
++    './MisterRemote.html',
+   ])
+ 
+   let storage: { usage?: number; quota?: number; persistent?: boolean } | undefined = undefined
+@@ -108,7 +110,10 @@
+       <p class="prefs-hint">{{ canChangeRegions ? t('prefs.regions.hint') : t('prefs.regions.locked') }}</p>
+     </section>
+ 
+-    <section :if="library" class="prefs-group">
++    <MisterRemote :if="isMistry" :open="open" />
++
++    <!-- On a MiSTer the library is its card, not something of this browser. -->
++    <section :if="library && !isMistry" class="prefs-group">
+       <h4>{{ t('prefs.storage.title') }}</h4>
+       <div :if="storage?.usage != null && storage.quota != null" class="prefs-storage-meter" aria-hidden="true">
+         <span :style="`width: ${Math.min(100, (storage.usage / storage.quota) * 100)}%`"></span>
 diff --git a/src/views/ROMExplorer.html b/src/views/ROMExplorer.html
 index 975da44..fb0b818 100644
 --- a/src/views/ROMExplorer.html
