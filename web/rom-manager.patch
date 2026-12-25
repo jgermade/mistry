@@ -33,11 +33,41 @@ index 9e21ce5..a320438 100644
      result.push({ path: file.path, size: stat.size, crc32 });
 diff --git a/src/lib/MisterAdapter.ts b/src/lib/MisterAdapter.ts
 new file mode 100644
-index 0000000..1a02e9c
+index 0000000..fe114fb
 --- /dev/null
 +++ b/src/lib/MisterAdapter.ts
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,117 @@
 +import type { ByteRange, VFSAdapter, VFSListEntry, VFSStat } from '@cloudauthn/vfs-sync';
++
++/** A game as Mistry lists it. The path starts at the folder of its system and may go into a zip. */
++export interface MisterGame {
++  title: string;
++  path: string;
++  /** Only known for free inside a zip. */
++  crc: string | null;
++}
++
++/** More than Mistry ever shows of a cover, on any screen. */
++const COVER_BOX = { width: 480, height: 400 };
++
++/**
++ * A cover no bigger than needed. Scans are often several megabytes, which the MiSTer takes half a
++ * second to open; the browser makes them small in no time. It has to stay a PNG, the only format
++ * Mistry reads.
++ */
++async function smallCover(data: Uint8Array): Promise<Uint8Array> {
++  const image = await createImageBitmap(new Blob([data as BlobPart]));
++  const scale = Math.min(1, COVER_BOX.width / image.width, COVER_BOX.height / image.height);
++  if (scale === 1 && data[0] === 0x89) return data;
++  const canvas = document.createElement('canvas');
++  canvas.width = Math.max(1, Math.round(image.width * scale));
++  canvas.height = Math.max(1, Math.round(image.height * scale));
++  const context = canvas.getContext('2d')!;
++  context.imageSmoothingQuality = 'high';
++  context.drawImage(image, 0, 0, canvas.width, canvas.height);
++  const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, 'image/png'));
++  return blob ? new Uint8Array(await blob.arrayBuffer()) : data;
++}
 +
 +/**
 + * The library when rom-manager is served by a MiSTer running Mistry: its SD card, over
@@ -78,6 +108,10 @@ index 0000000..1a02e9c
 +    return this.json('GET', 'crc32', { path });
 +  }
 +
++  games(system: string): Promise<MisterGame[]> {
++    return this.json('GET', 'games', { path: system });
++  }
++
 +  async read(path: string): Promise<Uint8Array> {
 +    return new Uint8Array(await (await this.call('GET', 'file', { path })).arrayBuffer());
 +  }
@@ -100,6 +134,7 @@ index 0000000..1a02e9c
 +  }
 +
 +  async write(path: string, data: Uint8Array): Promise<void> {
++    if (path.startsWith('.meta/') && path.endsWith('.case.png')) data = await smallCover(data).catch(() => data);
 +    await this.call('PUT', 'file', { path }, { body: data as BodyInit });
 +  }
 +
@@ -119,8 +154,211 @@ index 0000000..1a02e9c
 +    await this.call('DELETE', 'file', { path });
 +  }
 +}
+diff --git a/src/lib/MisterCovers.test.ts b/src/lib/MisterCovers.test.ts
+new file mode 100644
+index 0000000..6020165
+--- /dev/null
++++ b/src/lib/MisterCovers.test.ts
+@@ -0,0 +1,44 @@
++import { describe, expect, it } from 'vitest';
++import { groupDatGames } from '../helpers/rom-grouping';
++import { gameFinder, parseFacts } from './MisterCovers';
++
++const dat = (name: string, crc: string) => ({ name, fileName: `${name}.sfc`, size: 1, crc });
++
++describe('gameFinder', () => {
++  const find = gameFinder(
++    groupDatGames([
++      dat('Aladdin (USA)', 'aaaa0001'),
++      dat('Aladdin (Spain)', 'aaaa0002'),
++      dat('Adventures of Batman & Robin, The (USA)', 'aaaa0003'),
++      dat('Pokemon (Japan)', 'aaaa0004'),
++      dat('Advance Wars 2 - Black Hole Rising (USA)', 'aaaa0005'),
++      dat('Zelda - One (USA)', 'aaaa0006'),
++      dat('Zelda - Two (USA)', 'aaaa0007'),
++      dat('Bare Knuckle ~ Streets of Rage (World)', 'aaaa0008'),
++    ]),
++  );
++
++  it('trusts the checksum over the name', () => {
++    const match = find({ title: 'Whatever', crc: 'AAAA0002' });
++    expect(match?.group.id).toBe('Aladdin');
++    expect(match?.variant?.regions).toEqual(['EU']);
++  });
++
++  it('falls back to the name, however it is written', () => {
++    expect(find({ title: 'The Adventures of Batman and Robin (U) [!]', crc: null })?.group.title).toContain('Batman');
++    expect(find({ title: 'POKÉMON [Esp]', crc: 'FFFFFFFF' })?.group.id).toBe('Pokemon');
++    expect(find({ title: 'Advance Wars 2 [E]', crc: null })?.group.title).toContain('Black Hole');
++    expect(find({ title: 'Streets of Rage', crc: null })?.group.title).toContain('Bare Knuckle');
++    expect(find({ title: 'Zelda', crc: null })).toBeUndefined();
++    expect(find({ title: 'Something else', crc: null })).toBeUndefined();
++  });
++});
++
++describe('parseFacts', () => {
++  it('reads one value per checksum', () => {
++    const facts = parseFacts(`clrmamepro (\n\tname "System"\n)\n
++game (\n\tcomment "A game (USA)"\n\tdeveloper "Some  Studio"\n\trom ( crc aaaa0001 )\n)\n
++game (\n\tcomment "Another"\n\tusers 2\n\trom ( crc AAAA0002 )\n)\n`);
++    expect([...facts]).toEqual([['AAAA0001', 'Some Studio'], ['AAAA0002', '2']]);
++  });
++});
+diff --git a/src/lib/MisterCovers.ts b/src/lib/MisterCovers.ts
+new file mode 100644
+index 0000000..9ba939a
+--- /dev/null
++++ b/src/lib/MisterCovers.ts
+@@ -0,0 +1,147 @@
++import { coverFileNameOf, coverKeyOf, coversOf, pickCover, storableCoversOf } from '../helpers/rom-covers';
++import { parseGameName, type GameGroup, type GameVariant } from '../helpers/rom-grouping';
++import { regionsOf, type Region } from '../helpers/rom-regions';
++import { CoverService } from './CoverService';
++import { GameCatalogService } from './GameCatalogService';
++import type { MisterGame } from './MisterAdapter';
++import { META_DIR } from './RomLibraryService';
++import type { StorageNode } from './StorageService';
++
++const DOWNLOADS = 4;
++
++/** Titles as people write them: no accents, articles, punctuation or tags. */
++function looseTitle(name: string): string {
++  const title = name.replace(/[([].*$/, '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
++  return title.replace(/&/g, ' and ').replace(/\b(the|a|an)\b/g, ' ').replace(/[^\p{L}\p{N}]+/gu, '');
++}
++
++interface Match {
++  group: GameGroup;
++  /** The very release, when the checksum says it. */
++  variant?: GameVariant;
++}
++
++/** Finds what a file is: by its checksum when it has one the catalogue knows, else by its name. */
++export function gameFinder(catalogue: readonly GameGroup[]) {
++  const byCRC = new Map<string, Match>();
++  const byTitle = new Map<string, Match>();
++  // "Advance Wars 2" for "Advance Wars 2 - Black Hole Rising", unless several start like that.
++  const byStart = new Map<string, Match | undefined>();
++  for (const group of catalogue) {
++    const title = looseTitle(group.title);
++    if (title && !byTitle.has(title)) byTitle.set(title, { group });
++  }
++  for (const group of catalogue) {
++    // The DATs join the names a game has in several countries in one of these ways.
++    for (const name of group.title.split(/ [~/_] /)) {
++      const title = looseTitle(name);
++      if (title && !byTitle.has(title)) byTitle.set(title, { group });
++      const start = looseTitle(name.split(' - ')[0]);
++      if (start && start !== title) byStart.set(start, byStart.has(start) && byStart.get(start)?.group !== group ? undefined : { group });
++    }
++    for (const variant of group.variants) {
++      for (const file of variant.files) byCRC.set(file.crc.toUpperCase(), { group, variant });
++    }
++  }
++  return (game: Pick<MisterGame, 'title' | 'crc'>): Match | undefined => {
++    const title = looseTitle(game.title);
++    return (game.crc ? byCRC.get(game.crc) : undefined) ?? byTitle.get(title) ?? byStart.get(title);
++  };
++}
++
++/** The regions a name states, also in the short form of the old collections. */
++function regionsOfTitle(title: string): Region[] {
++  const short = /\(([UEJ]+)\)/.exec(title)?.[1];
++  if (short) return ([['E', 'EU'], ['U', 'US'], ['J', 'JP']] as const).filter(([letter]) => short.includes(letter)).map(([, region]) => region);
++  return regionsOf(parseGameName(title).regions);
++}
++
++const DATABASE = 'https://raw.githubusercontent.com/libretro/libretro-database/HEAD/metadat';
++const FACTS = ['releaseyear', 'developer', 'genre', 'maxusers'] as const;
++
++/** One value per checksum, from a DAT of libretro-database. */
++export function parseFacts(dat: string): Map<string, string> {
++  const facts = new Map<string, string>();
++  for (const game of dat.split(/^game \(/m).slice(1)) {
++    const value = /^\s*(?:releaseyear|developer|genre|users) (?:"([^"]*)"|(\d+))/m.exec(game);
++    const text = (value?.[1] ?? value?.[2] ?? '').replace(/\s+/g, ' ').trim();
++    if (text) for (const [, crc] of game.matchAll(/\bcrc ([0-9A-Fa-f]{8})\b/g)) facts.set(crc.toUpperCase(), text);
++  }
++  return facts;
++}
++
++/**
++ * Year, developer, genre and players of the games of a system, by checksum. The database names its
++ * files like the thumbnails the covers come from, so their address says which system it is.
++ * What cannot be had is left out.
++ */
++async function factsOf(catalogue: readonly GameGroup[]): Promise<Map<string, string>[]> {
++  const cover = catalogue.flatMap((group) => group.variants).flatMap((one) => one.files).find((file) => file.cover)?.cover;
++  const name = cover && /\/libretro-thumbnails\/([^/]+)\//.exec(cover)?.[1];
++  if (!name) return [];
++  const file = encodeURIComponent(decodeURIComponent(name).replace(/_/g, ' '));
++  return Promise.all(
++    FACTS.map((fact) =>
++      fetch(`${DATABASE}/${fact}/${file}.dat`)
++        .then(async (response) => parseFacts(response.ok ? await response.text() : ''))
++        .catch(() => new Map<string, string>()),
++    ),
++  );
++}
++
++/**
++ * The covers of every game Mistry shows for a system, one each, also of the games inside zips,
++ * and lists of which is whose, and of what is known of each game, for Mistry to read.
++ */
++export async function downloadSystemCovers(
++  node: StorageNode,
++  system: string,
++  order: readonly Region[],
++  onProgress: (done: number, total: number) => void,
++): Promise<{ found: number; total: number }> {
++  const [games, catalogue, fallback] = await Promise.all([
++    node.misterGames(system),
++    GameCatalogService.catalogueOf(system),
++    GameCatalogService.coversOf(system),
++  ]);
++  const find = gameFinder(catalogue);
++  const facts = await factsOf(catalogue);
++  const lines: string[] = [];
++  const details: string[] = [];
++  const queue = games.entries();
++  let done = 0;
++  onProgress(0, games.length);
++
++  const work = async () => {
++    for (const [, game] of queue) {
++      const match = find(game);
++      if (match) {
++        const { group, variant } = match;
++        // This very release first, then the others of the game.
++        const files = [...(variant?.files ?? []), ...group.variants.flatMap((one) => one.files)];
++        const known = facts.map((fact) => files.map((file) => fact.get(file.crc.toUpperCase())).find(Boolean) ?? '');
++        if (known.some(Boolean)) details.push(`${game.path}\t${known.join('\t')}\n`);
++        const present = variant?.regions ?? regionsOfTitle(game.title);
++        const shared = fallback.get(coverKeyOf(group));
++        const covers = coversOf(group, shared, variant && new Set([variant.key]));
++        const stored = await CoverService.storedCovers(node, system, group.id);
++        const cover = pickCover(covers, { present, order, stored });
++        // Some published addresses lead nowhere: any other box of the game is better than none.
++        for (const one of cover ? [cover, ...storableCoversOf(covers), ...(shared ? storableCoversOf(shared) : [])] : []) {
++          if (!(await CoverService.cache(node, system, group.id, one).catch(() => false))) continue;
++          lines.push(`${game.path}\t${coverFileNameOf(group.id, one)}\n`);
++          break;
++        }
++      }
++      onProgress((done += 1), games.length);
++    }
++  };
++  await Promise.all(Array.from({ length: DOWNLOADS }, work));
++
++  await node.createDirectory(`${META_DIR}/${system}`);
++  for (const [name, list] of [['covers', lines], ['details', details]] as const) {
++    if (list.length === 0) continue; // no network: what was there is better
++    await node.writeFile(`${META_DIR}/${system}/${name}.tsv`, new TextEncoder().encode(list.sort().join('')));
++  }
++  return { found: lines.length, total: games.length };
++}
 diff --git a/src/lib/StorageService.ts b/src/lib/StorageService.ts
-index fc1bf41..ad68c27 100644
+index fc1bf41..327ed9c 100644
 --- a/src/lib/StorageService.ts
 +++ b/src/lib/StorageService.ts
 @@ -8,6 +8,9 @@ import {
@@ -128,7 +366,7 @@ index fc1bf41..ad68c27 100644
  } from '@cloudauthn/vfs-sync';
  
 +import { isMistry } from './host';
-+import { MisterAdapter } from './MisterAdapter';
++import { MisterAdapter, type MisterGame } from './MisterAdapter';
 +
  /**
   * Where the library lives inside the origin-private file system. Namespaced, because the
@@ -158,10 +396,15 @@ index fc1bf41..ad68c27 100644
      await this.attach(adapter, 'library', 'library');
    }
  
-@@ -196,6 +201,11 @@ export class StorageNode {
+@@ -196,6 +201,16 @@ export class StorageNode {
      return this.requireNode().readStream(path);
    }
  
++  /** The games Mistry shows for a system, when this library is on a MiSTer. */
++  async misterGames(system: string): Promise<MisterGame[]> {
++    return this.adapter instanceof MisterAdapter ? this.adapter.games(system) : [];
++  }
++
 +  /** The CRC32 of a file when its storage can work it out by itself. */
 +  async storedCRC32(path: string): Promise<string | undefined> {
 +    return this.adapter instanceof MisterAdapter ? this.adapter.crc32(path) : undefined;
@@ -187,42 +430,60 @@ index 7926a9f..d62d7cb 100644
  /** The launcher's root, same origin: rom-manager sits at `/roms/` under it. */
  export const LAUNCHER_BASE = '/';
 diff --git a/src/lib/messages/en.yaml b/src/lib/messages/en.yaml
-index 09a2005..5c1eaff 100644
+index 09a2005..d4f8777 100644
 --- a/src/lib/messages/en.yaml
 +++ b/src/lib/messages/en.yaml
-@@ -343,6 +343,7 @@ system:
+@@ -101,6 +101,7 @@ welcome:
+     github: 'Code on GitHub'
+ 
+ library:
++  covers: 'Download covers and details of all the games'
+   locked:
+     title: 'Folder remembered: {name}'
+     open: 'Open «{name}»'
+@@ -343,6 +344,7 @@ system:
    path: 'Path'
    about: 'About this System'
    extensions: 'Usual file extensions'
-+  covers: 'Download the covers of these games'
++  covers: 'Download covers and details of these games'
    key: 'System key'
    medium:
      disc: 'Disc System'
-@@ -437,6 +438,7 @@ progress:
+@@ -437,6 +439,8 @@ progress:
    copyingOf: 'Copying {file} ({done} of {total})…'
    adding: 'Adding {file}…'
    addingOf: 'Adding {file} ({done} of {total})…'
-+  covers: 'Downloading covers: {done} of {total}'
++  covers: 'Covers of {system}: {done} of {total}'
++  coversDone: '{found} of {total} games have a cover'
  
  modal:
    confirm: 'Confirm'
 diff --git a/src/lib/messages/es.yaml b/src/lib/messages/es.yaml
-index 9bce088..1724b59 100644
+index 9bce088..7102794 100644
 --- a/src/lib/messages/es.yaml
 +++ b/src/lib/messages/es.yaml
-@@ -342,6 +342,7 @@ system:
+@@ -101,6 +101,7 @@ welcome:
+     github: 'Código en GitHub'
+ 
+ library:
++  covers: 'Descargar carátulas y datos de todos los juegos'
+   locked:
+     title: 'Carpeta recordada: {name}'
+     open: 'Abrir «{name}»'
+@@ -342,6 +343,7 @@ system:
    path: 'Ruta'
    about: 'Sobre este Sistema'
    extensions: 'Extensiones habituales'
-+  covers: 'Descargar las carátulas de estos juegos'
++  covers: 'Descargar carátulas y datos de estos juegos'
    key: 'Clave del Sistema'
    medium:
      disc: 'Sistema de disco'
-@@ -436,6 +437,7 @@ progress:
+@@ -436,6 +438,8 @@ progress:
    copyingOf: 'Copiando {file} ({done} de {total})…'
    adding: 'Añadiendo {file}…'
    addingOf: 'Añadiendo {file} ({done} de {total})…'
-+  covers: 'Descargando carátulas: {done} de {total}'
++  covers: 'Carátulas de {system}: {done} de {total}'
++  coversDone: '{found} de {total} juegos tienen carátula'
  
  modal:
    confirm: 'Confirmar'
@@ -263,8 +524,32 @@ index b66f935..2d2108f 100644
      :labels="{ newFolder: labels.collapseAll, addFiles: labels.expandAll, delete: labels.delete }"
      @create-folder="onCreateFolder()"
      @add-files="$self('.file-tree-input')?.click()"
+diff --git a/src/views/MobilePanels.html b/src/views/MobilePanels.html
+index 945a4cb..34c2d98 100644
+--- a/src/views/MobilePanels.html
++++ b/src/views/MobilePanels.html
+@@ -10,7 +10,7 @@
+ 
+   Events: grouping-needed (path), pick-game (WizardGame | undefined).
+ -->
+-<script :setup="{ node, refreshToken = 0, knownSystems = [], groupedRows, regionOrder = [] }" lang="ts">
++<script :setup="{ node, refreshToken = 0, knownSystems = [], groupedRows, regionOrder = [], coversReady = false, coversNotice = undefined }" lang="ts">
+   import type { WizardGame } from '../helpers/wizard-tree'
+ 
+   const [Icon, SystemLogo, { PANELS, panelOf, readPanelState, writePanelState }, { getSystemInfo }, { pickCover }, { t }] = await $importAll([
+@@ -165,6 +165,10 @@
+ 
+   <div class="mobile-panels">
+     <section class="mobile-panel" data-panel="systems">
++      <p :if="coversNotice" class="mobile-empty">{{ coversNotice }}</p>
++      <p :elseif="coversReady" class="mobile-empty">
++        <button class="btn-primary" @click="$emit('fetch-covers')">{{ t('library.covers') }}</button>
++      </p>
+       <p :if="systems === undefined" class="mobile-empty">{{ t('mobile.reading') }}</p>
+       <p :elseif="systems.length === 0" class="mobile-empty">{{ t('mobile.noSystems') }}</p>
+       <ul :else class="mobile-list">
 diff --git a/src/views/ROMExplorer.html b/src/views/ROMExplorer.html
-index 975da44..59cabcc 100644
+index 975da44..b79195f 100644
 --- a/src/views/ROMExplorer.html
 +++ b/src/views/ROMExplorer.html
 @@ -20,7 +20,7 @@
@@ -276,30 +561,40 @@ index 975da44..59cabcc 100644
    ] = await $importAll([
      './Header.html', './WelcomePanel.html', './FileTree.html', './RomDetails.html', './MobilePanels.html',
      './PreferencesModal.html', './MediaDropModal.html', './RomIntakeModal.html', './OrganizePanel.html', '../components/ConfirmModal.html',
-@@ -215,6 +215,30 @@
+@@ -215,6 +215,40 @@
    }
    $: cacheCovers(activeNode, game, records)
  
-+  /**
-+   * On a MiSTer the covers are for its own screen too, so a whole system can be had at once:
-+   * the preferred one of each game there, one at a time.
-+   */
++  /** On a MiSTer the covers are for its own screen too, so those of a whole system can be had at once. */
 +  let coversBusy = false
-+  const fetchCovers = async (path: string) => {
++  /** Apart from `notice`, which reading the system may be using at the same time. */
++  let coversNotice: string | undefined = undefined
++  /** Of one system, or of every one there is. */
++  const fetchCovers = async (path?: string) => {
 +    const node = activeNode
 +    if (!node || coversBusy) return
 +    coversBusy = true
++    const sum = { found: 0, total: 0 }
 +    try {
-+      const games = (groupedRows.get(path) ?? []).filter((row: any) => row.kind === 'group' && row.paths.length > 0) as WizardGame[]
-+      for (const [done, one] of games.entries()) {
-+        notice = t('progress.covers', { done, total: games.length })
-+        const system = systemOf(one.paths[0])
-+        const stored = await CoverService.storedCovers(node, system, one.id)
-+        const cover = pickCover(one.covers, { present: one.presentRegions, order: regionOrder, stored })
-+        if (cover && !cover.file) await CoverService.cache(node, system, one.id, cover).catch(() => false)
++      const { downloadSystemCovers } = await import('../lib/MisterCovers')
++      const known = new Set(ui.knownSystems)
++      const systems = path
++        ? [systemFolderOf(path)]
++        : (await node.list('')).filter((entry: StorageEntry) => entry.kind === 'directory' && known.has(entry.name)).map((entry: StorageEntry) => entry.name)
++      for (const system of systems) {
++        const result = await downloadSystemCovers(node, system, regionOrder, (done: number, total: number) => {
++          coversNotice = t('progress.covers', { system, done, total })
++        })
++        sum.found += result.found
++        sum.total += result.total
 +      }
++      coversNotice = t('progress.coversDone', sum)
++      mediaVersion += 1
++      setTimeout(() => { if (!coversBusy) coversNotice = undefined }, 8000)
++    } catch (err) {
++      coversNotice = undefined
++      storeService.setError(err instanceof Error ? err.message : String(err))
 +    } finally {
-+      notice = undefined
 +      coversBusy = false
 +    }
 +  }
@@ -307,25 +602,41 @@ index 975da44..59cabcc 100644
    const releaseCovers = () => {
      for (const url of book.objectUrls) URL.revokeObjectURL(url)
      book.objectUrls = []
-@@ -1022,7 +1046,7 @@
+@@ -1022,8 +1056,13 @@
        const node = storageService.createNodeInstance()
        await node.initializeLibrary()
        storageNodes = new Map(storageNodes).set(LIBRARY_ORIGIN_ID, node)
 -      storeService.addOrigin({ id: LIBRARY_ORIGIN_ID, name: t('library.name'), path: 'OPFS', selection: [], kind: 'library' })
 +      storeService.addOrigin({ id: LIBRARY_ORIGIN_ID, name: isMistry ? 'MiSTer' : t('library.name'), path: isMistry ? 'MiSTer' : 'OPFS', selection: [], kind: 'library' })
        if (isPlayGermade) void migrateFromLauncher(node)
++      // On a MiSTer the library is all there is: nothing to welcome to.
++      if (isMistry) {
++        await selectOrigin(LIBRARY_ORIGIN_ID)
++        showLanding = false
++      }
      } catch (err) {
        storeService.setError(err instanceof Error ? err.message : t('errors.library'))
-@@ -1103,6 +1127,8 @@
+     }
+@@ -1095,6 +1134,9 @@
+       :known-systems="ui.knownSystems"
+       :grouped-rows="groupedRows"
+       :region-order="regionOrder"
++      :covers-ready="isMistry && !coversBusy"
++      :covers-notice="coversNotice"
++      @fetch-covers="fetchCovers()"
+       @grouping-needed="groupingNeeded($event.detail)"
+       @pick-game="panelGame($event.detail)"
+     >
+@@ -1103,6 +1145,8 @@
          :game="detailsGame"
          :folder="folder"
          :wizard-folder="wizardFolder"
-+        :covers-ready="isMistry && !coversBusy && groupedRows.has(folder)"
-+        @fetch-covers="fetchCovers(folder)"
++        :covers-ready="isMistry && !coversBusy"
++        @fetch-covers="fetchCovers($event.detail)"
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1111,8 +1137,8 @@
+@@ -1111,8 +1155,8 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"
@@ -336,25 +647,27 @@ index 975da44..59cabcc 100644
          :back="back"
          :mods="gameMods?.mods ?? []"
          :mod-actions="modActions"
-@@ -1135,7 +1161,7 @@
+@@ -1135,8 +1179,8 @@
        :can-group="canGroup"
        :is-grouped="isGrouped"
        :grouped-rows="groupedRows"
 -      :can-organize="true"
+-      :notice="notice ?? (organize ? undefined : organizeBusy)"
 +      :can-organize="!isMistry"
-       :notice="notice ?? (organize ? undefined : organizeBusy)"
++      :notice="coversNotice ?? notice ?? (organize ? undefined : organizeBusy)"
        :refresh-token="refreshToken"
        @selection-change="selectionChange($event.detail)"
-@@ -1156,6 +1182,8 @@
+       @game-change="gameChange($event.detail)"
+@@ -1156,6 +1200,8 @@
          :game="detailsGame"
          :folder="folder"
          :wizard-folder="wizardFolder"
-+        :covers-ready="isMistry && !coversBusy && groupedRows.has(folder)"
-+        @fetch-covers="fetchCovers(folder)"
++        :covers-ready="isMistry && !coversBusy"
++        @fetch-covers="fetchCovers($event.detail)"
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1164,8 +1192,8 @@
+@@ -1164,8 +1210,8 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"
@@ -366,7 +679,7 @@ index 975da44..59cabcc 100644
          :mods="gameMods?.mods ?? []"
          :mod-actions="modActions"
 diff --git a/src/views/RomDetails.html b/src/views/RomDetails.html
-index d0d118f..706569a 100644
+index d0d118f..7be274b 100644
 --- a/src/views/RomDetails.html
 +++ b/src/views/RomDetails.html
 @@ -13,7 +13,7 @@
@@ -378,17 +691,22 @@ index d0d118f..706569a 100644
    lang="ts"
  >
    const [Icon, SystemDetails, MetadataEditor, { CRC32_SIZE_LIMIT, emptyRecord, gameNameOf }, { t }] = await $importAll([
-@@ -45,7 +45,7 @@
+@@ -45,8 +45,11 @@
    @select-file="$emit('select-file', $event.detail)"
    @organize="$emit('organize', $event.detail)"
  />
 -<SystemDetails :elseif="showsFolder" :folder="folder" :wizard="wizardFolder" />
-+<SystemDetails :elseif="showsFolder" :folder="folder" :wizard="wizardFolder" :covers-ready="coversReady" @fetch-covers="$emit('fetch-covers')" />
- <div :elseif="paths.length === 0" class="empty-state">{{ t('details.empty') }}</div>
+-<div :elseif="paths.length === 0" class="empty-state">{{ t('details.empty') }}</div>
++<SystemDetails :elseif="showsFolder" :folder="folder" :wizard="wizardFolder" :covers-ready="coversReady" @fetch-covers="$emit('fetch-covers', folder)" />
++<div :elseif="paths.length === 0" class="empty-state" style="flex-direction: column; gap: 1rem">
++  <p>{{ t('details.empty') }}</p>
++  <button :if="coversReady" class="btn-primary" @click="$emit('fetch-covers')">{{ t('library.covers') }}</button>
++</div>
  <RomBatchEditor
    :elseif="paths.length > 1 && editing && selectedRecords.length === paths.length"
+   :records="selectedRecords"
 diff --git a/src/views/SystemDetails.html b/src/views/SystemDetails.html
-index 762a002..b80e774 100644
+index 762a002..e2bd843 100644
 --- a/src/views/SystemDetails.html
 +++ b/src/views/SystemDetails.html
 @@ -1,5 +1,5 @@
@@ -402,7 +720,7 @@ index 762a002..b80e774 100644
      </div>
    </div>
  
-+  <button :if="coversReady" class="btn-apply" @click="$emit('fetch-covers')">{{ t('system.covers') }}</button>
++  <button :if="coversReady" class="btn-primary" @click="$emit('fetch-covers')">{{ t('system.covers') }}</button>
 +
    <div class="system-description-box">
      <h4>{{ t('system.about') }}</h4>

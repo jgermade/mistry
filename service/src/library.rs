@@ -165,6 +165,11 @@ impl Game {
         dates.max().map_or(entry.index, |newest| (newest.as_str() >= "20250707") as u8)
     }
 
+    /// What the main program calls its save states, see `states::slots`.
+    pub fn state_name(&self) -> String {
+        format!("{}/{}", self.system.id, stem(&self.path))
+    }
+
     /// The title without region and revision tags.
     pub fn short_title(&self) -> &str {
         let end = self.title.find(" (").filter(|&i| i > 0).unwrap_or(self.title.len());
@@ -233,14 +238,14 @@ pub fn scan(root: &Path, system: &'static System) -> Vec<Game> {
     let folder = system.folder(root);
     let mut names = HashMap::new();
     if system.id == NEOGEO {
-        names = romset_names(&fs::read_to_string(folder.join("romsets.xml")).unwrap_or_default());
+        names = romsets(&fs::read_to_string(folder.join("romsets.xml")).unwrap_or_default());
     }
     let mut zips = ZipIndex::open(root, system);
     let mut games = Vec::new();
     walk(&folder, "", depth(system), &mut |path, entry| {
         let title = stem(path);
         if system.entry(path).is_some() {
-            let title = names.get(&title.to_lowercase()).cloned().unwrap_or_else(|| title.to_string());
+            let title = names.get(&title.to_lowercase()).map_or_else(|| title.to_string(), |set| set.title.clone());
             // The other zips next to the Neo Geo games are for the arcade cores.
             if names.is_empty() || !has_extension(path, &["zip"]) || names.contains_key(&stem(path).to_lowercase()) {
                 games.push(Game { system, title, path: path.to_string() });
@@ -260,23 +265,49 @@ pub fn scan(root: &Path, system: &'static System) -> Vec<Game> {
     games
 }
 
-/// Titles of the Neo Geo sets, by the name of their file.
-fn romset_names(xml: &str) -> HashMap<String, String> {
+/// The games of a system with the CRC32 of the ones inside zips, which costs nothing to know.
+pub fn catalogue(root: &Path, system: &'static System) -> Vec<(Game, Option<u32>)> {
+    let folder = system.folder(root);
+    let mut zips: HashMap<String, HashMap<String, u32>> = HashMap::new();
+    let games = scan(root, system).into_iter().map(|game| {
+        let crc = game.path.to_ascii_lowercase().find(".zip/").and_then(|i| {
+            let (zip, rom) = (&game.path[..i + 4], &game.path[i + 5..]);
+            let entries = || zip_entries(&folder.join(zip)).unwrap_or_default().into_iter().collect();
+            zips.entry(zip.to_string()).or_insert_with(entries).get(rom).copied()
+        });
+        (game, crc)
+    });
+    games.collect()
+}
+
+fn xml_text(text: &str) -> String {
+    text.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+struct Romset {
+    title: String,
+    maker: String,
+    year: String,
+}
+
+/// The Neo Geo sets, by the name of their file in lower case.
+fn romsets(xml: &str) -> HashMap<String, Romset> {
     let attribute = |tag: &str, name: &str| {
         let start = tag.find(&format!(" {name}=\""))? + name.len() + 3;
-        let value = &tag[start..start + tag[start..].find('"')?];
-        Some(value.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&amp;", "&"))
+        Some(xml_text(&tag[start..start + tag[start..].find('"')?]))
     };
-    let mut names = HashMap::new();
+    let mut sets = HashMap::new();
     for tag in xml.split("<romset ").skip(1) {
         let tag = format!(" {}", &tag[..tag.find('>').unwrap_or(tag.len())]);
         if let (Some(files), Some(title)) = (attribute(&tag, "name"), attribute(&tag, "altname")) {
             for file in files.split(',') {
-                names.insert(file.trim().to_lowercase(), title.clone());
+                let (maker, year) = (attribute(&tag, "publisher"), attribute(&tag, "year"));
+                let (maker, year) = (maker.unwrap_or_default(), year.unwrap_or_default());
+                sets.insert(file.trim().to_lowercase(), Romset { title: title.clone(), maker, year });
             }
         }
     }
-    names
+    sets
 }
 
 /// Remembers what is inside each zip: opening thousands of them takes long.
@@ -307,7 +338,8 @@ impl ZipIndex {
             format!("{} {}", m.len(), time.map_or(0, |t| t.as_secs()))
         });
         if self.known.get(path).is_none_or(|(known, _)| *known != stamp) {
-            let mut inside = zip_names(&entry.path()).unwrap_or_default();
+            let entries = zip_entries(&entry.path()).unwrap_or_default();
+            let mut inside: Vec<_> = entries.into_iter().map(|e| e.0).collect();
             inside.retain(|n| system.entry(n).is_some() && !n.contains(['\t', '\n']));
             self.known.insert(path.to_string(), (stamp, inside));
             self.changed = true;
@@ -333,7 +365,7 @@ impl ZipIndex {
 }
 
 /// The files listed in a zip's central directory.
-fn zip_names(path: &Path) -> Option<Vec<String>> {
+fn zip_entries(path: &Path) -> Option<Vec<(String, u32)>> {
     let mut file = fs::File::open(path).ok()?;
     let size = file.seek(SeekFrom::End(0)).ok()?;
     // Nearly every zip ends without a comment, so a short read is enough.
@@ -364,7 +396,7 @@ fn zip_names(path: &Path) -> Option<Vec<String>> {
         let header = &directory[at..];
         let name = header.get(46..46 + u16_at(header, 28)?)?;
         if let Ok(name) = std::str::from_utf8(name) {
-            names.push(name.to_string());
+            names.push((name.to_string(), u32_at(header, 16)?));
         }
         at += 46 + u16_at(header, 28)? + u16_at(header, 30)? + u16_at(header, 32)?;
     }
@@ -379,8 +411,13 @@ pub fn cover(root: &Path, game: &Game) -> Option<PathBuf> {
         return Some(own);
     }
     let folder = root.join("mistry/library/.meta").join(game.system.id);
-    let title = fs::read_to_string(folder.join("index.json")).ok().and_then(|index| catalogued_title(&index, game));
-    let wanted = plain(title.as_deref().unwrap_or(game.short_title()));
+    // The web manager says which one it is after downloading those of a whole system.
+    let known = fs::read_to_string(folder.join("covers.tsv")).unwrap_or_default();
+    let line = known.lines().find_map(|line| line.strip_prefix(&game.path)?.strip_prefix('\t'));
+    if let Some(path) = line.map(|name| folder.join(name)).filter(|path| path.exists()) {
+        return Some(path);
+    }
+    let wanted = plain(game.short_title());
     let region = region(&game.title);
     let found = fs::read_dir(&folder).ok()?.flatten().filter_map(|entry| {
         let name = entry.file_name().into_string().ok()?;
@@ -395,14 +432,51 @@ pub fn cover(root: &Path, game: &Game) -> Option<PathBuf> {
     found.min_by_key(|f| f.0).map(|f| f.1)
 }
 
-/// What the web manager calls a game: the title above its path, in its own index.
-fn catalogued_title(index: &str, game: &Game) -> Option<String> {
-    let file = game.path.to_ascii_lowercase().find(".zip/").map_or(game.path.as_str(), |i| &game.path[..i + 4]);
-    let escaped = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
-    let at = index.find(&format!("\"path\": \"{}/{}\"", game.system.id, escaped(file)))?;
-    let start = index[..at].rfind("\"title\": \"")? + 10;
-    let end = start + index[start..].find("\",\n")?;
-    Some(index[start..end].replace("\\\"", "\"").replace("\\\\", "\\"))
+/// Year, maker, genre and players. Any of them may be empty.
+pub type Facts = [String; 4];
+
+/// What is known about the games: downloaded by the web manager from libretro-database,
+/// or said by the arcade and Neo Geo files themselves.
+#[derive(Default)]
+pub struct Encyclopedia {
+    /// By system, then by path.
+    read: HashMap<&'static str, HashMap<String, Facts>>,
+}
+
+impl Encyclopedia {
+    pub fn facts(&mut self, root: &Path, game: &Game) -> Facts {
+        let known = self.read.entry(game.system.id).or_insert_with(|| {
+            let file = root.join("mistry/library/.meta").join(game.system.id).join("details.tsv");
+            let text = fs::read_to_string(file).unwrap_or_default();
+            let mut known = HashMap::new();
+            for line in text.lines() {
+                let mut fields = line.split('\t').map(String::from);
+                if let Some(path) = fields.next() {
+                    known.insert(path, std::array::from_fn(|_| fields.next().unwrap_or_default()));
+                }
+            }
+            if game.system.id == NEOGEO {
+                let xml = fs::read_to_string(game.system.folder(root).join("romsets.xml")).unwrap_or_default();
+                for (name, set) in romsets(&xml) {
+                    known.insert(name, [set.year, set.maker, String::new(), String::new()]);
+                }
+            }
+            known
+        });
+        let key = if game.system.id == NEOGEO { stem(&game.path).to_lowercase() } else { game.path.clone() };
+        if game.system.id == ARCADE && !known.contains_key(&key) {
+            let mra = fs::read_to_string(game.system.folder(root).join(&game.path)).unwrap_or_default();
+            let element = |name: &str| {
+                let start = mra.find(&format!("<{name}>")).map_or(mra.len(), |i| i + name.len() + 2);
+                let value = &mra[start..];
+                xml_text(value[..value.find('<').unwrap_or(0)].trim())
+            };
+            // "2 (alternating)"
+            let players = element("players").chars().take_while(char::is_ascii_digit).collect();
+            known.insert(key.clone(), [element("year"), element("manufacturer"), element("category"), players]);
+        }
+        known.get(&key).cloned().unwrap_or_default()
+    }
 }
 
 /// The boxes of the web manager are for Europe, America or Japan.
@@ -535,8 +609,9 @@ mod tests {
     fn zip_of(names: &[&str]) -> Vec<u8> {
         let mut out = b"body".to_vec();
         let start = out.len() as u32;
-        for name in names {
+        for (i, name) in names.iter().enumerate() {
             let mut header = vec![0u8; 46];
+            header[16] = i as u8;
             header[..4].copy_from_slice(b"PK\x01\x02");
             header[28..30].copy_from_slice(&(name.len() as u16).to_le_bytes());
             out.extend(header);
@@ -579,6 +654,8 @@ mod tests {
         let games = scan(&root, snes);
         assert_eq!(titles(&games), ["Contra", "F-Zero (USA)", "Goof Troop (Europe)", "Umihara Kawase", "Zelda"]);
         assert_eq!(games[1].short_title(), "F-Zero");
+        let crcs: Vec<_> = catalogue(&root, snes).into_iter().map(|(_, crc)| crc).collect();
+        assert_eq!(crcs, [Some(1), None, Some(0), None, Some(0)]);
         assert_eq!(games[0].path, "Pack.zip/b/Contra.smc");
         assert!(games[2].mgl(&root).contains("path=\"Goof Troop (Europe).zip/Goof &amp; Troop.sfc\""));
         // The second time the zips are not opened, unless they changed.
@@ -614,8 +691,7 @@ mod tests {
         for name in ["F-Zero.EU", "F-Zero.US", "Final Fantasy III.US", "Zelda"] {
             fs::write(folder.join(format!("{name}.case.png")), b"x").unwrap();
         }
-        let index = "{\n \"games\": {\n  \"ff\": {\n   \"title\": \"Final Fantasy III\",\n   \"versions\": [{\n    \"path\": \"SNES/ff3.sfc\",\n";
-        fs::write(folder.join("index.json"), index).unwrap();
+        fs::write(folder.join("covers.tsv"), "ff3.sfc\tFinal Fantasy III.US.case.png\ngone.sfc\tGone.png\n").unwrap();
         let find = |title: &str, path: &str| {
             let game = Game { system: &SYSTEMS[1], title: title.into(), path: path.into() };
             cover(&root, &game).map(|p| p.file_name().unwrap().to_str().unwrap().to_string())
@@ -642,7 +718,11 @@ mod tests {
             ("games/NEOGEO/pack/pacman.zip", "x"),
             ("games/GameGear/Columns.gg", "x"),
             ("games/PSX/Tekken 3/Tekken 3.cue", "x"),
-            ("_Arcade/1942 (Revision B).mra", "x"),
+            (
+                "_Arcade/1942 (Revision B).mra",
+                "<year>1984</year>\n<manufacturer>Capcom</manufacturer>\n<players>2 (alternating)</players>",
+            ),
+            ("mistry/library/.meta/GameGear/details.tsv", "Columns.gg\t1990\tSega\tPuzzle\t\n"),
             ("_Arcade/_alternatives/1942 (Set 2).mra", "x"),
         ] {
             fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
@@ -655,6 +735,11 @@ mod tests {
             .contains("<setname>GameGear</setname>\n<file delay=\"2\" type=\"f\" index=\"2\""));
         assert!(first("PSX").mgl(&root).contains("type=\"s\" index=\"1\" path=\"Tekken 3/Tekken 3.cue\""));
         assert_eq!(scan(&root, system("_Arcade").unwrap()).len(), 1);
+        let mut known = Encyclopedia::default();
+        assert_eq!(known.facts(&root, &first("_Arcade")), ["1984", "Capcom", "", "2"]);
+        assert_eq!(known.facts(&root, &first("NEOGEO")), ["1996", "", "", ""]);
+        assert_eq!(known.facts(&root, &first("GameGear")), ["1990", "Sega", "Puzzle", ""]);
+        assert_eq!(known.facts(&root, &first("PSX")), ["", "", "", ""]);
         let launcher = first("_Arcade").launcher(&root, &root.join("x.mgl")).unwrap();
         assert_eq!(launcher, root.join("_Arcade/1942 (Revision B).mra"));
         fs::remove_dir_all(&root).unwrap();

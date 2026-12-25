@@ -112,7 +112,9 @@ pub fn nodes(v: &Library, s: &Search, w: i32, h: i32) -> Vec<Node> {
     let menu = ("MENU", if v.home { "classic menu" } else { "continue" });
     match s.letter {
         Some(_) => {
-            hints(&mut out, w, h, &[("A", "write"), ("B", "delete"), ("RIGHT", "games found"), ("L / R", "system")])
+            let mut keys = vec![("A", "write"), ("B", "delete"), ("RIGHT", "games found")];
+            keys.extend((v.tabs.len() > 1).then_some(("L / R", "system")));
+            hints(&mut out, w, h, &keys)
         }
         None if v.on_tabs => hints(&mut out, w, h, &[("A", "write"), ("LEFT / RIGHT", "system"), menu]),
         None => hints(&mut out, w, h, &[("A", "play"), ("B", "letters"), ("X", "favourite"), menu]),

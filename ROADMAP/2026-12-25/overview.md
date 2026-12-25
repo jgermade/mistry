@@ -45,6 +45,16 @@ rom-manager's "organize" operation renames ROMs, so it is excluded (rule 2).
 - The core's own options (video, region, controllers) drawn by Mistry. The core sends that list as text,
   so the classic menu would only be needed for what Mistry does not understand.
 
+## Themes
+
+The library, in Home and in "change game", has themes. The player picks one in its last tab or row.
+
+- **Grid**: systems along the top and a page of covers.
+- **Rows** (owner's request, after the PS4): a row of covers per system, and the details of the chosen
+  game between its row and the next one: year, developer, genre, players and save states.
+
+A theme is a view in `service/src/views/` and its keys; games, covers and favourites are shared.
+
 ## Nice to have
 
 - **NFC cards, through Zaparoo Core.** Tapping a card with a game running pauses it and shows the new

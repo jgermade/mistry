@@ -2,7 +2,7 @@
 # Installs the current build on a MiSTer and runs tests/device_test.py there.
 # MiSTer.ini is changed only during the test; the device restores it by itself.
 #
-#   scripts/device-test.sh HOST pause|size|home|state-snes|state-n64|systems|web     (MISTRY_SSH overrides the ssh command)
+#   scripts/device-test.sh HOST pause|size|home|state-snes|state-n64|systems|web|rows     (MISTRY_SSH overrides the ssh command)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 host=$1 part=$2 ssh=${MISTRY_SSH:-ssh}
@@ -24,7 +24,7 @@ restore() {
 mkdir -p /media/fat/mistry && cp "$new/mistry" "$new/MiSTer_mistry" /media/fat/mistry/ || exit 1
 cp -p "$ini" "$keep" || exit 1
 trap restore EXIT
-sections=SNES; case "$1" in home|web) sections="SNES MENU" ;; esac; [ "$1" = state-n64 ] && sections=N64
+sections=SNES; case "$1" in home|web|rows) sections="SNES MENU" ;; esac; [ "$1" = state-n64 ] && sections=N64
 [ "$1" = systems ] && sections=
 for s in $sections; do printf '[%s]\r\nmain=mistry/MiSTer_mistry\r\n' $s >> "$ini"; done
 rm -rf /tmp/mistry-test /tmp/mistry-service.log

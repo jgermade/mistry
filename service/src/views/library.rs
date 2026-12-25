@@ -97,7 +97,7 @@ pub fn header(v: &Library, w: i32, h: i32) -> Vec<Node> {
 }
 
 /// Stands for the cover of a game that has none.
-fn tile(out: &mut Vec<Node>, game: &Game, r: Rect, m: &Metrics, mixed: bool) {
+pub fn tile(out: &mut Vec<Node>, game: &Game, r: Rect, m: &Metrics, mixed: bool) {
     let small = font(m.small);
     let colour = game.system.colour;
     let band = if mixed { small.line + 6 } else { 6 };

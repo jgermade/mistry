@@ -20,7 +20,7 @@
    `cargo build --release --target armv7-unknown-linux-gnueabihf`
 3. `scripts/build-web.sh`, when `web/` changes
 4. `scripts/device-test.sh HOST pause`, then `size`, `home`, `state-snes`,
-   `state-n64`, `systems` and `web` (one at a time: they share the MiSTer)
+   `state-n64`, `systems`, `web` and `rows` (one at a time: they share the MiSTer)
 
 To look at a screen without a MiSTer: `cargo run -- preview ROOT 1280x1024 out.png home|FRAME.png [KEY...]`,
 where `ROOT` is a folder laid out like the SD card.

@@ -77,6 +77,7 @@ struct Workers {
     covers: Sender<CoverJob>,
     library: Sender<&'static System>,
     web: Option<web::Server>,
+    turn: u64,
 }
 
 impl Workers {
@@ -108,6 +109,8 @@ impl Workers {
 }
 
 struct CoverJob {
+    /// Which input asked for it.
+    turn: u64,
     id: CoverId,
     source: Source,
     w: i32,
@@ -118,7 +121,17 @@ struct CoverJob {
 fn cover_loader(events: Sender<Event>) -> Sender<CoverJob> {
     let (jobs, queue) = mpsc::channel::<CoverJob>();
     thread::spawn(move || {
-        for job in queue {
+        let mut waiting: Vec<CoverJob> = Vec::new();
+        loop {
+            if waiting.is_empty() {
+                let Ok(job) = queue.recv() else { return };
+                waiting.push(job);
+            }
+            waiting.extend(queue.try_iter());
+            // What was asked for last is what is on screen now.
+            let last = waiting.iter().map(|job| job.turn).max();
+            let next = waiting.iter().position(|job| Some(job.turn) == last).unwrap_or(0);
+            let job = waiting.remove(next);
             let path = job.source.path(Path::new(ROOT));
             let image = path.and_then(|p| Image::read_png(&p)).map(|i| i.fitted(job.w, job.h));
             if events.send(Event::Cover(job.id, image)).is_err() {
@@ -151,7 +164,8 @@ fn serve() -> io::Result<()> {
     fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o600))?;
     let device = Device::open()?;
     let (events, inbox) = mpsc::channel();
-    let mut workers = Workers { covers: cover_loader(events.clone()), library: librarian(events.clone()), web: None };
+    let mut workers =
+        Workers { covers: cover_loader(events.clone()), library: librarian(events.clone()), web: None, turn: 0 };
     if Path::new(ROOT).join("mistry/web_enabled").exists() {
         if let Err(e) = workers.set_web(true) {
             eprintln!("cannot start the web manager: {e}");
@@ -221,6 +235,7 @@ fn session(
             }
         };
         let from_main = !matches!(input, Input::Cover(..) | Input::Games(..));
+        workers.turn += 1;
         let mut effects = std::collections::VecDeque::from(app.handle(input));
         while let Some(effect) = effects.pop_front() {
             match effect {
@@ -263,7 +278,7 @@ fn session(
                     let _ = workers.library.send(system);
                 }
                 Effect::LoadCover { id, source, w, h } => {
-                    let _ = workers.covers.send(CoverJob { id, source, w, h });
+                    let _ = workers.covers.send(CoverJob { turn: workers.turn, id, source, w, h });
                 }
             }
         }

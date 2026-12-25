@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::library::SYSTEMS;
+use crate::library::{self, SYSTEMS};
 
 pub const PORT: u16 = 8779;
 const CONNECTIONS: usize = 24;
@@ -244,6 +244,7 @@ impl Site {
             },
             ("GET" | "HEAD", "file") => self.read(path, request.headers.get("range")),
             ("GET", "crc32") => self.crc32(path),
+            ("GET", "games") => self.games(path),
             ("PUT", "file") => self.write(path, body, request.length, request.query.contains_key("append")),
             ("POST", "mkdir") => {
                 let (place, _) = self.place(path)?;
@@ -309,6 +310,17 @@ impl Site {
         } else {
             Err(Reply::error(403, "not the folder of a system"))
         }
+    }
+
+    /// The games of a system as Home knows them, also the ones inside zips.
+    fn games(&self, system: &str) -> Result<Reply, Reply> {
+        let system = SYSTEMS.iter().find(|s| s.id.eq_ignore_ascii_case(system));
+        let system = system.ok_or_else(|| Reply::error(404, "not a system"))?;
+        let games = library::catalogue(&self.root, system).into_iter().map(|(game, crc)| {
+            let crc = crc.map_or("null".to_string(), |crc| format!("\"{crc:08X}\""));
+            format!("{{\"title\":{},\"path\":{},\"crc\":{crc}}}", quoted(&game.title), quoted(&game.path))
+        });
+        Ok(Reply::json(format!("[{}]", games.collect::<Vec<_>>().join(","))))
     }
 
     fn list(&self, path: &str) -> Result<Reply, Reply> {
@@ -664,6 +676,11 @@ mod tests {
         assert!(list.contains("\"SNES\"") && !list.contains("X68000"), "{list}");
         assert!(client.get("/api/list?path=SNES").1.contains("\"size\":9"));
         assert_eq!(client.get("/api/crc32?path=SNES/F-Zero%20(USA).sfc").1, "\"CBF43926\"");
+        assert_eq!(
+            client.get("/api/games?path=SNES").1,
+            "[{\"title\":\"F-Zero (USA)\",\"path\":\"F-Zero (USA).sfc\",\"crc\":null}]"
+        );
+        assert_eq!(client.get("/api/games?path=..").0, 404);
         let part = client.ask("GET", "/api/file?path=SNES/F-Zero%20(USA).sfc", "Range: bytes=2-4\r\n", b"");
         assert_eq!((part.0, part.2.as_slice()), (206, b"345".as_slice()));
         assert_eq!(client.get("/api/stat?path=SNES/none").1, "null");

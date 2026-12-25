@@ -28,6 +28,15 @@ pub fn nodes(v: &Library, web: &Web, w: i32, h: i32) -> Vec<Node> {
     }
     let action = if matches!(web, Web::On { .. }) { "turn off" } else { "turn on" };
     let menu = ("MENU", if v.home { "classic menu" } else { "continue" });
-    hints(&mut out, w, h, &[("A", action), ("LEFT / RIGHT", "system"), menu]);
+    hints(&mut out, w, h, &[("A", action), way_out(v), menu]);
     out
+}
+
+/// How to leave a tab that has no games.
+pub fn way_out(v: &Library) -> (&'static str, &'static str) {
+    if v.tabs.len() > 1 {
+        ("LEFT / RIGHT", "system")
+    } else {
+        ("B", "back")
+    }
 }

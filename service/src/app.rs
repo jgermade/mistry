@@ -7,11 +7,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::canvas::{Image, Rect};
-use crate::library::{self, Game, List, System, SYSTEMS};
+use crate::library::{self, Encyclopedia, Game, List, System, SYSTEMS};
 use crate::scene::{Compositor, Node};
 use crate::states::{self, Slot, SLOTS};
 use crate::views::library::{Grid, Library};
 use crate::views::pause::{self, Osd, Pause, Row, SlotView};
+use crate::views::rows::{self, Layout, RowView, Rows, Strip};
 use crate::views::search::{self, Search};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -122,9 +123,28 @@ enum Tab {
     System(&'static System),
     Search,
     Web,
+    Theme,
+}
+
+/// They come last, and in the rows theme they share one row.
+const TOOLS: [Tab; 3] = [Tab::Search, Tab::Web, Tab::Theme];
+
+/// How the library looks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Theme {
+    Grid,
+    Rows,
 }
 
 impl Tab {
+    fn system(self) -> Option<&'static System> {
+        if let Tab::System(system) = self {
+            Some(system)
+        } else {
+            None
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Tab::Recent => "Recent",
@@ -132,6 +152,7 @@ impl Tab {
             Tab::System(system) => system.name,
             Tab::Search => "Search",
             Tab::Web => "Web",
+            Tab::Theme => "Theme",
         }
     }
 }
@@ -142,6 +163,8 @@ enum Focus {
     Tabs,
     Games,
     Letters,
+    /// The rows theme, before going into anything.
+    Rows,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -184,6 +207,7 @@ pub struct App {
     /// Home has no game to go back to.
     home: bool,
     style: Style,
+    theme: Theme,
     core: String,
     title: String,
     size: (i32, i32),
@@ -204,6 +228,12 @@ pub struct App {
     /// Systems asked for since the library was opened.
     asked: Vec<&'static str>,
     favourites: Vec<Game>,
+    recents: Vec<Game>,
+    /// Where the cursor of each row was.
+    places: HashMap<&'static str, usize>,
+    /// The save states of the chosen game, for the rows theme.
+    saved: Option<(Game, [Slot; SLOTS])>,
+    encyclopedia: Encyclopedia,
     games: Vec<Game>,
     game: usize,
     query: String,
@@ -219,7 +249,12 @@ impl App {
             Ok(s) if s.trim() == "full" => Style::Full,
             _ => Style::Osd,
         };
+        let theme = match fs::read_to_string(root.join("mistry/theme")) {
+            Ok(s) if s.trim() == "rows" => Theme::Rows,
+            _ => Theme::Grid,
+        };
         App {
+            theme,
             root,
             view: View::Closed,
             home: false,
@@ -241,6 +276,10 @@ impl App {
             shelves: HashMap::new(),
             asked: Vec::new(),
             favourites: Vec::new(),
+            recents: Vec::new(),
+            places: HashMap::new(),
+            saved: None,
+            encyclopedia: Default::default(),
             games: Vec::new(),
             game: 0,
             query: String::new(),
@@ -258,8 +297,9 @@ impl App {
     /// One line for the device tests.
     pub fn describe(&self) -> String {
         format!(
-            "view={:?} style={} item={} slot={}{} tab={} focus={:?} query={} games={} game={} screen={}",
+            "view={:?} theme={:?} style={} item={} slot={}{} tab={} focus={:?} query={} games={} game={} screen={}",
             self.view,
+            self.theme,
             if self.style == Style::Osd { "osd" } else { "full" },
             self.items.get(self.item).map_or("", |i| i.label()),
             self.slot + 1,
@@ -324,9 +364,12 @@ impl App {
                 }
                 let shown = match self.tabs.get(self.tab) {
                     Some(Tab::System(s)) => *s == system,
-                    Some(Tab::Search) => !self.query.is_empty(),
+                    Some(Tab::Search) if self.focus != Focus::Rows => !self.query.is_empty(),
                     _ => false,
                 };
+                if self.view == View::Library && self.focus == Focus::Rows && !shown {
+                    return self.show();
+                }
                 if self.view != View::Library || !shown {
                     return Vec::new();
                 }
@@ -429,37 +472,51 @@ impl App {
         self.asked.clear();
         self.favourites = List::Favourites.read_present(&self.root);
         self.tabs.clear();
-        if !List::Recent.read_present(&self.root).is_empty() {
+        self.recents = List::Recent.read_present(&self.root);
+        self.places.clear();
+        self.saved = None;
+        self.encyclopedia = Default::default();
+        if !self.recents.is_empty() {
             self.tabs.push(Tab::Recent);
         }
         if !self.favourites.is_empty() {
             self.tabs.push(Tab::Favourites);
         }
         self.tabs.extend(SYSTEMS.iter().filter(|s| library::has_games(&self.root, s)).map(Tab::System));
-        self.tabs.extend([Tab::Search, Tab::Web]);
+        self.tabs.extend(TOOLS);
         // Covers that were missing may have arrived from the web.
         self.covers.retain(|_, image| image.is_some());
         let playing = library::system(&self.core).map(Tab::System);
         self.tab = self.tabs.iter().position(|t| Some(*t) == playing).unwrap_or(0);
+        self.focus = match self.theme {
+            Theme::Rows => Focus::Rows,
+            Theme::Grid if self.tabs.len() > TOOLS.len() => Focus::Games,
+            Theme::Grid => Focus::Tabs,
+        };
         let mut effects = self.open_tab();
-        self.focus = if self.tabs.len() > 2 { Focus::Games } else { Focus::Tabs };
         effects.splice(0..0, self.show());
         effects
     }
 
     /// Fills the tab with what is known, and has its folders read again.
     fn open_tab(&mut self) -> Vec<Effect> {
-        self.game = 0;
         self.games.clear();
+        self.game = 0;
         self.fill();
-        let wanted: Vec<&'static System> = match self.tabs[self.tab] {
-            Tab::System(system) => vec![system],
-            Tab::Search => {
-                self.tabs.iter().filter_map(|t| if let Tab::System(s) = t { Some(*s) } else { None }).collect()
-            }
+        if let (Focus::Rows, Some(&place)) = (self.focus, self.places.get(self.tabs[self.tab].name())) {
+            self.game = place.min(self.games.len().saturating_sub(1));
+        }
+        let mut wanted: Vec<&'static System> = Vec::new();
+        match self.tabs[self.tab] {
             Tab::Web => return vec![Effect::Web(None)],
-            _ => Vec::new(),
-        };
+            Tab::System(system) => wanted.push(system),
+            _ => {}
+        }
+        if self.focus == Focus::Rows || self.tabs[self.tab] == Tab::Search {
+            let first = wanted.first().copied();
+            let all = self.tabs.iter().filter_map(|t| if let Tab::System(s) = t { Some(*s) } else { None });
+            wanted.extend(all.filter(|s| Some(*s) != first));
+        }
         let new: Vec<_> = wanted.into_iter().filter(|s| !self.asked.contains(&s.id)).collect();
         self.asked.extend(new.iter().map(|s| s.id));
         new.into_iter().map(Effect::Scan).collect()
@@ -469,11 +526,8 @@ impl App {
     fn fill(&mut self) {
         let selected = self.games.get(self.game).map(|g| (g.system, g.path.clone()));
         self.games = match self.tabs[self.tab] {
-            Tab::Recent => List::Recent.read_present(&self.root),
-            Tab::Favourites => self.favourites.clone(),
-            Tab::System(system) => self.shelves.get(system.id).cloned().unwrap_or_default(),
             Tab::Search => library::search(self.shelves.values().flatten(), &self.query),
-            Tab::Web => Vec::new(),
+            tab => self.shelf(tab).to_vec(),
         };
         let place = match selected {
             Some((s, p)) => self.games.iter().position(|g| g.system == s && g.path == p),
@@ -482,10 +536,21 @@ impl App {
         self.game = place.unwrap_or(self.game.min(self.games.len().saturating_sub(1)));
     }
 
+    /// What a tab with games holds.
+    fn shelf(&self, tab: Tab) -> &[Game] {
+        match tab {
+            Tab::Recent => &self.recents,
+            Tab::Favourites => &self.favourites,
+            Tab::System(system) => self.shelves.get(system.id).map_or(&[], |games| games),
+            Tab::Search | Tab::Web | Tab::Theme => &[],
+        }
+    }
+
     fn change_tab(&mut self, tab: usize) -> Vec<Effect> {
+        self.places.insert(self.tabs[self.tab].name(), self.game);
         self.tab = tab;
         let mut effects = self.open_tab();
-        if self.focus != Focus::Tabs {
+        if !matches!(self.focus, Focus::Tabs | Focus::Rows) {
             self.focus = if self.tabs[tab] == Tab::Search { Focus::Letters } else { Focus::Games };
         }
         effects.splice(0..0, self.show());
@@ -493,8 +558,70 @@ impl App {
     }
 
     /// Still being read from the SD card, with nothing to show yet.
-    fn reading(&self) -> bool {
-        matches!(self.tabs[self.tab], Tab::System(s) if !self.shelves.contains_key(s.id))
+    fn reading(&self, tab: Tab) -> bool {
+        matches!(tab, Tab::System(s) if !self.shelves.contains_key(s.id))
+    }
+
+    fn empty_note(&self, tab: Tab) -> &'static str {
+        if self.reading(tab) {
+            "Reading the SD card"
+        } else {
+            "No games"
+        }
+    }
+
+    fn change_theme(&mut self) {
+        self.theme = if self.theme == Theme::Grid { Theme::Rows } else { Theme::Grid };
+        let name = if self.theme == Theme::Grid { "grid\n" } else { "rows\n" };
+        if let Err(e) = fs::write(self.root.join("mistry/theme"), name) {
+            eprintln!("cannot save the theme: {e}");
+        }
+        self.focus = Focus::Games;
+        self.covers.clear(); // each theme has its size
+    }
+
+    fn rows_key(&mut self, key: Key) -> Vec<Effect> {
+        let tab = self.tabs[self.tab];
+        let tools = self.tabs.len() - TOOLS.len();
+        let last = self.games.len().saturating_sub(1);
+        if self.tab >= tools {
+            return match key {
+                Key::Left if self.tab > tools => self.change_tab(self.tab - 1),
+                Key::Right if self.tab + 1 < self.tabs.len() => self.change_tab(self.tab + 1),
+                Key::Up if tools > 0 => self.change_tab(tools - 1),
+                Key::Select => {
+                    self.focus = if tab == Tab::Search { Focus::Letters } else { Focus::Games };
+                    self.show()
+                }
+                _ => Vec::new(),
+            };
+        }
+        let letter = |game: &Game| game.title.chars().next().map(|c| c.to_ascii_lowercase());
+        let here = self.games.get(self.game).map(letter);
+        match key {
+            Key::Up if self.tab > 0 => return self.change_tab(self.tab - 1),
+            Key::Down => return self.change_tab(self.tab + 1),
+            Key::Select => return self.launch(),
+            Key::Left => self.game = self.game.saturating_sub(1),
+            Key::Right => self.game = (self.game + 1).min(last),
+            Key::Next => {
+                let next = self.games.iter().skip(self.game).position(|g| Some(letter(g)) != here);
+                self.game = next.map_or(last, |n| self.game + n);
+            }
+            Key::Previous => {
+                // To the start of this letter, or of the one before.
+                let before = self.game.saturating_sub(1);
+                let wanted = self.games.get(before).map(letter);
+                self.game = self.games[..before].iter().rposition(|g| Some(letter(g)) != wanted).map_or(0, |i| i + 1);
+            }
+            Key::Mark => {
+                let place = self.game;
+                self.mark();
+                self.game = place.min(self.games.len().saturating_sub(1));
+            }
+            _ => return Vec::new(),
+        }
+        self.show()
     }
 
     fn launch(&mut self) -> Vec<Effect> {
@@ -513,7 +640,9 @@ impl App {
     }
 
     fn mark(&mut self) {
-        let Some(game) = self.games.get(self.game).filter(|_| self.focus == Focus::Games) else { return };
+        let Some(game) = self.games.get(self.game).filter(|_| matches!(self.focus, Focus::Games | Focus::Rows)) else {
+            return;
+        };
         if let Err(e) = library::toggle_favourite(&self.root, game) {
             eprintln!("cannot save the favourites: {e}");
         }
@@ -531,11 +660,16 @@ impl App {
     }
 
     fn library_key(&mut self, key: Key) -> Vec<Effect> {
+        if self.focus == Focus::Rows && !matches!(key, Key::Menu | Key::Back) {
+            return self.rows_key(key);
+        }
+        let rows = self.theme == Theme::Rows;
         let searching = self.tabs[self.tab] == Tab::Search;
         let columns = if searching { 1 } else { Grid::new(self.size.0, self.size.1).columns };
         let (count, last) = (self.tabs.len(), self.games.len().saturating_sub(1));
         match (key, self.focus) {
             (Key::Menu, _) => return self.close(if self.home { Effect::Classic } else { Effect::Close }),
+            (Key::Previous | Key::Next, _) if rows => return Vec::new(),
             (Key::Previous, _) | (Key::Left, Focus::Tabs) => return self.change_tab((self.tab + count - 1) % count),
             (Key::Next, _) | (Key::Right, Focus::Tabs) => return self.change_tab((self.tab + 1) % count),
             (Key::Mark, _) => self.mark(),
@@ -545,6 +679,8 @@ impl App {
                 self.fill();
             }
             (Key::Back, Focus::Games) if searching => self.focus = Focus::Letters,
+            (Key::Back, _) if rows && self.focus != Focus::Rows => self.focus = Focus::Rows,
+            (Key::Back, Focus::Rows) if self.home => return Vec::new(),
             (Key::Back, _) if !self.home => {
                 self.view = View::Pause;
                 return self.show();
@@ -554,9 +690,10 @@ impl App {
             (Key::Select, _) if self.tabs[self.tab] == Tab::Web => {
                 return vec![Effect::Web(Some(!matches!(self.web, Web::On { .. })))];
             }
+            (Key::Select, _) if self.tabs[self.tab] == Tab::Theme => self.change_theme(),
             (Key::Down | Key::Select, Focus::Tabs) if searching => self.focus = Focus::Letters,
             (Key::Down | Key::Select, Focus::Tabs) if !self.games.is_empty() => self.focus = Focus::Games,
-            (_, Focus::Tabs) => {}
+            (_, Focus::Tabs | Focus::Rows) => {}
 
             (Key::Select, Focus::Letters) => {
                 search::press(self.letter, &mut self.query);
@@ -564,7 +701,8 @@ impl App {
                 self.games.clear();
                 self.fill();
             }
-            (_, Focus::Games) if self.tabs[self.tab] == Tab::Web => self.focus = Focus::Tabs,
+            (_, Focus::Games) if rows && !searching => return Vec::new(),
+            (_, Focus::Games) if matches!(self.tabs[self.tab], Tab::Web | Tab::Theme) => self.focus = Focus::Tabs,
             (_, Focus::Letters) => match search::step(self.letter, key) {
                 Some(letter) => self.letter = letter,
                 None if key == Key::Up => self.focus = Focus::Tabs,
@@ -581,6 +719,9 @@ impl App {
             (Key::Up, _) => self.game -= columns,
             (Key::Down, _) if self.game / columns < last / columns => self.game = (self.game + columns).min(last),
             (Key::Down, _) => {}
+        }
+        if rows && self.focus == Focus::Tabs {
+            self.focus = Focus::Rows;
         }
         self.show()
     }
@@ -629,7 +770,9 @@ impl App {
     fn show(&mut self) -> Vec<Effect> {
         let (w, h) = self.size;
         let mut effects = Vec::new();
-        let nodes = if self.view == View::Pause {
+        let nodes = if self.view == View::Library && self.focus == Focus::Rows {
+            self.rows_nodes(&mut effects)
+        } else if self.view == View::Pause {
             match self.pause_nodes(&mut effects) {
                 Ok(nodes) => nodes,
                 Err(osd) => {
@@ -639,24 +782,32 @@ impl App {
             }
         } else {
             let tab = self.tabs[self.tab];
-            if !matches!(tab, Tab::Search | Tab::Web) {
-                self.want_covers(&mut effects);
+            if !TOOLS.contains(&tab) {
+                let grid = Grid::new(w, h);
+                let first = grid.first(self.game);
+                let visible = self.games.iter().skip(first).take(grid.columns * grid.rows).cloned().collect();
+                self.want_covers(visible, |_| grid.cover_size(), &mut effects);
             }
-            let tabs: Vec<&str> = self.tabs.iter().map(|t| t.name()).collect();
+            // In the rows theme there are no tabs to go to from here.
+            let rows = self.theme == Theme::Rows;
+            let tabs = if rows { &self.tabs[self.tab..=self.tab] } else { &self.tabs[..] };
+            let tabs: Vec<&str> = tabs.iter().map(|t| t.name()).collect();
             let view = Library {
                 heading: if self.home { "Mistry" } else { "Change game" },
                 tabs: &tabs,
-                tab: self.tab,
+                tab: if rows { 0 } else { self.tab },
                 on_tabs: self.focus == Focus::Tabs,
                 games: &self.games,
                 selected: self.game,
                 favourites: &self.favourites,
                 mixed: !matches!(tab, Tab::System(_)),
-                empty: if self.reading() { "Reading the SD card" } else { "No games" },
+                empty: self.empty_note(tab),
                 home: self.home,
             };
             if tab == Tab::Web {
                 crate::views::web::nodes(&view, &self.web, w, h)
+            } else if tab == Tab::Theme {
+                crate::views::themes::nodes(&view, self.theme, w, h)
             } else if tab == Tab::Search {
                 let letter = (self.focus == Focus::Letters).then_some(self.letter);
                 search::nodes(&view, &Search { query: &self.query, letter }, w, h)
@@ -678,18 +829,95 @@ impl App {
         effects
     }
 
-    /// Asks for the covers of the visible games that were never asked for.
-    fn want_covers(&mut self, effects: &mut Vec<Effect>) {
-        let grid = Grid::new(self.size.0, self.size.1);
-        let (w, h) = grid.cover_size();
+    fn rows_nodes(&mut self, effects: &mut Vec<Effect>) -> Vec<Node> {
+        let (w, h) = self.size;
+        let layout = Layout::new(w, h);
+        let tools = self.tabs.len() - TOOLS.len();
+        // The tools are one row, however many tabs they are.
+        let row = self.tab.min(tools);
+        let last = (row + layout.rows_below(h)).min(tools);
+        let chosen = |i: usize| {
+            if i == row {
+                return if i == tools { self.tab - tools } else { self.game };
+            }
+            let place = self.places.get(self.tabs[i].name()).copied().unwrap_or(0);
+            place.min(self.shelf(self.tabs[i]).len().saturating_sub(1))
+        };
+        let mut visible = Vec::new();
+        // The chosen row first: covers arrive in the order they are asked for.
+        for i in [row].into_iter().chain(row + 1..=last).chain(row.checked_sub(1)).filter(|i| *i < tools) {
+            let games = self.shelf(self.tabs[i]);
+            let range = layout.visible(w, chosen(i), self.tabs[i].system());
+            visible.extend(games.iter().take(range.end).skip(range.start).cloned());
+        }
+        let chosen: Vec<usize> = (0..=last).map(chosen).collect();
+        self.want_covers(visible, |system| layout.cover(Some(system)), effects);
+        let states = self.saved_states(layout.state_size(w, h), effects);
+        let game = self.games.get(self.game).filter(|_| row < tools);
+        let facts = game.map(|game| self.encyclopedia.facts(&self.root, game));
+
+        let address = match &self.web {
+            Web::On { address: Some(address), .. } => format!("On, at {address}"),
+            _ => "Add games and covers from a phone or a computer".to_string(),
+        };
+        let about = ["Find a game in all the systems".to_string(), address, "Change how this looks".to_string()];
+        let tiles: Vec<(&str, String)> = TOOLS.iter().map(|t| t.name()).zip(about).collect();
+        let view = |i: usize| RowView {
+            label: if i == tools { "Mistry" } else { self.tabs[i].name() },
+            strip: if i == tools {
+                Strip::Tools(&tiles)
+            } else {
+                Strip::Games { games: self.shelf(self.tabs[i]), empty: self.empty_note(self.tabs[i]) }
+            },
+            chosen: chosen[i],
+            system: self.tabs[i].system(),
+        };
+        let rows = Rows {
+            before: row.checked_sub(1).map(view),
+            row: view(row),
+            below: (row + 1..=last).map(view).collect(),
+            states,
+            facts: facts.unwrap_or_default(),
+            favourites: &self.favourites,
+            home: self.home,
+        };
+        rows::nodes(&rows, w, h, |g| self.covers.get(&cover_id(g)).cloned().flatten())
+    }
+
+    /// The used save states of the chosen game. Asks for the pictures that were never asked for.
+    fn saved_states(&mut self, (w, h): (i32, i32), effects: &mut Vec<Effect>) -> Vec<rows::State> {
+        let Some(game) = self.games.get(self.game) else { return Vec::new() };
+        let name = game.state_name();
+        if self.saved.as_ref().is_none_or(|(known, _)| known != game) {
+            self.saved = Some((game.clone(), states::slots(&self.root, &name)));
+        }
+        let mut out = Vec::new();
+        for (i, slot) in self.saved.iter().flat_map(|(_, slots)| slots).enumerate().filter(|(_, s)| s.used) {
+            let mut picture = None;
+            if let Some(path) = &slot.picture {
+                let id = ("savestate in a row", format!("{name}_{i} {}", slot.modified));
+                picture = self.covers.get(&id).cloned().flatten();
+                if !self.covers.contains_key(&id) {
+                    self.covers.insert(id.clone(), None);
+                    effects.push(Effect::LoadCover { id, source: Source::File(path.clone()), w, h });
+                }
+            }
+            out.push(rows::State { slot: i, when: slot.when.clone(), picture });
+        }
+        out
+    }
+
+    /// Asks for the covers of these games that were never asked for.
+    fn want_covers(&mut self, games: Vec<Game>, size: impl Fn(&System) -> (i32, i32), effects: &mut Vec<Effect>) {
         if self.covers.len() > COVER_LIMIT {
             self.covers.clear();
         }
-        for game in self.games.iter().skip(grid.first(self.game)).take(grid.columns * grid.rows) {
-            let id = cover_id(game);
+        for game in games {
+            let id = cover_id(&game);
             if !self.covers.contains_key(&id) {
                 self.covers.insert(id.clone(), None);
-                effects.push(Effect::LoadCover { id, source: Source::Game(game.clone()), w, h });
+                let (w, h) = size(game.system);
+                effects.push(Effect::LoadCover { id, source: Source::Game(game), w, h });
             }
         }
     }
@@ -870,6 +1098,8 @@ mod tests {
         d.keys(&[Key::Mark]);
         d.has("tab=Favourites focus=Games query= games=0");
         // From the first tab back to the last ones.
+        d.keys(&[Key::Previous]);
+        d.has("tab=Theme");
         assert!(d.keys(&[Key::Previous]).contains(&Effect::Web(None)));
         d.has("tab=Web");
         assert_eq!(d.keys(&[Key::Select]), [Effect::Web(Some(true))]);
@@ -899,6 +1129,53 @@ mod tests {
         d.has("focus=Games");
         assert!(matches!(d.keys(&[Key::Down, Key::Select])[..], [Effect::Load(_)]));
         assert_eq!(List::Recent.read(&d.root)[0].title, "Game 01 (USA)");
+    }
+
+    #[test]
+    fn rows_theme() {
+        let mut d = Device::new("rows");
+        d.handle(Input::Home { w: 1280, h: 720 });
+        d.keys(&[Key::Previous]);
+        d.has("tab=Theme");
+        d.keys(&[Key::Select]);
+        d.has("theme=Rows");
+        // It is remembered, and nothing is needed to have every row read.
+        d.app = App::new(d.root.clone());
+        d.handle(Input::Home { w: 1280, h: 720 });
+        d.has("theme=Rows");
+        d.has("tab=SNES focus=Rows query= games=12 game=Game 00");
+        d.keys(&[Key::Right, Key::Right, Key::Down]);
+        d.has("tab=Nintendo 64 focus=Rows query= games=1 game=Racer");
+        d.keys(&[Key::Up]);
+        d.has("tab=SNES focus=Rows query= games=12 game=Game 02");
+        d.keys(&[Key::Mark]);
+        d.has("game=Game 02");
+        d.keys(&[Key::Next]);
+        d.has("game=Game 11");
+        d.keys(&[Key::Previous]);
+        d.has("game=Game 00");
+        d.keys(&[Key::Up]);
+        d.has("tab=Favourites focus=Rows query= games=1 game=Game 02");
+        // The last row has the tools, and B comes back from them.
+        d.keys(&[Key::Down, Key::Down, Key::Down]);
+        d.has("tab=Search focus=Rows");
+        assert_eq!(d.keys(&[Key::Down]), []);
+        d.keys(&[Key::Select]);
+        d.has("tab=Search focus=Letters");
+        d.keys(&[Key::Select, Key::Back, Key::Back]);
+        d.has("tab=Search focus=Rows query= ");
+        assert!(d.keys(&[Key::Right]).contains(&Effect::Web(None)));
+        assert_eq!(d.keys(&[Key::Select]).len(), 1);
+        assert_eq!(d.keys(&[Key::Select]), [Effect::Web(Some(true))]);
+        d.keys(&[Key::Back, Key::Up]);
+        d.has("tab=Nintendo 64 focus=Rows");
+        assert!(matches!(d.keys(&[Key::Select])[..], [Effect::Load(_)]));
+        // From a game it opens on that game, and B goes back to the pause menu.
+        d.pause();
+        d.keys(&[Key::Down, Key::Select]);
+        d.has("tab=SNES focus=Rows query= games=12 game=Game 01");
+        d.keys(&[Key::Back]);
+        d.has("view=Pause");
     }
 
     #[test]

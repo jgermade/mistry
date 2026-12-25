@@ -1,6 +1,6 @@
 """Drives Mistry on a real MiSTer with a virtual keyboard. Start it with scripts/device-test.sh.
 
-python3 device_test.py pause|size|home|state-snes|state-n64|systems|web    Screens go to /tmp/mistry-test/. Always returns to the menu core.
+python3 device_test.py pause|size|home|state-snes|state-n64|systems|web|rows    Screens go to /tmp/mistry-test/. Always returns to the menu core.
 """
 import fcntl, glob, mmap, os, signal, struct, subprocess, sys, time
 import urllib.error, urllib.request
@@ -8,6 +8,7 @@ import urllib.error, urllib.request
 UP, LEFT, RIGHT, DOWN, ENTER, ESC, F12 = 103, 105, 106, 108, 28, 1, 88
 PREVIOUS, NEXT, TAB = 12, 13, 15  # what L, R and X of a gamepad become
 SERVICE = '/media/fat/mistry/mistry'
+THEME = '/media/fat/mistry/theme'
 FAVOURITES = '/media/fat/mistry/favourites'
 OUT = '/tmp/mistry-test'
 failures = []
@@ -367,6 +368,43 @@ def state_n64():
         kb.close()
 
 
+def rows():
+    """The rows theme: shown, moved around, and how long each step takes."""
+    kept = open(THEME).read() if os.path.exists(THEME) else None
+    open(THEME, 'w').write('rows\n')
+    cmd('load_core /media/fat/menu.rbf', 9)
+    kb = Keyboard()
+    try:
+        check_state('home opens by itself', 'main=home', 'opening=0', 'fpga_fb=1')
+        check('it is the rows theme', dump('rows'), 'theme=Rows', 'focus=Rows')
+        state()
+        slowest = []
+        for key, name in ((RIGHT, 'along a row'), (DOWN, 'to the next row'), (NEXT, 'to the next letter')):
+            kb.tap(key, wait=1.5)
+            state()
+            kb.tap(key, wait=1.5)
+            text = state()
+            slowest.append(float(text.split('max_ms=')[1].split()[0]))
+            check('moves ' + name, text, 'main=home')
+        check('quick enough to follow the hand', '%s %s ms' % (max(slowest) < 60, slowest), 'True')
+        dump('rows2')
+        for _ in range(12):
+            if 'tab=Search' in dump('scratch'):
+                break
+            kb.tap(DOWN, wait=0.6)
+        check('the last row has the tools', dump('rows3'), 'tab=Search focus=Rows')
+        kb.tap(RIGHT, RIGHT, ENTER, wait=0.6)
+        check('the theme is chosen here', dump('rows4'), 'tab=Theme focus=Games')
+        kb.tap(ENTER, wait=0.8)
+        check('and changes at once', dump('scratch') + ' ' + open(THEME).read(), 'theme=Grid', 'grid')
+    finally:
+        kb.close()
+        if kept is None:
+            os.remove(THEME)
+        else:
+            open(THEME, 'w').write(kept)
+
+
 def web():
     """Turns the web manager on from Home, uses it, and turns it off."""
     mark = '/media/fat/mistry/web_enabled'
@@ -440,7 +478,9 @@ def systems():
             ('SMS', 'Alex Kidd in Miracle World (USA, Europe) (Rev 1)', 'SMS', 10),
             ('MegaDrive', 'Sonic the Hedgehog', 'MegaDrive', 12),
             ('GBA', 'Goodboy Galaxy', 'GBA', 14),
-            ('N64', 'Super Mario 64 (USA)', 'N64', 18)):
+            ('N64', 'Super Mario 64 (USA)', 'N64', 18),
+            ('NES', 'Super.Mario.Bros', 'NES', 40),
+            ('GAMEBOY', 'Super.Mario.Land', 'GAMEBOY', 40)):
         if system == 'NEOGEO' and not os.path.exists('/media/fat/games/NEOGEO/sfix.sfix'):
             print('SKIP NEOGEO: its BIOS files are not in games/NEOGEO, where the core looks for them', flush=True)
             continue
@@ -448,7 +488,10 @@ def systems():
         listing = subprocess.run([SERVICE, 'games', '/media/fat', system], stdout=subprocess.PIPE, universal_newlines=True)
         took = time.time() - begin
         titles = [line.split('\t')[0] for line in listing.stdout.splitlines()]
-        title = next((t for t in titles if t.startswith(title)), title)
+        title = next((t for t in titles if t.startswith(title)), None)
+        if not title:
+            print('SKIP %s: its test game is not on this MiSTer' % system, flush=True)
+            continue
         run = subprocess.run([SERVICE, 'games', '/media/fat', system, title],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
         print('     %s: %d games in %.1f s, %s' % (system, len(titles), took, run.stdout.strip()), flush=True)
@@ -508,7 +551,7 @@ if __name__ == '__main__':
         sys.exit('not in the menu core, somebody may be playing: ' + core())
     os.makedirs(OUT, exist_ok=True)
     try:
-        {'pause': pause, 'size': size, 'home': home, 'state-snes': state_snes, 'state-n64': state_n64, 'systems': systems, 'web': web}[sys.argv[1]]()
+        {'pause': pause, 'size': size, 'home': home, 'state-snes': state_snes, 'state-n64': state_n64, 'systems': systems, 'web': web, 'rows': rows}[sys.argv[1]]()
     except (Exception, SystemExit) as error:  # keep going: the MiSTer must end in the menu
         check('no exception', repr(error), 'none')
     print('FAILED: %s' % failures if failures else 'ALL OK')

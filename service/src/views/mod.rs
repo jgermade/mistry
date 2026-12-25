@@ -3,7 +3,9 @@
 
 pub mod library;
 pub mod pause;
+pub mod rows;
 pub mod search;
+pub mod themes;
 pub mod web;
 
 use crate::canvas::Rect;
