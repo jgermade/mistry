@@ -9,9 +9,9 @@ search and two themes, and a web page to add games and covers. Not affiliated wi
 
 ## Install
 
-No release is published yet. Once there is one:
+There is only a [test version](https://github.com/jgermade/mistry/releases/tag/v0.1.0) for now.
 
-1. Copy [`install/downloader_mistry.ini`](install/downloader_mistry.ini) to the root of the SD card, next to `downloader.ini`.
+1. Copy the `downloader_mistry.ini` of that page to the root of the SD card, next to `downloader.ini`.
 2. Run `update_all` or `update` from the Scripts menu. Nothing changes yet: Mistry is installed, but off.
 3. Run `mistry` from the Scripts menu to turn it on. The same script turns it off again or uninstalls it.
 
