@@ -332,6 +332,14 @@ bool mistry_ui(uint32_t &key, bool idle)
 	static bool swallow_release = false;
 	poll_typing();
 
+	// The service has the web too, wanted at any time: when it is gone, it is started again.
+	static unsigned long watch = 0;
+	if (sock < 0 && screen == SCREEN_NONE && (!watch || CheckTimer(watch)))
+	{
+		watch = GetTimer(5000);
+		connected();
+	}
+
 	bool classic = false;
 	std::string order;
 	while (hear(order)) classic |= obey(order);

@@ -13,11 +13,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::library::{self, SYSTEMS};
+use crate::library::{self, Covers, Encyclopedia, System, SYSTEMS};
 
 pub const PORT: u16 = 8779;
 const CONNECTIONS: usize = 24;
 const CHUNK: usize = 64 << 10;
+/// Covers shown of each system.
+const SAMPLE: usize = 4;
 
 struct Site {
     root: PathBuf,
@@ -242,9 +244,10 @@ impl Site {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Reply::json("null")),
                 Err(e) => Err(e.into()),
             },
-            ("GET" | "HEAD", "file") => self.read(path, request.headers.get("range")),
+            ("GET" | "HEAD", "file") => self.read(path, &request.headers),
             ("GET", "crc32") => self.crc32(path),
             ("GET", "games") => self.games(path),
+            ("GET", "systems") => Ok(self.systems()),
             ("PUT", "file") => self.write(path, body, request.length, request.query.contains_key("append")),
             ("POST", "mkdir") => {
                 let (place, _) = self.place(path)?;
@@ -316,11 +319,50 @@ impl Site {
     fn games(&self, system: &str) -> Result<Reply, Reply> {
         let system = SYSTEMS.iter().find(|s| s.id.eq_ignore_ascii_case(system));
         let system = system.ok_or_else(|| Reply::error(404, "not a system"))?;
+        let covers = Covers::open(&self.root, system);
+        let mut known = Encyclopedia::default();
         let games = library::catalogue(&self.root, system).into_iter().map(|(game, crc)| {
             let crc = crc.map_or("null".to_string(), |crc| format!("\"{crc:08X}\""));
-            format!("{{\"title\":{},\"path\":{},\"crc\":{crc}}}", quoted(&game.title), quoted(&game.path))
+            format!(
+                "{{\"title\":{},\"path\":{},\"crc\":{crc},\"cover\":{},\"facts\":[{}]}}",
+                quoted(&game.title),
+                quoted(&game.path),
+                covers.find(&game).map_or("null".into(), |name| cover_path(system, name)),
+                known.facts(&self.root, &game).map(|fact| quoted(&fact)).join(",")
+            )
         });
         Ok(Reply::json(format!("[{}]", games.collect::<Vec<_>>().join(","))))
+    }
+
+    /// The systems that have games, with how many and some of their covers.
+    fn systems(&self) -> Reply {
+        let systems =
+            SYSTEMS.iter().filter(|s| shown(s.id) && library::has_games(&self.root, s)).filter_map(|system| {
+                let games = library::scan(&self.root, system);
+                let covers = Covers::open(&self.root, system);
+                // From all over the list, not four of the same series.
+                let step = (games.len() / SAMPLE).max(1);
+                let order = (0..step).flat_map(|first| games.iter().skip(first).step_by(step));
+                let mut some: Vec<String> = Vec::new();
+                for path in order.filter_map(|game| covers.find(game)).map(|name| cover_path(system, name)) {
+                    if some.len() == SAMPLE {
+                        break;
+                    }
+                    if !some.contains(&path) {
+                        some.push(path);
+                    }
+                }
+                let entry = format!(
+                    "{{\"id\":\"{}\",\"name\":{},\"colour\":\"#{:06x}\",\"games\":{},\"covers\":[{}]}}",
+                    system.id,
+                    quoted(system.name),
+                    system.colour & 0xFF_FFFF,
+                    games.len(),
+                    some.join(",")
+                );
+                (!games.is_empty()).then_some(entry)
+            });
+        Reply::json(format!("[{}]", systems.collect::<Vec<_>>().join(",")))
     }
 
     fn list(&self, path: &str) -> Result<Reply, Reply> {
@@ -345,7 +387,7 @@ impl Site {
         Ok(Reply::json(out + "]"))
     }
 
-    fn read(&self, path: &str, range: Option<&String>) -> Result<Reply, Reply> {
+    fn read(&self, path: &str, headers: &HashMap<String, String>) -> Result<Reply, Reply> {
         let (place, _) = self.place(path)?;
         let mut file = fs::File::open(&place)?;
         let meta = file.metadata()?;
@@ -355,9 +397,17 @@ impl Site {
         let size = meta.len();
         // Pictures open in the page; anything else is only data to it.
         let kind = if path.ends_with(".png") { "image/png" } else { "application/octet-stream" };
-        let mut reply = Reply::new(200, kind, "").with("Cache-Control", "no-cache");
+        // The page shows many covers over and over: it only gets them again when they change.
+        let time = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |t| t.as_millis());
+        let tag = format!("\"{time:x}-{size:x}\"");
+        let had = headers.get("if-none-match") == Some(&tag);
+        let mut reply = Reply::new(200, kind, "").with("Cache-Control", "private, no-cache").with("ETag", tag);
+        if had {
+            reply.status = 304;
+            return Ok(reply);
+        }
         let mut length = size;
-        if let Some((start, end)) = range.and_then(|r| byte_range(r, size)) {
+        if let Some((start, end)) = headers.get("range").and_then(|r| byte_range(r, size)) {
             file.seek(SeekFrom::Start(start))?;
             length = end - start;
             reply = reply.with("Content-Range", format!("bytes {start}-{}/{size}", end.max(1) - 1));
@@ -454,6 +504,11 @@ const PART: &str = ".mistry-part";
 /// Folders of `games/` that the page shows.
 fn shown(folder: &str) -> bool {
     SYSTEMS.iter().any(|s| s.id == folder && !folder.starts_with('_'))
+}
+
+/// A cover as the page asks for it.
+fn cover_path(system: &System, name: &str) -> String {
+    quoted(&format!(".meta/{}/{name}", system.id))
 }
 
 fn stat(meta: &fs::Metadata) -> String {
@@ -572,6 +627,7 @@ fn send(to: &mut impl Write, reply: Reply, head: bool, close: bool) -> io::Resul
     let reason = match reply.status {
         200 => "OK",
         206 => "Partial Content",
+        304 => "Not Modified",
         _ => "Refused",
     };
     let length = match &reply.body {
@@ -648,6 +704,9 @@ mod tests {
         for (file, body) in [
             ("games/SNES/F-Zero (USA).sfc", "123456789"),
             ("games/X68000/boot.rom", "x"),
+            ("games/GAMEBOY/Palettes/1-A.gbp", "no game"),
+            ("mistry/library/.meta/SNES/F-Zero.EU.case.png", "x"),
+            ("mistry/library/.meta/SNES/details.tsv", "F-Zero (USA).sfc\t1991\tNintendo\tRacing\t1\n"),
             ("mistry/web/index.html", "<h1>hello</h1>"),
             ("MiSTer.ini", "secret"),
         ] {
@@ -678,12 +737,22 @@ mod tests {
         assert_eq!(client.get("/api/crc32?path=SNES/F-Zero%20(USA).sfc").1, "\"CBF43926\"");
         assert_eq!(
             client.get("/api/games?path=SNES").1,
-            "[{\"title\":\"F-Zero (USA)\",\"path\":\"F-Zero (USA).sfc\",\"crc\":null}]"
+            "[{\"title\":\"F-Zero (USA)\",\"path\":\"F-Zero (USA).sfc\",\"crc\":null,\
+              \"cover\":\".meta/SNES/F-Zero.EU.case.png\",\"facts\":[\"1991\",\"Nintendo\",\"Racing\",\"1\"]}]"
         );
         assert_eq!(client.get("/api/games?path=..").0, 404);
+        assert_eq!(
+            client.get("/api/systems").1,
+            "[{\"id\":\"SNES\",\"name\":\"SNES\",\"colour\":\"#4a3f7f\",\"games\":1,\"covers\":[\".meta/SNES/F-Zero.EU.case.png\"]}]"
+        );
         let part = client.ask("GET", "/api/file?path=SNES/F-Zero%20(USA).sfc", "Range: bytes=2-4\r\n", b"");
         assert_eq!((part.0, part.2.as_slice()), (206, b"345".as_slice()));
         assert_eq!(client.get("/api/stat?path=SNES/none").1, "null");
+        let (_, head, _) = client.ask("GET", "/api/file?path=SNES/F-Zero%20(USA).sfc", "", b"");
+        let tag = head.split("ETag: ").nth(1).unwrap().split("\r\n").next().unwrap();
+        let again = format!("If-None-Match: {tag}\r\n");
+        let (status, _, body) = client.ask("GET", "/api/file?path=SNES/F-Zero%20(USA).sfc", &again, b"");
+        assert_eq!((status, body.len()), (304, 0));
 
         // Adding, never touching what is there.
         assert_eq!(client.change("PUT", "/api/file?path=SNES/new.sfc", b"rom"), 200);

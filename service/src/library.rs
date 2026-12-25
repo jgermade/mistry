@@ -403,6 +403,46 @@ fn zip_entries(path: &Path) -> Option<Vec<(String, u32)>> {
     Some(names)
 }
 
+/// The pictures that the web manager downloaded for a system.
+pub struct Covers {
+    folder: PathBuf,
+    /// By the path of the game: the web manager says which one it is.
+    known: HashMap<String, String>,
+    /// Title, region and name of every file.
+    files: Vec<(String, String, String)>,
+}
+
+impl Covers {
+    pub fn open(root: &Path, system: &System) -> Covers {
+        let folder = root.join("mistry/library/.meta").join(system.id);
+        let list = fs::read_to_string(folder.join("covers.tsv")).unwrap_or_default();
+        let known = list.lines().filter_map(|line| line.split_once('\t')).map(|(a, b)| (a.into(), b.into())).collect();
+        let files = fs::read_dir(&folder).into_iter().flatten().flatten().filter_map(|entry| {
+            let file = entry.file_name().into_string().ok()?;
+            let name = file.strip_suffix(".case.png")?;
+            let (title, region) = match name.rsplit_once('.') {
+                Some((title, region @ ("EU" | "US" | "JP"))) => (title, region),
+                _ => (name, ""),
+            };
+            Some((plain(title), region.to_string(), file))
+        });
+        Covers { known, files: files.collect(), folder }
+    }
+
+    /// The name of the file.
+    pub fn find(&self, game: &Game) -> Option<&str> {
+        if let Some(name) = self.known.get(&game.path).filter(|name| self.folder.join(name).exists()) {
+            return Some(name);
+        }
+        let (wanted, own) = (plain(game.short_title()), region(&game.title));
+        let found = self.files.iter().filter(|(title, ..)| *title == wanted).filter_map(|(_, of, name)| {
+            let rank = if of == own { 0 } else { 1 + ["EU", "US", "JP", ""].iter().position(|r| r == of)? };
+            Some((rank, name))
+        });
+        found.min_by_key(|f| f.0).map(|f| f.1.as_str())
+    }
+}
+
 /// The picture of a game: one put in `mistry/covers/` by hand, or one that the web
 /// manager downloaded.
 pub fn cover(root: &Path, game: &Game) -> Option<PathBuf> {
@@ -410,26 +450,8 @@ pub fn cover(root: &Path, game: &Game) -> Option<PathBuf> {
     if own.exists() {
         return Some(own);
     }
-    let folder = root.join("mistry/library/.meta").join(game.system.id);
-    // The web manager says which one it is after downloading those of a whole system.
-    let known = fs::read_to_string(folder.join("covers.tsv")).unwrap_or_default();
-    let line = known.lines().find_map(|line| line.strip_prefix(&game.path)?.strip_prefix('\t'));
-    if let Some(path) = line.map(|name| folder.join(name)).filter(|path| path.exists()) {
-        return Some(path);
-    }
-    let wanted = plain(game.short_title());
-    let region = region(&game.title);
-    let found = fs::read_dir(&folder).ok()?.flatten().filter_map(|entry| {
-        let name = entry.file_name().into_string().ok()?;
-        let name = name.strip_suffix(".case.png")?;
-        let (title, of) = match name.rsplit_once('.') {
-            Some((title, of @ ("EU" | "US" | "JP"))) => (title, of),
-            _ => (name, ""),
-        };
-        let rank = if of == region { 0 } else { 1 + ["EU", "US", "JP", ""].iter().position(|r| *r == of)? };
-        (plain(title) == wanted).then(|| (rank, entry.path()))
-    });
-    found.min_by_key(|f| f.0).map(|f| f.1)
+    let covers = Covers::open(root, game.system);
+    covers.find(game).map(|name| covers.folder.join(name))
 }
 
 /// Year, maker, genre and players. Any of them may be empty.
