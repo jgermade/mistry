@@ -1,0 +1,13 @@
+#!/bin/bash
+# GCC-compatible front end for the MiSTer ARM target, backed by the project-local Zig.
+set -euo pipefail
+zig="${MISTRY_ZIG:?run through scripts/build-main.sh}"
+mode=cc
+args=()
+for a in "$@"; do
+  case "$a" in
+    -std=gnu++*|-lstdc++|*.cpp) mode=c++ ;;
+  esac
+  [ "$a" = "-lstdc++" ] || args+=("$a")
+done
+exec "$zig" "$mode" -target arm-linux-gnueabihf.2.31 -mcpu=cortex_a9 -fno-sanitize=undefined -Wno-unknown-warning-option -DLIBCO_MPROTECT -Wno-date-time -Wl,-s "${args[@]}"

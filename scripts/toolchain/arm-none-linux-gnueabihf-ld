@@ -1,0 +1,2 @@
+#!/bin/bash
+exec "${MISTRY_ZIG:?run through scripts/build-main.sh}" ld.lld -m armelf_linux_eabi "$@"

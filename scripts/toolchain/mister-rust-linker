@@ -1,0 +1,6 @@
+#!/bin/bash
+# Linker for cargo's armv7-unknown-linux-gnueabihf target, backed by the project-local Zig.
+set -euo pipefail
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+zig=$(ls -d "$root"/.toolchain/venv/lib/python*/site-packages/ziglang/zig)
+exec "$zig" cc -target arm-linux-gnueabihf.2.31 -mcpu=cortex_a9 "$@"

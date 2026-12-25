@@ -1,9 +1,9 @@
-# boilerplait
+# Mistry
 
-A project template with built-in conventions for AI coding agents.
+An optional, complete user experience for MiSTer FPGA: home screen with covers, in-game pause
+menu, web ROM manager and sync between MiSTers. The stock UI always stays available, and ROMs are
+never moved or renamed.
 
-- [`AGENTS.md`](AGENTS.md) — rules for agents (`CLAUDE.md` symlinks to it).
-- [`ROADMAP/`](ROADMAP/) — project plan by date, with Mermaid Gantt diagrams.
-- [`RECORD/`](RECORD/) — project memory (`.WIP` append-only, `.completed` read-only).
+Early prototype. Only the pause menu exists today. Not affiliated with the MiSTer project.
 
-All code and documentation in this repository are written in English.
+- [Plan](ROADMAP/2026-12-25/overview.md) · [Stack and commands](STACK.md) · [Agent rules](AGENTS.md)
