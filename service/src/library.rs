@@ -234,7 +234,29 @@ pub fn has_games(root: &Path, system: &System) -> bool {
     })
 }
 
+/// The folders that `scan` looks into.
+pub fn folders(root: &Path, system: &System) -> Vec<PathBuf> {
+    fn add(folder: PathBuf, depth: usize, all: &mut Vec<PathBuf>) {
+        let inside = fs::read_dir(&folder).into_iter().flatten().flatten().filter(|entry| {
+            entry.file_type().is_ok_and(|t| t.is_dir()) && !entry.file_name().to_string_lossy().starts_with('.')
+        });
+        let inside: Vec<_> = if depth == 0 { Vec::new() } else { inside.map(|entry| entry.path()).collect() };
+        all.push(folder);
+        inside.into_iter().for_each(|folder| add(folder, depth - 1, all));
+    }
+    let mut all = Vec::new();
+    if system.folder(root).is_dir() {
+        add(system.folder(root), depth(system), &mut all);
+    }
+    all
+}
+
 pub fn scan(root: &Path, system: &'static System) -> Vec<Game> {
+    catalogue(root, system).into_iter().map(|(game, _)| game).collect()
+}
+
+/// The games of a system with the CRC32 of the ones inside zips, which costs nothing to know.
+pub fn catalogue(root: &Path, system: &'static System) -> Vec<(Game, Option<u32>)> {
     let folder = system.folder(root);
     let mut names = HashMap::new();
     if system.id == NEOGEO {
@@ -248,36 +270,21 @@ pub fn scan(root: &Path, system: &'static System) -> Vec<Game> {
             let title = names.get(&title.to_lowercase()).map_or_else(|| title.to_string(), |set| set.title.clone());
             // The other zips next to the Neo Geo games are for the arcade cores.
             if names.is_empty() || !has_extension(path, &["zip"]) || names.contains_key(&stem(path).to_lowercase()) {
-                games.push(Game { system, title, path: path.to_string() });
+                games.push((Game { system, title, path: path.to_string() }, None));
             }
         } else if system.opens_zips() && has_extension(path, &["zip"]) {
             let inside = zips.roms(path, entry, system);
-            for rom in inside {
+            for (rom, crc) in inside {
                 // A zip with a single game is named after it, usually better than the file inside.
                 let title = if inside.len() == 1 { title } else { stem(rom) };
-                games.push(Game { system, title: title.to_string(), path: format!("{path}/{rom}") });
+                games.push((Game { system, title: title.to_string(), path: format!("{path}/{rom}") }, Some(*crc)));
             }
         }
         true
     });
     zips.close();
-    games.sort_by_cached_key(|g| g.title.to_lowercase());
+    games.sort_by_cached_key(|(game, _)| game.title.to_lowercase());
     games
-}
-
-/// The games of a system with the CRC32 of the ones inside zips, which costs nothing to know.
-pub fn catalogue(root: &Path, system: &'static System) -> Vec<(Game, Option<u32>)> {
-    let folder = system.folder(root);
-    let mut zips: HashMap<String, HashMap<String, u32>> = HashMap::new();
-    let games = scan(root, system).into_iter().map(|game| {
-        let crc = game.path.to_ascii_lowercase().find(".zip/").and_then(|i| {
-            let (zip, rom) = (&game.path[..i + 4], &game.path[i + 5..]);
-            let entries = || zip_entries(&folder.join(zip)).unwrap_or_default().into_iter().collect();
-            zips.entry(zip.to_string()).or_insert_with(entries).get(rom).copied()
-        });
-        (game, crc)
-    });
-    games.collect()
 }
 
 fn xml_text(text: &str) -> String {
@@ -313,34 +320,38 @@ fn romsets(xml: &str) -> HashMap<String, Romset> {
 /// Remembers what is inside each zip: opening thousands of them takes long.
 struct ZipIndex {
     file: PathBuf,
-    /// Path to size and time, then the ROMs inside.
-    known: HashMap<String, (String, Vec<String>)>,
+    /// Path to size and time, then the ROMs inside with their CRC32.
+    known: HashMap<String, (String, Vec<(String, u32)>)>,
     changed: bool,
 }
 
 impl ZipIndex {
     fn open(root: &Path, system: &System) -> ZipIndex {
-        let file = root.join("mistry/zips").join(system.id);
+        let file = root.join("mistry/index").join(system.id);
         let text = fs::read_to_string(&file).unwrap_or_default();
         let known = text
             .lines()
             .filter_map(|line| {
-                let mut fields = line.split('\t').map(String::from);
-                Some((fields.next()?, (fields.next()?, fields.collect())))
+                let mut fields = line.split('\t');
+                let (path, stamp) = (fields.next()?.to_string(), fields.next()?.to_string());
+                let rom = |field: &str| {
+                    let (crc, name) = field.split_once(' ')?;
+                    Some((name.to_string(), u32::from_str_radix(crc, 16).ok()?))
+                };
+                Some((path, (stamp, fields.map(rom).collect::<Option<_>>()?)))
             })
             .collect();
         ZipIndex { file, known, changed: false }
     }
 
-    fn roms(&mut self, path: &str, entry: &fs::DirEntry, system: &System) -> &[String] {
+    fn roms(&mut self, path: &str, entry: &fs::DirEntry, system: &System) -> &[(String, u32)] {
         let stamp = entry.metadata().map_or(String::new(), |m| {
             let time = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
             format!("{} {}", m.len(), time.map_or(0, |t| t.as_secs()))
         });
         if self.known.get(path).is_none_or(|(known, _)| *known != stamp) {
-            let entries = zip_entries(&entry.path()).unwrap_or_default();
-            let mut inside: Vec<_> = entries.into_iter().map(|e| e.0).collect();
-            inside.retain(|n| system.entry(n).is_some() && !n.contains(['\t', '\n']));
+            let mut inside = zip_entries(&entry.path()).unwrap_or_default();
+            inside.retain(|(n, _)| system.entry(n).is_some() && !n.contains(['\t', '\n']));
             self.known.insert(path.to_string(), (stamp, inside));
             self.changed = true;
         }
@@ -354,7 +365,7 @@ impl ZipIndex {
         let mut text = String::new();
         for (path, (stamp, inside)) in self.known {
             text += &format!("{path}\t{stamp}");
-            inside.iter().for_each(|rom| text += &format!("\t{rom}"));
+            inside.iter().for_each(|(rom, crc)| text += &format!("\t{crc:08X} {rom}"));
             text.push('\n');
         }
         let saved = fs::create_dir_all(self.file.parent().unwrap_or(Path::new("/")));
@@ -364,8 +375,8 @@ impl ZipIndex {
     }
 }
 
-/// The files listed in a zip's central directory.
-fn zip_entries(path: &Path) -> Option<Vec<(String, u32)>> {
+/// The files listed in a zip's central directory, with their CRC32.
+pub fn zip_entries(path: &Path) -> Option<Vec<(String, u32)>> {
     let mut file = fs::File::open(path).ok()?;
     let size = file.seek(SeekFrom::End(0)).ok()?;
     // Nearly every zip ends without a comment, so a short read is enough.

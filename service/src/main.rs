@@ -12,6 +12,7 @@ mod remote;
 mod scene;
 mod states;
 mod views;
+mod watch;
 mod web;
 
 use std::os::unix::fs::PermissionsExt;

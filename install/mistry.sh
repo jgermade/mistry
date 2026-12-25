@@ -53,7 +53,7 @@ uninstall() {
   rm -f $DIR/MiSTer_mistry $DIR/mistry $DIR/LICENSE.txt $DIR/licenses.txt $FAT/downloader_mistry.ini
   rm -rf $DIR/web
   if [ "${1:-}" = --all ]; then
-    rm -rf $DIR/library $DIR/covers $DIR/zips $DIR/states
+    rm -rf $DIR/library $DIR/covers $DIR/zips $DIR/index $DIR/states
     rm -f $DIR/{favourites,recents,pause_style,theme,web_enabled,web_pin,web_domain,web_key,web_key.pub,MiSTer.ini}
   fi
   rmdir $DIR 2>/dev/null

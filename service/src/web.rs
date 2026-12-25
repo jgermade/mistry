@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
@@ -16,6 +17,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use crate::library::{self, Covers, Encyclopedia, System, SYSTEMS};
 use crate::remote::{Address, Remote};
+use crate::watch::{News, Watch};
 
 pub const PORT: u16 = 8779;
 const CONNECTIONS: usize = 24;
@@ -34,6 +36,19 @@ struct Site {
     connections: AtomicUsize,
     uploads: AtomicU64,
     remote: Remote,
+    index: Mutex<Index>,
+}
+
+/// What is known of the systems, ready to send.
+struct Index {
+    watch: Option<Watch>,
+    known: HashMap<&'static str, Arc<Listed>>,
+}
+
+struct Listed {
+    games: String,
+    /// Of the list of systems, if it has games.
+    entry: Option<String>,
 }
 
 /// Which way a visitor came.
@@ -182,6 +197,7 @@ impl Site {
             connections: AtomicUsize::new(0),
             uploads: AtomicU64::new(0),
             remote: Remote::new(root, random_hex(16)?),
+            index: Mutex::new(Index { watch: Watch::new(root.join("games")), known: HashMap::new() }),
         })
     }
 
@@ -272,7 +288,7 @@ impl Site {
             return Err(Reply::error(401, "PIN needed"));
         }
         let path = request.query.get("path").map_or("", String::as_str);
-        match (request.method.as_str(), call) {
+        let answer = match (request.method.as_str(), call) {
             ("GET", "list") => self.list(path),
             ("GET", "stat") => match fs::metadata(self.place(path)?.0) {
                 Ok(m) => Ok(Reply::json(stat(&m))),
@@ -281,7 +297,8 @@ impl Site {
             },
             ("GET" | "HEAD", "file") => self.read(path, &request.headers),
             ("GET", "crc32") => self.crc32(path),
-            ("GET", "games") => self.games(path),
+            ("GET", "games") => self.games(path, &request.headers),
+            ("GET", "zip") => self.zip(path),
             ("GET", "remote") => self.remote_state(door),
             ("POST", "remote") => {
                 // From outside it could only shut the door behind itself.
@@ -296,7 +313,7 @@ impl Site {
                 self.remote.set_address(address.as_ref())?;
                 self.remote_state(door)
             }
-            ("GET", "systems") => Ok(self.systems()),
+            ("GET", "systems") => Ok(self.systems(&request.headers)),
             ("PUT", "file") => self.write(path, body, request.length, request.query.contains_key("append")),
             ("POST", "mkdir") => {
                 let (place, _) = self.place(path)?;
@@ -326,7 +343,12 @@ impl Site {
                 Ok(Reply::json("true"))
             }
             _ => Err(Reply::error(404, "no such call")),
+        };
+        if changes {
+            self.forget(path);
+            self.forget(request.query.get("to").map_or("", String::as_str));
         }
+        answer
     }
 
     fn login(&self, body: &mut impl Read) -> Result<Reply, Reply> {
@@ -365,23 +387,10 @@ impl Site {
     }
 
     /// The games of a system as Home knows them, also the ones inside zips.
-    fn games(&self, system: &str) -> Result<Reply, Reply> {
+    fn games(&self, system: &str, headers: &HashMap<String, String>) -> Result<Reply, Reply> {
         let system = SYSTEMS.iter().find(|s| s.id.eq_ignore_ascii_case(system));
         let system = system.ok_or_else(|| Reply::error(404, "not a system"))?;
-        let covers = Covers::open(&self.root, system);
-        let mut known = Encyclopedia::default();
-        let games = library::catalogue(&self.root, system).into_iter().map(|(game, crc)| {
-            let crc = crc.map_or("null".to_string(), |crc| format!("\"{crc:08X}\""));
-            format!(
-                "{{\"title\":{},\"group\":{},\"path\":{},\"crc\":{crc},\"cover\":{},\"facts\":[{}]}}",
-                quoted(&game.title),
-                quoted(&library::group(&game.title)),
-                quoted(&game.path),
-                covers.find(&game).map_or("null".into(), |name| cover_path(system, name)),
-                known.facts(&self.root, &game).map(|fact| quoted(&fact)).join(",")
-            )
-        });
-        Ok(Reply::json(format!("[{}]", games.collect::<Vec<_>>().join(","))))
+        Ok(unless_known(self.listed(system).games.clone(), headers))
     }
 
     fn remote_state(&self, door: Door) -> Result<Reply, Reply> {
@@ -396,35 +405,88 @@ impl Site {
     }
 
     /// The systems that have games, with how many and some of their covers.
-    fn systems(&self) -> Reply {
-        let systems =
-            SYSTEMS.iter().filter(|s| shown(s.id) && library::has_games(&self.root, s)).filter_map(|system| {
-                let games = library::scan(&self.root, system);
-                let count = games.iter().map(|g| library::group(&g.title)).collect::<HashSet<_>>().len();
-                let covers = Covers::open(&self.root, system);
-                // From all over the list, not four of the same series.
-                let step = (games.len() / SAMPLE).max(1);
-                let order = (0..step).flat_map(|first| games.iter().skip(first).step_by(step));
-                let mut some: Vec<String> = Vec::new();
-                for path in order.filter_map(|game| covers.find(game)).map(|name| cover_path(system, name)) {
-                    if some.len() == SAMPLE {
-                        break;
-                    }
-                    if !some.contains(&path) {
-                        some.push(path);
-                    }
-                }
-                let entry = format!(
-                    "{{\"id\":\"{}\",\"name\":{},\"colour\":\"#{:06x}\",\"games\":{},\"covers\":[{}]}}",
-                    system.id,
-                    quoted(system.name),
-                    system.colour & 0xFF_FFFF,
-                    count,
-                    some.join(",")
-                );
-                (!games.is_empty()).then_some(entry)
-            });
-        Reply::json(format!("[{}]", systems.collect::<Vec<_>>().join(",")))
+    fn systems(&self, headers: &HashMap<String, String>) -> Reply {
+        let systems = SYSTEMS.iter().filter(|s| shown(s.id)).filter_map(|s| self.listed(s).entry.clone());
+        unless_known(format!("[{}]", systems.collect::<Vec<_>>().join(",")), headers)
+    }
+
+    /// What there is of a system. The card is read only the first time and after a change.
+    fn listed(&self, system: &'static System) -> Arc<Listed> {
+        let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+        match index.watch.as_mut().map(Watch::news) {
+            Some(News::Of(ids)) => ids.iter().for_each(|id| drop(index.known.remove(id))),
+            _ => index.known.clear(),
+        }
+        if let Some(known) = index.known.get(system.id) {
+            return known.clone();
+        }
+        // Followed before it is read: what changes meanwhile is then seen the next time.
+        let folders = library::folders(&self.root, system);
+        let followed = index.watch.as_mut().is_some_and(|w| w.follow(system.id, &folders));
+        let listed = Arc::new(self.read_system(system));
+        if followed {
+            index.known.insert(system.id, listed.clone());
+        }
+        listed
+    }
+
+    /// After a change made here to what goes with the games, which is not followed.
+    fn forget(&self, path: &str) {
+        // The page also keeps notes of its own there, which are not in the lists.
+        if path.ends_with(".json") {
+            return;
+        }
+        if let Some(system) = path.strip_prefix(".meta/").and_then(|rest| rest.split('/').next()) {
+            self.index.lock().unwrap_or_else(|e| e.into_inner()).known.remove(system);
+        }
+    }
+
+    fn read_system(&self, system: &'static System) -> Listed {
+        let games = library::catalogue(&self.root, system);
+        if games.is_empty() {
+            return Listed { games: "[]".into(), entry: None };
+        }
+        let covers = Covers::open(&self.root, system);
+        let mut known = Encyclopedia::default();
+        let mut groups = HashSet::new();
+        let mut paths = Vec::with_capacity(games.len());
+        let list = games.iter().map(|(game, crc)| {
+            let crc = crc.map_or("null".to_string(), |crc| format!("\"{crc:08X}\""));
+            let group = library::group(&game.title);
+            let cover = covers.find(game).map(|name| cover_path(system, name));
+            let entry = format!(
+                "{{\"title\":{},\"group\":{},\"path\":{},\"crc\":{crc},\"cover\":{},\"facts\":[{}]}}",
+                quoted(&game.title),
+                quoted(&group),
+                quoted(&game.path),
+                cover.as_deref().unwrap_or("null"),
+                known.facts(&self.root, game).map(|fact| quoted(&fact)).join(",")
+            );
+            groups.insert(group);
+            paths.push(cover);
+            entry
+        });
+        let list = format!("[{}]", list.collect::<Vec<_>>().join(","));
+        // From all over the list, not four of the same series.
+        let step = (paths.len() / SAMPLE).max(1);
+        let mut some: Vec<&str> = Vec::new();
+        for path in (0..step).flat_map(|first| paths.iter().skip(first).step_by(step)).flatten() {
+            if some.len() == SAMPLE {
+                break;
+            }
+            if !some.contains(&path.as_str()) {
+                some.push(path);
+            }
+        }
+        let entry = format!(
+            "{{\"id\":\"{}\",\"name\":{},\"colour\":\"#{:06x}\",\"games\":{},\"covers\":[{}]}}",
+            system.id,
+            quoted(system.name),
+            system.colour & 0xFF_FFFF,
+            groups.len(),
+            some.join(",")
+        );
+        Listed { games: list, entry: Some(entry) }
     }
 
     fn list(&self, path: &str) -> Result<Reply, Reply> {
@@ -477,6 +539,13 @@ impl Site {
         }
         reply.body = Body::File(file, length);
         Ok(reply)
+    }
+
+    /// The CRC32 of what a zip has inside.
+    fn zip(&self, path: &str) -> Result<Reply, Reply> {
+        let entries = library::zip_entries(&self.place(path)?.0).ok_or_else(|| Reply::error(404, "not a zip"))?;
+        let sums = entries.iter().filter(|e| !e.0.ends_with('/')).map(|e| format!("\"{:08X}\"", e.1));
+        Ok(Reply::json(format!("[{}]", sums.collect::<Vec<_>>().join(","))))
     }
 
     /// Reading a game over the network only to identify it would take far longer.
@@ -566,6 +635,17 @@ const PART: &str = ".mistry-part";
 /// Folders of `games/` that the page shows.
 fn shown(folder: &str) -> bool {
     SYSTEMS.iter().any(|s| s.id == folder && !folder.starts_with('_'))
+}
+
+/// An answer that is not sent again to who has it already.
+fn unless_known(text: String, headers: &HashMap<String, String>) -> Reply {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    let tag = format!("\"{:x}\"", hasher.finish());
+    let had = headers.get("if-none-match") == Some(&tag);
+    let mut reply = Reply::json(if had { String::new() } else { text });
+    reply.status = if had { 304 } else { 200 };
+    reply.with("Cache-Control", "private, no-cache").with("ETag", tag)
 }
 
 /// A cover as the page asks for it.

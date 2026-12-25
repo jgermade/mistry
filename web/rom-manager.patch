@@ -230,11 +230,129 @@ index 0000000..33ac9af
 +    // Only for next time.
 +  }
 +}
+diff --git a/src/lib/LibraryIndexService.ts b/src/lib/LibraryIndexService.ts
+index 3d82658..cc110cb 100644
+--- a/src/lib/LibraryIndexService.ts
++++ b/src/lib/LibraryIndexService.ts
+@@ -102,6 +102,9 @@ export class LibraryIndexService {
+   /** Writes a system's index from a match already worked out. */
+   static async write(node: StorageNode, system: string, match: MatchResult): Promise<LibraryIndex> {
+     const index = buildLibraryIndex(system, match, await readMods(node, system));
++    // The same as the last time: only its date would change.
++    const last = (await readJson(node, indexPathOf(system))) as LibraryIndex | undefined;
++    if (last && JSON.stringify({ ...last, generatedAt: '' }) === JSON.stringify({ ...index, generatedAt: '' })) return index;
+     await ensureSystemDir(node, system);
+     await node.writeFile(indexPathOf(system), encode(index));
+     return index;
+diff --git a/src/lib/LibraryScanService.test.ts b/src/lib/LibraryScanService.test.ts
+index 7eea5a1..87f5274 100644
+--- a/src/lib/LibraryScanService.test.ts
++++ b/src/lib/LibraryScanService.test.ts
+@@ -1,4 +1,4 @@
+-import { beforeEach, describe, expect, it } from 'vitest';
++import { beforeEach, describe, expect, it, vi } from 'vitest';
+ import { calculateCRC32 } from './ChecksumService';
+ import { scanCachePathOf, scanSystem, type SystemMedia } from './LibraryScanService';
+ import type { StorageEntry, StorageNode, StorageStat } from './StorageService';
+@@ -156,6 +156,32 @@ describe('scanSystem', () => {
+     expect(storage.writes).toEqual([]);
+   });
+ 
++  it('remembers a file whose date changed and nothing else', async () => {
++    await scan();
++    storage.files.get('MegaDrive/sonic.md')!.mtime += 1000;
++    await scan();
++    storage.reads = 0;
++
++    await scan();
++
++    expect(storage.reads).toBe(0);
++  });
++
++  it('goes on from where a closed page left it', async () => {
++    let now = 0;
++    const clock = vi.spyOn(Date, 'now').mockImplementation(() => (now += 6000));
++    const stop = scanSystem(storage.asNode(), 'MegaDrive', 'cartridge', ({ done }) => {
++      if (done === 2) throw new Error('closed');
++    });
++    await expect(stop).rejects.toThrow('closed');
++    clock.mockRestore();
++    storage.reads = 0;
++
++    await scan();
++
++    expect(storage.reads).toBe(1);
++  });
++
+   it('rebuilds a cache left by an older version', async () => {
+     storage.put(CACHE, JSON.stringify({ version: 0, entries: {} }));
+ 
 diff --git a/src/lib/LibraryScanService.ts b/src/lib/LibraryScanService.ts
-index 9e21ce5..a320438 100644
+index 9e21ce5..3c7c83a 100644
 --- a/src/lib/LibraryScanService.ts
 +++ b/src/lib/LibraryScanService.ts
-@@ -205,7 +205,7 @@ export async function scanSystem(
+@@ -145,6 +145,18 @@ async function collectFiles(
+   return files;
+ }
+ 
++const SAVE_EVERY_MS = 5000;
++
++/** The checksums a zip keeps of what it has inside. */
++async function zipCRC32s(node: StorageNode, path: string): Promise<string[]> {
++  const { findCentralDirectory, readCentralDirectory } = await import('../helpers/zip-directory');
++  const bytes = await node.readFile(path);
++  const directory = findCentralDirectory(bytes);
++  if (!directory) return [];
++  const entries = readCentralDirectory(bytes.subarray(directory.offset, directory.offset + directory.size), directory.count);
++  return entries.filter((e) => !e.directory && Boolean(e.crc32)).map((e) => e.crc32.toUpperCase());
++}
++
+ /**
+  * Hash every ROM of a system, reusing the cached checksum where the file has
+  * not changed.
+@@ -166,9 +178,10 @@ export async function scanSystem(
+   const fresh = new Map<string, ScanEntry>();
+   const result: LocalFile[] = [];
+   let done = 0;
++  let saved = Date.now();
+ 
+   for (const file of files) {
+-    const stat = await node.stat(file.path);
++    const stat = file.stat ?? (await node.stat(file.path));
+     if (!stat) continue;
+ 
+     const known = cached.get(file.path);
+@@ -180,24 +193,12 @@ export async function scanSystem(
+       crc32 = known.crc32;
+     } else if (file.name.toLowerCase().endsWith('.zip') || file.name.toLowerCase().endsWith('.7z')) {
+       try {
+-        const { findCentralDirectory, readCentralDirectory } = await import('../helpers/zip-directory');
+         const { ROMDatasetService } = await import('./ROMDatasetService');
+-        const bytes = await node.readFile(file.path);
+-        const directory = findCentralDirectory(bytes);
+-        if (directory) {
+-          const entries = readCentralDirectory(
+-            bytes.subarray(directory.offset, directory.offset + directory.size),
+-            directory.count,
+-          );
+-          const memberCrcs = entries
+-            .filter((e) => !e.directory && Boolean(e.crc32))
+-            .map((e) => e.crc32.toUpperCase());
+-
+-          if (memberCrcs.length > 0) {
+-            const setMatch = await ROMDatasetService.lookupSetByMemberCrcs([system], memberCrcs);
+-            if (setMatch) {
+-              crc32 = setMatch.crc ?? setMatch.setKey;
+-            }
++        const memberCrcs = (await node.storedZipCRC32s?.(file.path)) ?? (await zipCRC32s(node, file.path));
++        if (memberCrcs.length > 0) {
++          const setMatch = await ROMDatasetService.lookupSetByMemberCrcs([system], memberCrcs);
++          if (setMatch) {
++            crc32 = setMatch.crc ?? setMatch.setKey;
+           }
+         }
+       } catch {
+@@ -205,20 +206,29 @@ export async function scanSystem(
        }
      }
  
@@ -243,12 +361,35 @@ index 9e21ce5..a320438 100644
  
      fresh.set(file.path, { size: stat.size, mtime: stat.mtime, crc32 });
      result.push({ path: file.path, size: stat.size, crc32 });
+ 
+     done += 1;
+     onProgress?.({ path: file.path, done, total: files.length, hashed: !reusable });
++
++    // A page closed half way through a big folder goes on from here the next time.
++    if (!reusable && Date.now() - saved > SAVE_EVERY_MS) {
++      await writeCache(node, system, new Map([...cached, ...fresh]));
++      saved = Date.now();
++    }
+   }
+ 
+   // Rewriting an unchanged cache would touch the disk on every open, so it is
+   // only written when the scan actually found something different.
+   const unchanged =
+     fresh.size === cached.size &&
+-    [...fresh].every(([path, entry]) => cached.get(path)?.crc32 === entry.crc32);
++    [...fresh].every(([path, entry]) => {
++      const known = cached.get(path);
++      return known?.crc32 === entry.crc32 && known.mtime === entry.mtime;
++    });
+ 
+   if (!unchanged) await writeCache(node, system, fresh);
+ 
 diff --git a/src/lib/MisterAdapter.ts b/src/lib/MisterAdapter.ts
 new file mode 100644
-index 0000000..5e217b7
+index 0000000..82df45d
 --- /dev/null
 +++ b/src/lib/MisterAdapter.ts
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,143 @@
 +import type { ByteRange, VFSAdapter, VFSListEntry, VFSStat } from '@cloudauthn/vfs-sync';
 +import type { MisterGame, MisterSystem } from '../helpers/mister-library';
 +
@@ -326,6 +467,11 @@ index 0000000..5e217b7
 +  /** Worked out by the MiSTer, so a game does not cross the network only to be identified. */
 +  crc32(path: string): Promise<string> {
 +    return this.json('GET', 'crc32', { path });
++  }
++
++  /** The same for what a zip has inside. */
++  zipCRC32s(path: string): Promise<string[]> {
++    return this.json('GET', 'zip', { path });
 +  }
 +
 +  games(system: string): Promise<MisterGame[]> {
@@ -591,7 +737,7 @@ index 0000000..f18f6f2
 +  return { found: lines.length, total: games.length };
 +}
 diff --git a/src/lib/StorageService.ts b/src/lib/StorageService.ts
-index fc1bf41..28d3dfe 100644
+index fc1bf41..3d78099 100644
 --- a/src/lib/StorageService.ts
 +++ b/src/lib/StorageService.ts
 @@ -8,6 +8,10 @@ import {
@@ -621,7 +767,16 @@ index fc1bf41..28d3dfe 100644
    return typeof (globalThis as { showDirectoryPicker?: unknown }).showDirectoryPicker === 'function';
  }
  
-@@ -79,7 +85,7 @@ export class StorageNode {
+@@ -43,6 +49,8 @@ export interface StorageEntry {
+   /** Path relative to the origin root, POSIX separators, no leading slash. */
+   path: string;
+   kind: 'file' | 'directory';
++  /** When the listing already told it: no need to ask for each. */
++  stat?: StorageStat;
+ }
+ 
+ export interface StorageStat {
+@@ -79,7 +87,7 @@ export class StorageNode {
     * never loses permission, so it is there on every start, on phones too.
     */
    async initializeLibrary(path: string = LIBRARY_PATH): Promise<void> {
@@ -630,7 +785,16 @@ index fc1bf41..28d3dfe 100644
      await this.attach(adapter, 'library', 'library');
    }
  
-@@ -196,6 +202,21 @@ export class StorageNode {
+@@ -169,7 +177,7 @@ export class StorageNode {
+ 
+     return entries
+       .filter((entry) => !HIDDEN_DIRS.has(entry.name))
+-      .map(({ name, path, kind }) => ({ name, path, kind }))
++      .map(({ name, path, kind, stat }) => (stat ? { name, path, kind, stat } : { name, path, kind }))
+       .sort((left, right) => {
+         if (left.kind !== right.kind) return left.kind === 'directory' ? -1 : 1;
+         return left.name.localeCompare(right.name);
+@@ -196,6 +204,26 @@ export class StorageNode {
      return this.requireNode().readStream(path);
    }
  
@@ -647,6 +811,11 @@ index fc1bf41..28d3dfe 100644
 +  /** The CRC32 of a file when its storage can work it out by itself. */
 +  async storedCRC32(path: string): Promise<string | undefined> {
 +    return this.adapter instanceof MisterAdapter ? this.adapter.crc32(path) : undefined;
++  }
++
++  /** The CRC32 of what a zip has inside, when its storage can tell without sending the zip. */
++  async storedZipCRC32s(path: string): Promise<string[] | undefined> {
++    return this.adapter instanceof MisterAdapter ? this.adapter.zipCRC32s(path) : undefined;
 +  }
 +
    /**
