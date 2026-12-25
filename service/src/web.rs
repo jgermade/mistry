@@ -18,6 +18,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate::library::{self, Covers, Encyclopedia, System, SYSTEMS};
 use crate::remote::{Address, Remote};
 use crate::watch::{News, Watch};
+use crate::zip::{self, Zip};
 
 pub const PORT: u16 = 8779;
 const CONNECTIONS: usize = 24;
@@ -164,7 +165,10 @@ impl Server {
         let remote_port = site.open_remote(&stop)?;
         let server =
             Server { stop: stop.clone(), port: listener.local_addr()?.port(), remote_port, site: site.clone() };
+        let early = site.clone();
         std::thread::spawn(move || site.run(listener, &stop, Door::Home));
+        // So that the first visit does not wait for it.
+        std::thread::spawn(move || early.systems(&HashMap::new()));
         Ok(server)
     }
 }
@@ -450,15 +454,17 @@ impl Site {
         let mut known = Encyclopedia::default();
         let mut groups = HashSet::new();
         let mut paths = Vec::with_capacity(games.len());
-        let list = games.iter().map(|(game, crc)| {
-            let crc = crc.map_or("null".to_string(), |crc| format!("\"{crc:08X}\""));
+        let list = games.iter().map(|(game, sums)| {
+            let sum = |crc: Option<u32>| crc.map_or("null".to_string(), |crc| format!("\"{crc:08X}\""));
             let group = library::group(&game.title);
             let cover = covers.find(game).map(|name| cover_path(system, name));
             let entry = format!(
-                "{{\"title\":{},\"group\":{},\"path\":{},\"crc\":{crc},\"cover\":{},\"facts\":[{}]}}",
+                "{{\"title\":{},\"group\":{},\"path\":{},\"crc\":{},\"bare\":{},\"cover\":{},\"facts\":[{}]}}",
                 quoted(&game.title),
                 quoted(&group),
                 quoted(&game.path),
+                sum(sums.map(|s| s.crc)),
+                sum(sums.and_then(|s| s.bare)),
                 cover.as_deref().unwrap_or("null"),
                 known.facts(&self.root, game).map(|fact| quoted(&fact)).join(",")
             );
@@ -543,23 +549,25 @@ impl Site {
 
     /// The CRC32 of what a zip has inside.
     fn zip(&self, path: &str) -> Result<Reply, Reply> {
-        let entries = library::zip_entries(&self.place(path)?.0).ok_or_else(|| Reply::error(404, "not a zip"))?;
-        let sums = entries.iter().filter(|e| !e.0.ends_with('/')).map(|e| format!("\"{:08X}\"", e.1));
+        let zip = Zip::open(&self.place(path)?.0).ok_or_else(|| Reply::error(404, "not a zip"))?;
+        let sums = zip.members.iter().filter(|m| !m.name.ends_with('/')).map(|m| format!("\"{:08X}\"", m.crc));
         Ok(Reply::json(format!("[{}]", sums.collect::<Vec<_>>().join(","))))
     }
 
-    /// Reading a game over the network only to identify it would take far longer.
+    /// Reading a game over the network only to identify it would take far longer. It is kept for
+    /// the list of games.
     fn crc32(&self, path: &str) -> Result<Reply, Reply> {
-        let mut file = fs::File::open(self.place(path)?.0)?;
-        let mut crc = Crc::new();
-        let mut chunk = vec![0; CHUNK];
-        loop {
-            let n = file.read(&mut chunk)?;
-            if n == 0 {
-                return Ok(Reply::json(format!("\"{:08X}\"", crc.value())));
-            }
-            crc.add(&chunk[..n]);
+        let (place, own) = self.place(path)?;
+        let stamp = library::stamp(&fs::metadata(&place)?);
+        let sums = zip::sums_of(&place)?;
+        let system = path.split_once('/').and_then(|(id, game)| Some((SYSTEMS.iter().find(|s| s.id == id)?, game)));
+        if let Some((system, game)) = system.filter(|_| !own) {
+            // Whoever reads the system writes the same file.
+            let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            library::remember_sums(&self.root, system, game, stamp, sums);
+            index.known.remove(system.id);
         }
+        Ok(Reply::json(format!("\"{:08X}\"", sums.crc)))
     }
 
     fn write(&self, path: &str, body: &mut impl Read, length: Option<u64>, append: bool) -> Result<Reply, Reply> {
@@ -678,30 +686,6 @@ fn copy(from: &mut impl Read, to: &mut fs::File, length: u64) -> io::Result<()> 
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the upload was cut"));
     }
     Ok(())
-}
-
-struct Crc {
-    table: [u32; 256],
-    state: u32,
-}
-
-impl Crc {
-    fn new() -> Crc {
-        let table = std::array::from_fn(|i| {
-            (0..8).fold(i as u32, |c, _| if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 })
-        });
-        Crc { table, state: !0 }
-    }
-
-    fn add(&mut self, data: &[u8]) {
-        for &byte in data {
-            self.state = self.table[((self.state ^ byte as u32) & 255) as usize] ^ (self.state >> 8);
-        }
-    }
-
-    fn value(&self) -> u32 {
-        !self.state
-    }
 }
 
 /// None when the other side is done.
@@ -877,9 +861,15 @@ mod tests {
         assert!(list.contains("\"SNES\"") && !list.contains("X68000"), "{list}");
         assert!(client.get("/api/list?path=SNES").1.contains("\"size\":9"));
         assert_eq!(client.get("/api/crc32?path=SNES/F-Zero%20(USA).sfc").1, "\"CBF43926\"");
+        // A zip with games is not one of them: its own sum must not hide what it has inside.
+        let pack = root.join("games/SNES/Pack.zip");
+        fs::write(&pack, crate::library::tests::zip_of(&["Contra.sfc", "Zelda.sfc"])).unwrap();
+        assert_eq!(client.get("/api/crc32?path=SNES/Pack.zip").0, 200);
+        assert!(client.get("/api/games?path=SNES").1.contains("Pack.zip/Contra.sfc"));
+        fs::remove_file(&pack).unwrap();
         assert_eq!(
             client.get("/api/games?path=SNES").1,
-            "[{\"title\":\"F-Zero (USA)\",\"group\":\"f zero\",\"path\":\"F-Zero (USA).sfc\",\"crc\":null,\
+            "[{\"title\":\"F-Zero (USA)\",\"group\":\"f zero\",\"path\":\"F-Zero (USA).sfc\",\"crc\":\"CBF43926\",\"bare\":null,\
               \"cover\":\".meta/SNES/F-Zero.EU.case.png\",\"facts\":[\"1991\",\"Nintendo\",\"Racing\",\"1\"]}]"
         );
         assert_eq!(client.get("/api/games?path=..").0, 404);

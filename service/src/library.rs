@@ -2,9 +2,10 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+
+use crate::zip::{Sums, Zip};
 
 /// How a core takes a kind of file: the menu entry's type and number.
 #[derive(Debug, PartialEq)]
@@ -255,8 +256,8 @@ pub fn scan(root: &Path, system: &'static System) -> Vec<Game> {
     catalogue(root, system).into_iter().map(|(game, _)| game).collect()
 }
 
-/// The games of a system with the CRC32 of the ones inside zips, which costs nothing to know.
-pub fn catalogue(root: &Path, system: &'static System) -> Vec<(Game, Option<u32>)> {
+/// The games of a system with their CRC32, when it is known: of the ones inside zips it always is.
+pub fn catalogue(root: &Path, system: &'static System) -> Vec<(Game, Option<Sums>)> {
     let folder = system.folder(root);
     let mut names = HashMap::new();
     if system.id == NEOGEO {
@@ -270,14 +271,15 @@ pub fn catalogue(root: &Path, system: &'static System) -> Vec<(Game, Option<u32>
             let title = names.get(&title.to_lowercase()).map_or_else(|| title.to_string(), |set| set.title.clone());
             // The other zips next to the Neo Geo games are for the arcade cores.
             if names.is_empty() || !has_extension(path, &["zip"]) || names.contains_key(&stem(path).to_lowercase()) {
-                games.push((Game { system, title, path: path.to_string() }, None));
+                let sums = zips.alone(path, entry);
+                games.push((Game { system, title, path: path.to_string() }, sums));
             }
         } else if system.opens_zips() && has_extension(path, &["zip"]) {
             let inside = zips.roms(path, entry, system);
-            for (rom, crc) in inside {
+            for (rom, sums) in inside {
                 // A zip with a single game is named after it, usually better than the file inside.
                 let title = if inside.len() == 1 { title } else { stem(rom) };
-                games.push((Game { system, title: title.to_string(), path: format!("{path}/{rom}") }, Some(*crc)));
+                games.push((Game { system, title: title.to_string(), path: format!("{path}/{rom}") }, Some(*sums)));
             }
         }
         true
@@ -317,11 +319,31 @@ fn romsets(xml: &str) -> HashMap<String, Romset> {
     sets
 }
 
+/// Keeps the CRC32 of a game that is a file by itself, for the next time. `stamp` is from before it
+/// was read, so that a change meanwhile is noticed.
+pub fn remember_sums(root: &Path, system: &System, path: &str, stamp: String, sums: Sums) {
+    // A zip with games inside is a folder here, not a game.
+    if system.entry(path).is_none() || path.contains(['\t', '\n']) {
+        return;
+    }
+    let mut index = ZipIndex::open(root, system);
+    index.known.insert(path.to_string(), (stamp, vec![(String::new(), sums)]));
+    index.changed = true;
+    index.close();
+}
+
+/// Tells whether a file is still the same.
+pub fn stamp(meta: &fs::Metadata) -> String {
+    let time = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    format!("{} {}", meta.len(), time.map_or(0, |t| t.as_secs()))
+}
+
 /// Remembers what is inside each zip: opening thousands of them takes long.
 struct ZipIndex {
     file: PathBuf,
-    /// Path to size and time, then the ROMs inside with their CRC32.
-    known: HashMap<String, (String, Vec<(String, u32)>)>,
+    /// Path to size and time, then the ROMs inside with their CRC32. A game that is not in a zip has
+    /// a single one, without a name.
+    known: HashMap<String, (String, Vec<(String, Sums)>)>,
     changed: bool,
 }
 
@@ -335,8 +357,11 @@ impl ZipIndex {
                 let mut fields = line.split('\t');
                 let (path, stamp) = (fields.next()?.to_string(), fields.next()?.to_string());
                 let rom = |field: &str| {
-                    let (crc, name) = field.split_once(' ')?;
-                    Some((name.to_string(), u32::from_str_radix(crc, 16).ok()?))
+                    let (sums, name) = field.split_once(' ')?;
+                    let (crc, bare) = sums.split_once(':')?;
+                    let sums =
+                        Sums { crc: u32::from_str_radix(crc, 16).ok()?, bare: u32::from_str_radix(bare, 16).ok() };
+                    Some((name.to_string(), sums))
                 };
                 Some((path, (stamp, fields.map(rom).collect::<Option<_>>()?)))
             })
@@ -344,18 +369,28 @@ impl ZipIndex {
         ZipIndex { file, known, changed: false }
     }
 
-    fn roms(&mut self, path: &str, entry: &fs::DirEntry, system: &System) -> &[(String, u32)] {
-        let stamp = entry.metadata().map_or(String::new(), |m| {
-            let time = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-            format!("{} {}", m.len(), time.map_or(0, |t| t.as_secs()))
-        });
+    fn roms(&mut self, path: &str, entry: &fs::DirEntry, system: &System) -> &[(String, Sums)] {
+        let stamp = entry.metadata().map_or(String::new(), |m| stamp(&m));
         if self.known.get(path).is_none_or(|(known, _)| *known != stamp) {
-            let mut inside = zip_entries(&entry.path()).unwrap_or_default();
-            inside.retain(|(n, _)| system.entry(n).is_some() && !n.contains(['\t', '\n']));
+            let mut inside = Vec::new();
+            if let Some(mut zip) = Zip::open(&entry.path()) {
+                for i in 0..zip.members.len() {
+                    let name = zip.members[i].name.clone();
+                    if system.entry(&name).is_some() && !name.contains(['\t', '\n']) {
+                        inside.push((name, zip.sums(i)));
+                    }
+                }
+            }
             self.known.insert(path.to_string(), (stamp, inside));
             self.changed = true;
         }
         &self.known[path].1
+    }
+
+    fn alone(&self, path: &str, entry: &fs::DirEntry) -> Option<Sums> {
+        let (known, sums) = self.known.get(path)?;
+        let sums = sums.first().filter(|(name, _)| name.is_empty())?.1;
+        entry.metadata().is_ok_and(|m| *known == stamp(&m)).then_some(sums)
     }
 
     fn close(self) {
@@ -365,53 +400,17 @@ impl ZipIndex {
         let mut text = String::new();
         for (path, (stamp, inside)) in self.known {
             text += &format!("{path}\t{stamp}");
-            inside.iter().for_each(|(rom, crc)| text += &format!("\t{crc:08X} {rom}"));
+            for (rom, Sums { crc, bare }) in inside {
+                let bare = bare.map_or("-".into(), |bare| format!("{bare:08X}"));
+                text += &format!("\t{crc:08X}:{bare} {rom}");
+            }
             text.push('\n');
         }
         let saved = fs::create_dir_all(self.file.parent().unwrap_or(Path::new("/")));
-        if let Err(e) = saved.and_then(|()| fs::write(&self.file, text)) {
+        if let Err(e) = saved.and_then(|()| crate::install::replace(&self.file, text.as_bytes())) {
             eprintln!("cannot save {}: {e}", self.file.display());
         }
     }
-}
-
-/// The files listed in a zip's central directory, with their CRC32.
-pub fn zip_entries(path: &Path) -> Option<Vec<(String, u32)>> {
-    let mut file = fs::File::open(path).ok()?;
-    let size = file.seek(SeekFrom::End(0)).ok()?;
-    // Nearly every zip ends without a comment, so a short read is enough.
-    let mut tail = Vec::new();
-    let mut end = None;
-    for length in [1024, 22 + 65535] {
-        file.seek(SeekFrom::Start(size.saturating_sub(length))).ok()?;
-        tail.clear();
-        file.read_to_end(&mut tail).ok()?;
-        end = tail.windows(4).rposition(|w| w == b"PK\x05\x06");
-        if end.is_some() {
-            break;
-        }
-    }
-    let end = tail.get(end?..)?;
-    let u16_at = |b: &[u8], i: usize| Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?) as usize);
-    let u32_at = |b: &[u8], i: usize| Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
-    let (length, start) = (u32_at(end, 12)?, u32_at(end, 16)?);
-    if length > 16 << 20 {
-        return None;
-    }
-    file.seek(SeekFrom::Start(start as u64)).ok()?;
-    let mut directory = Vec::new();
-    file.take(length as u64).read_to_end(&mut directory).ok()?;
-    let mut names = Vec::new();
-    let mut at = 0;
-    while directory.get(at..at + 4) == Some(b"PK\x01\x02") {
-        let header = &directory[at..];
-        let name = header.get(46..46 + u16_at(header, 28)?)?;
-        if let Ok(name) = std::str::from_utf8(name) {
-            names.push((name.to_string(), u32_at(header, 16)?));
-        }
-        at += 46 + u16_at(header, 28)? + u16_at(header, 30)? + u16_at(header, 32)?;
-    }
-    Some(names)
 }
 
 /// The pictures that the web manager downloaded for a system.
@@ -653,7 +652,7 @@ pub fn search<'a>(games: impl Iterator<Item = &'a Game>, query: &str) -> Vec<Gam
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -672,7 +671,7 @@ mod tests {
         assert_eq!(group("ロックマン"), "ロックマン");
     }
 
-    fn zip_of(names: &[&str]) -> Vec<u8> {
+    pub fn zip_of(names: &[&str]) -> Vec<u8> {
         let mut out = b"body".to_vec();
         let start = out.len() as u32;
         for (i, name) in names.iter().enumerate() {
@@ -720,7 +719,7 @@ mod tests {
         let games = scan(&root, snes);
         assert_eq!(titles(&games), ["Contra", "F-Zero (USA)", "Goof Troop (Europe)", "Umihara Kawase", "Zelda"]);
         assert_eq!(games[1].short_title(), "F-Zero");
-        let crcs: Vec<_> = catalogue(&root, snes).into_iter().map(|(_, crc)| crc).collect();
+        let crcs: Vec<_> = catalogue(&root, snes).into_iter().map(|(_, sums)| sums.map(|s| s.crc)).collect();
         assert_eq!(crcs, [Some(1), None, Some(0), None, Some(0)]);
         assert_eq!(games[0].path, "Pack.zip/b/Contra.smc");
         assert!(games[2].mgl(&root).contains("path=\"Goof Troop (Europe).zip/Goof &amp; Troop.sfc\""));

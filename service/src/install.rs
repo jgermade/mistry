@@ -71,7 +71,7 @@ fn turned_on(ini: &str) -> String {
 }
 
 /// The new file replaces the old one in one step: a power cut leaves one or the other.
-fn replace(path: &Path, text: &[u8]) -> io::Result<()> {
+pub fn replace(path: &Path, text: &[u8]) -> io::Result<()> {
     let new = path.with_extension("ini.mistry-new");
     let mut file = File::create(&new)?;
     file.write_all(text)?;

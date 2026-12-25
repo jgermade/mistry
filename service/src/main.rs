@@ -14,6 +14,7 @@ mod states;
 mod views;
 mod watch;
 mod web;
+mod zip;
 
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};

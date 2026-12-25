@@ -1,0 +1,387 @@
+//! What is inside a zip, and the CRC32 that catalogues know a game by.
+
+use std::fs;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
+
+/// A CRC32 being worked out.
+pub struct Crc {
+    table: [u32; 256],
+    state: u32,
+}
+
+impl Crc {
+    pub fn new() -> Crc {
+        let table = std::array::from_fn(|i| {
+            (0..8).fold(i as u32, |c, _| if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 })
+        });
+        Crc { table, state: !0 }
+    }
+
+    pub fn add(&mut self, data: &[u8]) {
+        for &byte in data {
+            self.state = self.table[((self.state ^ byte as u32) & 255) as usize] ^ (self.state >> 8);
+        }
+    }
+
+    pub fn value(&self) -> u32 {
+        !self.state
+    }
+}
+
+/// The CRC32 of what follows `head`, from the one of both together: `rest` is its length. The rest
+/// does not have to be read, which inside a zip would mean unpacking the whole game.
+pub fn crc_after(whole: u32, head: &[u8], rest: u64) -> u32 {
+    let mut crc = Crc::new();
+    crc.add(head);
+    // Adding a zero byte is a linear step, so many of them are its square, squared again and again.
+    let times = |matrix: &[u32; 32], vector: u32| {
+        (0..32).filter(|bit| vector >> bit & 1 == 1).fold(0, |sum, bit| sum ^ matrix[bit])
+    };
+    let squared = |matrix: &[u32; 32]| std::array::from_fn(|bit| times(matrix, matrix[bit]));
+    let mut step: [u32; 32] = std::array::from_fn(|bit| if bit == 0 { 0xEDB8_8320 } else { 1 << (bit - 1) });
+    for _ in 0..3 {
+        step = squared(&step);
+    }
+    let (mut moved, mut left) = (crc.value(), rest);
+    while left > 0 {
+        if left & 1 == 1 {
+            moved = times(&step, moved);
+        }
+        step = squared(&step);
+        left >>= 1;
+    }
+    whole ^ moved
+}
+
+/// How a catalogue may know a file: as it is, or without the header some tools put before the game.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sums {
+    pub crc: u32,
+    pub bare: Option<u32>,
+}
+
+/// How much of the beginning `Sums::of` needs.
+pub const HEAD: usize = 512;
+
+/// How long the header of a file with this name and size would be. Most games never have one, and
+/// then there is no need to read them.
+fn header_length(name: &str, size: u64) -> usize {
+    let extension = name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    match extension.as_str() {
+        "nes" | "fds" => 16,
+        "lnx" => 64,
+        "a78" => 128,
+        // Copiers wrote 512 bytes before games that come in whole blocks.
+        "smc" | "sfc" | "pce" | "sgx" | "sms" | "gg" if size % 1024 == 512 => 512,
+        _ => 0,
+    }
+}
+
+impl Sums {
+    pub fn of(name: &str, crc: u32, size: u64, head: &[u8]) -> Sums {
+        let length = header_length(name, size);
+        let marked = match length {
+            16 => head.starts_with(b"NES\x1A") || head.starts_with(b"FDS\x1A"),
+            64 => head.starts_with(b"LYNX"),
+            128 => head.get(1..10) == Some(b"ATARI7800"),
+            _ => true,
+        };
+        let bare = head.get(..length).filter(|_| marked && length > 0 && size > length as u64);
+        Sums { crc, bare: bare.map(|head| crc_after(crc, head, size - length as u64)) }
+    }
+}
+
+pub struct Member {
+    pub name: String,
+    pub crc: u32,
+    pub size: u64,
+    method: u16,
+    packed: u64,
+    at: u64,
+}
+
+pub struct Zip {
+    file: fs::File,
+    pub members: Vec<Member>,
+}
+
+impl Zip {
+    /// None when it is not a zip that can be read.
+    pub fn open(path: &Path) -> Option<Zip> {
+        let mut file = fs::File::open(path).ok()?;
+        let size = file.seek(SeekFrom::End(0)).ok()?;
+        // Nearly every zip ends without a comment, so a short read is enough.
+        let mut tail = Vec::new();
+        let mut end = None;
+        for length in [1024, 22 + 65535] {
+            file.seek(SeekFrom::Start(size.saturating_sub(length))).ok()?;
+            tail.clear();
+            file.read_to_end(&mut tail).ok()?;
+            end = tail.windows(4).rposition(|w| w == b"PK\x05\x06");
+            if end.is_some() {
+                break;
+            }
+        }
+        let end = tail.get(end?..)?;
+        let (length, start) = (u32_at(end, 12)?, u32_at(end, 16)?);
+        if length > 16 << 20 {
+            return None;
+        }
+        file.seek(SeekFrom::Start(start as u64)).ok()?;
+        let mut directory = Vec::new();
+        file.by_ref().take(length as u64).read_to_end(&mut directory).ok()?;
+        let mut members = Vec::new();
+        let mut at = 0;
+        while directory.get(at..at + 4) == Some(b"PK\x01\x02") {
+            let header = &directory[at..];
+            let name = header.get(46..46 + u16_at(header, 28)? as usize)?;
+            if let Ok(name) = std::str::from_utf8(name) {
+                members.push(Member {
+                    name: name.to_string(),
+                    crc: u32_at(header, 16)?,
+                    size: u32_at(header, 24)? as u64,
+                    method: u16_at(header, 10)?,
+                    packed: u32_at(header, 20)? as u64,
+                    at: u32_at(header, 42)? as u64,
+                });
+            }
+            at += 46 + (28..34).step_by(2).filter_map(|i| u16_at(header, i)).map(usize::from).sum::<usize>();
+        }
+        Some(Zip { file, members })
+    }
+
+    /// The first bytes of a file inside, up to `length`.
+    fn head(&mut self, index: usize, length: usize) -> Option<Vec<u8>> {
+        let Member { method, packed, at, .. } = self.members[index];
+        let mut header = [0; 30];
+        self.file.seek(SeekFrom::Start(at)).ok()?;
+        self.file.read_exact(&mut header).ok()?;
+        let skip = u16_at(&header, 26)? as i64 + u16_at(&header, 28)? as i64;
+        self.file.seek(SeekFrom::Current(skip)).ok()?;
+        // The tables of the packing come first; they and this little fit in far less.
+        let mut data = Vec::new();
+        self.file.by_ref().take(packed.min(8192)).read_to_end(&mut data).ok()?;
+        match method {
+            0 => data.truncate(length),
+            8 => data = inflate(&data, length)?,
+            _ => return None,
+        }
+        Some(data)
+    }
+
+    pub fn sums(&mut self, index: usize) -> Sums {
+        let length = header_length(&self.members[index].name, self.members[index].size);
+        let head = if length > 0 { self.head(index, length).unwrap_or_default() } else { Vec::new() };
+        let member = &self.members[index];
+        Sums::of(&member.name, member.crc, member.size, &head)
+    }
+}
+
+/// The same for a file by itself, which has to be read whole.
+pub fn sums_of(path: &Path) -> io::Result<Sums> {
+    let mut file = fs::File::open(path)?;
+    let (mut crc, mut size, mut head) = (Crc::new(), 0, Vec::new());
+    let mut chunk = vec![0; 256 << 10];
+    loop {
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(Sums::of(&path.to_string_lossy(), crc.value(), size, &head));
+        }
+        if head.len() < HEAD {
+            head.extend_from_slice(&chunk[..n.min(HEAD - head.len())]);
+        }
+        crc.add(&chunk[..n]);
+        size += n as u64;
+    }
+}
+
+fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+}
+
+struct Bits<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl Bits<'_> {
+    fn one(&mut self) -> Option<usize> {
+        let bit = self.data.get(self.at / 8)? >> (self.at % 8) & 1;
+        self.at += 1;
+        Some(bit as usize)
+    }
+
+    fn take(&mut self, count: usize) -> Option<usize> {
+        (0..count).try_fold(0, |value, i| Some(value | self.one()? << i))
+    }
+}
+
+/// A Huffman code: how many symbols have each length, and the symbols in order.
+struct Code {
+    counts: [usize; 16],
+    symbols: Vec<usize>,
+}
+
+impl Code {
+    fn new(lengths: &[usize]) -> Code {
+        let mut counts = [0; 16];
+        lengths.iter().for_each(|&length| counts[length] += 1);
+        counts[0] = 0;
+        let mut symbols: Vec<usize> = (0..lengths.len()).filter(|&i| lengths[i] > 0).collect();
+        symbols.sort_by_key(|&i| lengths[i]);
+        Code { counts, symbols }
+    }
+
+    fn next(&self, bits: &mut Bits) -> Option<usize> {
+        let (mut code, mut first, mut index) = (0, 0, 0);
+        for count in &self.counts[1..] {
+            code |= bits.one()?;
+            if code < first + count {
+                return self.symbols.get(index + code - first).copied();
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        None
+    }
+}
+
+/// Unpacks up to `limit` bytes of a "deflate" stream (RFC 1951). None if it is broken, or ends before.
+fn inflate(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let mut bits = Bits { data, at: 0 };
+    let mut out = Vec::new();
+    loop {
+        let last = bits.one()? == 1;
+        let (literals, distances) = match bits.take(2)? {
+            0 => {
+                let start = bits.at.div_ceil(8);
+                let length = u16_at(data, start)? as usize;
+                let from = &data[(start + 4).min(data.len())..];
+                let wanted = length.min(limit - out.len());
+                out.extend_from_slice(from.get(..wanted)?);
+                bits.at = (start + 4 + length) * 8;
+                if last || out.len() >= limit {
+                    return Some(out);
+                }
+                continue;
+            }
+            1 => {
+                let lengths = |i| [8, 9, 7, 8][[144, 256, 280].iter().filter(|&&from| i >= from).count()];
+                (Code::new(&std::array::from_fn::<_, 288, _>(lengths)), Code::new(&[5; 30]))
+            }
+            2 => {
+                let (literals, distances) = (bits.take(5)? + 257, bits.take(5)? + 1);
+                let count = bits.take(4)? + 4;
+                let mut lengths = [0; 19];
+                for &i in &ORDER[..count] {
+                    lengths[i] = bits.take(3)?;
+                }
+                let code = Code::new(&lengths);
+                let mut lengths = Vec::new();
+                while lengths.len() < literals + distances {
+                    let (value, times) = match code.next(&mut bits)? {
+                        16 => (*lengths.last()?, 3 + bits.take(2)?),
+                        17 => (0, 3 + bits.take(3)?),
+                        18 => (0, 11 + bits.take(7)?),
+                        length => (length, 1),
+                    };
+                    lengths.extend(std::iter::repeat_n(value, times));
+                }
+                (Code::new(&lengths[..literals]), Code::new(&lengths[literals..literals + distances]))
+            }
+            _ => return None,
+        };
+        loop {
+            if out.len() >= limit {
+                out.truncate(limit);
+                return Some(out);
+            }
+            match literals.next(&mut bits)? {
+                byte @ 0..=255 => out.push(byte as u8),
+                256 => break,
+                symbol => {
+                    // Lengths and distances double every few symbols, which then need one bit more.
+                    let length = match symbol - 257 {
+                        i @ 0..=7 => i + 3,
+                        28 => 258,
+                        i @ 8..=27 => ((4 + i % 4) << (i / 4 - 1)) + 3 + bits.take(i / 4 - 1)?,
+                        _ => return None,
+                    };
+                    let distance = match distances.next(&mut bits)? {
+                        i @ 0..=3 => i + 1,
+                        i @ 4..=29 => ((2 + i % 2) << (i / 2 - 1)) + 1 + bits.take(i / 2 - 1)?,
+                        _ => return None,
+                    };
+                    let start = out.len().checked_sub(distance)?;
+                    (0..length).for_each(|i| out.push(out[start + i]));
+                }
+            }
+        }
+        if last {
+            return Some(out);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn crc(data: &[u8]) -> u32 {
+        let mut crc = Crc::new();
+        crc.add(data);
+        crc.value()
+    }
+
+    #[test]
+    fn sums_without_the_header() {
+        assert_eq!(crc(b"123456789"), 0xCBF4_3926);
+        let game: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(i) >> 7) as u8).collect();
+        for length in [0, 1, 16, 512] {
+            let whole = [&vec![0x5A; length][..], &game].concat();
+            assert_eq!(crc_after(crc(&whole), &whole[..length], game.len() as u64), crc(&game));
+        }
+        let nes = [b"NES\x1A\x02\x01DiskDude!!".as_slice(), &game].concat();
+        let sums = Sums::of("a.NES", crc(&nes), nes.len() as u64, &nes[..HEAD]);
+        assert_eq!(sums, Sums { crc: crc(&nes), bare: Some(crc(&game)) });
+        assert_eq!(Sums::of("a.nes", 1, 9, b"no header").bare, None);
+        assert_eq!(Sums::of("a.sfc", 1, 1024, &[0; HEAD]).bare, None);
+    }
+
+    /// With the zips that others make, in every way of packing.
+    #[test]
+    fn reads_the_start_of_what_is_inside() {
+        let folder = std::env::temp_dir().join(format!("mistry-zip-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let game: Vec<u8> = (0..40_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> (i % 29)) as u8 & 0x3F).collect();
+        let nes = [b"NES\x1A\x02\x01\0\0\0\0\0\0\0\0\0\0".as_slice(), &game].concat();
+        let smc = [&vec![0; 512][..], &[7; 32768]].concat();
+        let files = [("nes.nes", &nes), ("smc.smc", &smc), ("small.sfc", &b"abcabcabcabc".to_vec())];
+        files.iter().for_each(|(name, data)| fs::write(folder.join(name), data).unwrap());
+        for level in ["-0", "-1", "-9"] {
+            let path = folder.join(format!("a{level}.zip"));
+            let mut make = Command::new("zip");
+            make.args(["-q", level]).arg(&path).args(files.map(|f| f.0)).current_dir(&folder);
+            assert!(make.status().unwrap().success());
+            let mut zip = Zip::open(&path).unwrap();
+            for (i, (name, data)) in files.iter().enumerate() {
+                assert_eq!((zip.members[i].name.as_str(), zip.members[i].size), (*name, data.len() as u64));
+                assert_eq!(zip.head(i, HEAD).unwrap(), data[..HEAD.min(data.len())], "{level} {name}");
+            }
+            assert_eq!(zip.sums(0), Sums { crc: crc(&nes), bare: Some(crc(&game)) });
+            assert_eq!(zip.sums(1).bare, Some(crc(&[7; 32768])));
+            assert_eq!(zip.sums(2).bare, None);
+        }
+        assert_eq!(sums_of(&folder.join("nes.nes")).unwrap(), Sums { crc: crc(&nes), bare: Some(crc(&game)) });
+        assert!(Zip::open(&folder.join("nes.nes")).is_none());
+        fs::remove_dir_all(&folder).unwrap();
+    }
+}
