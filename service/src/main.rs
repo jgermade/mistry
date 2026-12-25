@@ -5,6 +5,7 @@ mod app;
 mod canvas;
 mod device;
 mod font;
+mod install;
 mod library;
 mod link;
 mod scene;
@@ -33,6 +34,9 @@ fn main() {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
         ["serve"] => serve(),
+        ["on"] => install::set(Path::new(ROOT), true),
+        ["off"] => install::set(Path::new(ROOT), false),
+        ["status"] => install::status(Path::new(ROOT)).map(|on| println!("{}", if on { "on" } else { "off" })),
         ["web"] => web::serve(Path::new(ROOT), web::PORT),
         ["web", root, port] => {
             port.parse().map_err(|_| io::Error::other("bad port")).and_then(|p| web::serve(Path::new(root), p))
@@ -40,7 +44,7 @@ fn main() {
         ["preview", root, size, out, screen, ref keys @ ..] => preview(root, size, out, screen, keys),
         ["games", root, system, ref title @ ..] => games(Path::new(root), system, title.first().copied()),
         _ => {
-            eprintln!("usage: mistry serve\n       mistry web [ROOT PORT]\n       mistry preview ROOT WIDTHxHEIGHT OUT.png home|FRAME.png [KEY...]\n       mistry games ROOT SYSTEM [TITLE]");
+            eprintln!("usage: mistry serve\n       mistry on|off|status\n       mistry web [ROOT PORT]\n       mistry preview ROOT WIDTHxHEIGHT OUT.png home|FRAME.png [KEY...]\n       mistry games ROOT SYSTEM [TITLE]");
             process::exit(2);
         }
     };

@@ -5,7 +5,19 @@ menu, web ROM manager and sync between MiSTers. The stock UI always stays availa
 never moved or renamed.
 
 Early prototype: pause menu with save states, and a Home screen with covers, favourites,
-search and two themes, and a web page to add games and covers. Not installable yet. Not affiliated with the MiSTer project.
+search and two themes, and a web page to add games and covers. Not affiliated with the MiSTer project.
+
+## Install
+
+No release is published yet. Once there is one:
+
+1. Copy [`install/downloader_mistry.ini`](install/downloader_mistry.ini) to the root of the SD card, next to `downloader.ini`.
+2. Run `update_all` or `update` from the Scripts menu. Nothing changes yet: Mistry is installed, but off.
+3. Run `mistry` from the Scripts menu to turn it on. The same script turns it off again or uninstalls it.
+
+Turning it on adds one line to `MiSTer.ini`, `main=mistry/MiSTer_mistry`; turning it off takes it away. The stock
+program is never replaced, and starts by itself if Mistry's files are missing. Only `MiSTer.ini` is changed: the
+alternative ones (`MiSTer_alt.ini`...) keep the classic UI.
 
 Game details come from [libretro-database](https://github.com/libretro/libretro-database) (CC BY-SA 4.0) and
 covers from [libretro-thumbnails](https://github.com/libretro-thumbnails), downloaded by the player's browser.

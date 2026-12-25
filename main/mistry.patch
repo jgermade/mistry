@@ -1,3 +1,22 @@
+diff --git a/fpga_io.cpp b/fpga_io.cpp
+index 34a0bd8..79e5b47 100644
+--- a/fpga_io.cpp
++++ b/fpga_io.cpp
+@@ -632,6 +632,14 @@ char *getappname()
+ 	sprintf(path, "/proc/%d/exe", getpid());
+ 	readlink(path, dest, PATH_MAX);
+ 
++	// Mistry was updated or uninstalled while it was running.
++	char *gone = strstr(dest, " (deleted)");
++	if (gone)
++	{
++		*gone = 0;
++		if (access(dest, X_OK)) strcpy(dest, getFullPath("MiSTer"));
++	}
++
+ 	return dest;
+ }
+ 
 diff --git a/input.cpp b/input.cpp
 index 0965a6a..a90ed07 100644
 --- a/input.cpp

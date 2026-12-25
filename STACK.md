@@ -9,6 +9,9 @@
 - `web/` — the web ROM manager: `wasm-gaming/rom-manager` at `ROM_MANAGER_COMMIT` plus
   `rom-manager.patch` (its "MiSTer mode"). `scripts/build-web.sh` builds `.build/web`, which goes to
   `/media/fat/mistry/web`. The server is `service/src/web.rs`.
+- `install/` — `mistry.sh` (on, off, uninstall; goes to `Scripts/`) and the entry for the update script.
+  `scripts/build-release.sh TAG` puts a release and its Downloader database (`tools/release.py`) in
+  `.build/release`; publishing it is manual. `MiSTer.ini` is edited by `service/src/install.rs`.
 - `tests/device_test.py` — runs on a MiSTer through `scripts/device-test.sh`, from the menu core. Needs
   F-Zero, Goof Troop and Super Mario World in `games/SNES`, Super Mario 64 in `games/N64`, and for `systems`
   the games it names.
@@ -21,6 +24,8 @@
 3. `scripts/build-web.sh`, when `web/` changes
 4. `scripts/device-test.sh HOST pause`, then `size`, `home`, `state-snes`,
    `state-n64`, `systems`, `web` and `rows` (one at a time: they share the MiSTer)
+5. `scripts/install-test.sh HOST`, after the builds: installs, updates and uninstalls with the MiSTer's own
+   update script. It leaves Mistry uninstalled.
 
 To look at a screen without a MiSTer: `cargo run -- preview ROOT 1280x1024 out.png home|FRAME.png [KEY...]`,
 where `ROOT` is a folder laid out like the SD card.
