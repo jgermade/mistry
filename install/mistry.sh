@@ -46,7 +46,7 @@ uninstall() {
   if grep -qis '^\[mistry\]' $FAT/downloader.ini $FAT/downloader_*.ini $FAT/downloader/*.ini; then
     $FAT/Scripts/update.sh --uninstall mistry || echo "The updater could not do it; deleting the files here."
   fi
-  rm -f $DIR/MiSTer_mistry $DIR/mistry $FAT/downloader_mistry.ini
+  rm -f $DIR/MiSTer_mistry $DIR/mistry $DIR/LICENSE.txt $DIR/licenses.txt $FAT/downloader_mistry.ini
   rm -rf $DIR/web
   if [ "${1:-}" = --all ]; then
     rm -rf $DIR/library $DIR/covers $DIR/zips $DIR/states

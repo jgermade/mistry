@@ -23,3 +23,8 @@ Game details come from [libretro-database](https://github.com/libretro/libretro-
 covers from [libretro-thumbnails](https://github.com/libretro-thumbnails), downloaded by the player's browser.
 
 - [Plan](ROADMAP/2026-12-25/overview.md) · [Stack and commands](STACK.md) · [Agent rules](AGENTS.md)
+
+## Licence
+
+[GPL-3.0-or-later](LICENSE). The web page is [ROM Manager](https://github.com/wasm-gaming/rom-manager) (MIT). A release
+lists the licences of all its parts in `licenses.txt`, made by `tools/licenses.py`.

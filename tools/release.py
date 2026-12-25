@@ -9,6 +9,8 @@ WEB = '.build/web'
 FILES = {
     'mistry/MiSTer_mistry': '.build/MiSTer_mistry',
     'mistry/mistry': 'service/target/armv7-unknown-linux-gnueabihf/release/mistry',
+    'mistry/LICENSE.txt': 'LICENSE',
+    'mistry/licenses.txt': '.build/licenses.txt',
     'Scripts/mistry.sh': 'install/mistry.sh',
 }
 EPOCH = (2026, 1, 1, 0, 0, 0)  # the same files always give the same zip
