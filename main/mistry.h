@@ -9,6 +9,10 @@
 // rewrite `key` to hand the event over to the classic menu.
 bool mistry_ui(uint32_t &key, bool idle);
 
+// The settings of the menu core are being closed. Returns true to go to Home
+// instead of the list of cores, if the player came from there.
+bool mistry_home();
+
 // Handles "mistry_*" lines written to /dev/MiSTer_cmd.
 void mistry_cmd(const char *cmd);
 

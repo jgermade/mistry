@@ -35,6 +35,9 @@ reload() {
 turn() {
   "$DIR/mistry" "$1" || return 1
   echo "Mistry is $1."
+  reload
+  # The web page must not stay open with Mistry off. In a game it is left for the pause menu to use.
+  if [ "$1" = off ] && ! playing; then sleep 3; stop_service; fi
 }
 
 uninstall() {
@@ -71,7 +74,7 @@ menu() {
   choice=$(ask --menu "Mistry is $now.\n\nThe classic menu, your games and your saves stay as they are." 14 60 3 \
     "$other" "Turn Mistry $other" uninstall "Uninstall Mistry" exit "Leave it as it is") || return 0
   case "$choice" in
-    on|off) turn "$choice" && reload ;;
+    on|off) turn "$choice" ;;
     uninstall)
       ask --defaultno --yesno "Uninstall Mistry?\n\nGames, saves and save states are not touched." 9 60 || return 0
       ask --defaultno --yesno "Also delete covers, favourites and settings?\n\nChoose No to keep them for another time." 9 60 && all=--all
@@ -83,7 +86,7 @@ menu() {
 main() {
   case "${1:-}" in
     "") menu ;;
-    on|off) turn "$1" && reload ;;
+    on|off) turn "$1" ;;
     status) "$DIR/mistry" status ;;
     uninstall) uninstall "${2:-}" ;;
     *) echo "usage: mistry.sh [on|off|status|uninstall [--all]]"; return 2 ;;

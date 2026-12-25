@@ -84,6 +84,7 @@ check('and the next start uses the new one', runs(MAIN), main_exe())
 print(run(SCRIPT, 'off')[1])
 check('off: the stock program runs', runs(stock), main_exe())
 check('off: MiSTer.ini is as it was', md5(INI) == ini)
+check('off: the service stopped', not list(processes(SERVICE)))
 
 run(SCRIPT, 'on')
 check('on again', runs(MAIN), main_exe())

@@ -40,7 +40,7 @@ index 0965a6a..a90ed07 100644
  					else if (!strncmp(cmd, "load_core ", 10))
  					{
 diff --git a/menu.cpp b/menu.cpp
-index c7efa57..b278ddd 100644
+index c7efa57..4f4f98d 100644
 --- a/menu.cpp
 +++ b/menu.cpp
 @@ -69,6 +69,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
@@ -59,11 +59,21 @@ index c7efa57..b278ddd 100644
  
  	// decode and set events
  	menu = false;
+@@ -8294,7 +8296,8 @@ void HandleUI(void)
+ 	case MENU_SYSTEM2:
+ 		if (menu)
+ 		{
+-			SelectFile("", 0, SCANO_CORES, MENU_CORE_FILE_SELECTED1, MENU_SYSTEM1);
++			if (mistry_home()) menustate = MENU_NONE1;
++			else SelectFile("", 0, SCANO_CORES, MENU_CORE_FILE_SELECTED1, MENU_SYSTEM1);
+ 			break;
+ 		}
+ 		else if (select)
 diff --git a/osd.cpp b/osd.cpp
-index 636b614..1140f11 100644
+index 636b614..d95818c 100644
 --- a/osd.cpp
 +++ b/osd.cpp
-@@ -715,3 +715,20 @@ void OsdUpdate()
+@@ -715,3 +715,21 @@ void OsdUpdate()
  
  	osdset = 0;
  }
@@ -77,12 +87,13 @@ index 636b614..1140f11 100644
 +// Only the VGA side OSD drives OSD_STATUS, the signal cores use to pause.
 +void mistry_osd_pause(int on)
 +{
++	const int target = OsdTarget();
 +	user_io_osd_key_enable(on ? DISABLE_KEYBOARD : 0);
 +	EnableOsd_on(OSD_HDMI);
 +	spi_osd_cmd(OSD_CMD_DISABLE);
 +	EnableOsd_on(OSD_VGA);
 +	spi_osd_cmd(on ? (OSD_CMD_ENABLE | DISABLE_KEYBOARD) : OSD_CMD_DISABLE);
-+	EnableOsd_on(OsdTarget());
++	EnableOsd_on(target);
 +}
 diff --git a/support/n64/n64_joy_emu.cpp b/support/n64/n64_joy_emu.cpp
 index 0b940d9..787137c 100644

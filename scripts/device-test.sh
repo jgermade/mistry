@@ -21,7 +21,8 @@ restore() {
   echo "load_core /media/fat/menu.rbf" > /dev/MiSTer_cmd; sleep 8; stop_service; rm -f /tmp/mistry-trace
   echo "after the test: $(cat /tmp/CORENAME), $(ps | grep -o '/media/fat/[^ ]*MiSTer[^ ]* /media/fat/menu.rbf' | head -1)"
 }
-mkdir -p /media/fat/mistry && cp "$new/mistry" "$new/MiSTer_mistry" /media/fat/mistry/ || exit 1
+stop_service; sleep 0.3
+mkdir -p /media/fat/mistry && cp "$new/mistry" "$new/MiSTer_mistry" /media/fat/mistry/ || { echo "busy: the programs could not be copied"; exit 1; }
 cp -p "$ini" "$keep" || exit 1
 trap restore EXIT
 sections=SNES; case "$1" in home|web|rows) sections="SNES MENU" ;; esac; [ "$1" = state-n64 ] && sections=N64

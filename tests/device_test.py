@@ -194,7 +194,7 @@ def pause():
         check('opens again', state(), 'main=pause', 'opening=0')
         os.kill(service(), signal.SIGKILL)
         time.sleep(0.6)
-        check_state('a dead service leaves the classic menu', 'main=none', 'fpga_fb=0', 'keys=1')
+        check_state('a dead service leaves the classic menu', 'main=none', 'fpga_fb=0', 'keys=1', 'outputs=2')
         kb.tap(F12)
         check('the classic menu closes', state(), 'main=none', 'keys=0')
 
@@ -541,7 +541,11 @@ def home():
         kb.tap(DOWN, UP, DOWN)
         check('letters move', state(), 'main=home')
         kb.tap(F12, wait=0.6)
-        check('menu key gives the classic menu', state(), 'main=none', 'keys=1')
+        check('menu key gives the classic menu, on every output', state(), 'main=none', 'keys=1', 'outputs=2')
+        kb.tap(F12, F12, wait=1.5)
+        check('after its settings, home again', state(), 'main=home', 'fpga_fb=1')
+        kb.tap(F12, wait=0.6)
+        check('and out again', state(), 'main=none', 'keys=1', 'outputs=2')
     finally:
         kb.close()
         if kept is None:

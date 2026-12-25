@@ -47,6 +47,8 @@ static Screen screen = SCREEN_NONE;
 static bool opening = false;        // asked for, nothing shown yet
 static bool requested = false;      // the request was sent
 static bool osd_shown = false;
+static bool home_wanted = true;     // open Home as soon as the menu core is idle
+static bool home_left = false;      // the player went from Home to the classic menu
 static unsigned long deadline = 0;  // of the answer being waited for
 static int sent_w = 0, sent_h = 0;
 
@@ -264,7 +266,7 @@ static bool obey(const std::string &order)
 		osd_shown = true;
 	}
 	else if (order == "close") close_screen();
-	else if (order == "classic") { close_screen(); return true; }
+	else if (order == "classic") { home_left = screen == SCREEN_HOME; close_screen(); return true; }
 	else if (order == "exit") { close_screen(); fpga_load_rbf("menu.rbf"); }
 	else if (!order.compare(0, 5, "save\t")) { close_screen(); type_state_keys(true, order.c_str()[5]); }
 	else if (!order.compare(0, 5, "load\t")) { close_screen(); type_state_keys(false, order.c_str()[5]); }
@@ -317,8 +319,17 @@ static void send_key(uint32_t key)
 	if (say("key\t%s", name) && !deadline) deadline = GetTimer(KEY_TIMEOUT);
 }
 
+bool mistry_home()
+{
+	if (!home_left || access(SERVICE, X_OK)) return false;
+	home_left = false;
+	return home_wanted = true;
+}
+
 bool mistry_ui(uint32_t &key, bool idle)
 {
+	// Releasing the key that closed the classic menu must not open or close this one.
+	static bool swallow_release = false;
 	poll_typing();
 
 	bool classic = false;
@@ -327,16 +338,13 @@ bool mistry_ui(uint32_t &key, bool idle)
 
 	if (screen == SCREEN_NONE && !classic)
 	{
-		static bool home_done = false;
-		if (is_menu() && !home_done && idle)
+		if (is_menu() && home_wanted && idle)
 		{
-			home_done = true;
+			home_wanted = false;
 			if (!access(SERVICE, X_OK)) open_screen(SCREEN_HOME);
 			return screen != SCREEN_NONE;
 		}
 
-		// Releasing the key that closed the classic menu must not open this one.
-		static bool swallow_release = false;
 		if (key == KEY_F12) swallow_release = !idle;
 		if (key != (KEY_F12 | UPSTROKE)) return false;
 		if (swallow_release) { swallow_release = false; return false; }
@@ -368,6 +376,8 @@ bool mistry_ui(uint32_t &key, bool idle)
 				redraw = false;
 				request_screen();
 			}
+			if (key == KEY_F12) swallow_release = false;
+			if (key == (KEY_F12 | UPSTROKE) && swallow_release) { swallow_release = false; key = 0; }
 			send_key(key);
 			return true;
 		}
@@ -391,9 +401,9 @@ void mistry_cmd(const char *cmd)
 	{
 		FILE *f = fopen("/tmp/mistry_state", "w");
 		if (!f) return;
-		fprintf(f, "main=%s opening=%d osd=%d fb=%d fpga_fb=%d keys=%d size=%dx%d last_ms=%.1f max_ms=%.1f\n",
+		fprintf(f, "main=%s opening=%d osd=%d fb=%d fpga_fb=%d keys=%d outputs=%d size=%dx%d last_ms=%.1f max_ms=%.1f\n",
 			screen == SCREEN_HOME ? "home" : screen == SCREEN_PAUSE ? "pause" : "none", opening, osd_shown,
-			mistry_fb_active(), (int)current_video_info.fb_en, user_io_osd_is_visible(), sent_w, sent_h, last_ms, max_ms);
+			mistry_fb_active(), (int)current_video_info.fb_en, user_io_osd_is_visible(), OsdTarget() == OSD_ALL ? 2 : 1, sent_w, sent_h, last_ms, max_ms);
 		fclose(f);
 		max_ms = 0;
 	}
