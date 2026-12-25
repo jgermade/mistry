@@ -1,0 +1,3 @@
+[target.armv7-unknown-linux-gnueabihf]
+linker = "../scripts/toolchain/mister-rust-linker"
+rustflags = ["-C", "target-cpu=cortex-a9", "-C", "target-feature=+neon"]

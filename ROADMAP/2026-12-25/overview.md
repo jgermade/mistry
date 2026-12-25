@@ -36,7 +36,7 @@ rom-manager's "organize" operation renames ROMs, so it is excluded (rule 2).
 | Web ROM manager | jq79 + TypeScript | rom-manager in a "MiSTer mode"; only prebuilt files are shipped |
 
 - The service is a separate process: if it dies, the main program returns to the classic menu.
-  The delay added by talking to it still has to be measured.
+  Measured at 720p: 2 ms per move in the pause menu, 6 ms in the cover grid, 88 ms to open.
 - anygamepad provides gamepad identification, the mapping wizard and the tester. The result is
   saved as a stock map in `config/inputs`. It never sits between the gamepad and a running game.
 
@@ -58,8 +58,8 @@ gantt
     title Mistry milestones (order only)
     dateFormat YYYY-MM-DD
     section Screen
-    M1 Pause prototype            :active, m1, 2026-12-25, 7d
-    M2 Home prototype             :m2, after m1, 7d
+    M1 Pause prototype            :done, m1, 2026-12-25, 7d
+    M2 Home prototype             :active, m2, after m1, 7d
     M5 Settings                   :m5, after m4, 7d
     section Library
     M3 Catalogue service          :m3, after m2, 7d
@@ -72,13 +72,14 @@ gantt
 
 ## Prior art
 
-Console Mode (Retro Remake) and Zaparoo Frontend already offer cover-based launchers. Reviews do
-not mention a custom pause menu, web ROM management or sync in Console Mode. Review both projects'
-code and licences before building Home.
+Console Mode (Retro Remake) and Zaparoo Frontend already offer cover-based launchers. Zaparoo
+Frontend's licence is noncommercial and Console Mode's source is partial, so neither is a base for
+Mistry. Details in RECORD `2026-12-25.rust-service-and-anygamepad`.
 
 ## Risks
 
+- Console Mode, Zaparoo and RetroAchievements also use a patched main program: only one can run per core.
 - Home must fall back to the stock menu if Mistry fails to start.
 - The patched main program must follow upstream releases.
 - Analog/CRT output may not show the framebuffer; the OSD menu is the fallback.
-- Redraw cost at 1080p: about 60 ms per cursor move already at 720p.
+- Redraw cost at 1080p has not been measured.

@@ -1,0 +1,18 @@
+[package]
+name = "mistry"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Mistry service: screens, game library and MiSTer glue"
+publish = false
+
+[dependencies]
+font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
+libc = "0.2"
+png = "0.17"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

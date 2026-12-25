@@ -21,7 +21,7 @@ index 0965a6a..a90ed07 100644
  					else if (!strncmp(cmd, "load_core ", 10))
  					{
 diff --git a/menu.cpp b/menu.cpp
-index c7efa57..f7f70ea 100644
+index c7efa57..b278ddd 100644
 --- a/menu.cpp
 +++ b/menu.cpp
 @@ -69,6 +69,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
@@ -36,7 +36,7 @@ index c7efa57..f7f70ea 100644
  	}
  	int map_hold_action = poll_map_hold_action();
  	if (map_hold_action) c = 0;
-+	if (mistry_pause_ui(c, (menustate == MENU_NONE2 || menustate == MENU_INFO) && mgl->done)) return;
++	if (mistry_ui(c, (menustate == MENU_NONE2 || menustate == MENU_INFO) && mgl->done)) return;
  
  	// decode and set events
  	menu = false;
@@ -95,18 +95,17 @@ index d1e1552..f74181a 100644
  {
  	static char ss_name[1024] = {};
 diff --git a/video.cpp b/video.cpp
-index 4ab0228..5e6fad3 100644
+index 4ab0228..063184c 100644
 --- a/video.cpp
 +++ b/video.cpp
-@@ -3738,6 +3738,18 @@ int video_fb_state()
+@@ -3738,6 +3738,17 @@ int video_fb_state()
  }
  
  
-+uint32_t *mistry_fb_page(int page, int *width, int *height)
++void mistry_fb_size(int *width, int *height)
 +{
 +	*width = fb_width;
 +	*height = fb_height;
-+	return fb_base ? (uint32_t*)fb_base + (FB_SIZE * page) : 0;
 +}
 +
 +int mistry_fb_active()
