@@ -6,6 +6,7 @@ pub mod pause;
 pub mod rows;
 pub mod search;
 pub mod themes;
+pub mod versions;
 pub mod web;
 
 use crate::canvas::Rect;

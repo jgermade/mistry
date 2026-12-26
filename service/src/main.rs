@@ -11,6 +11,7 @@ mod library;
 mod link;
 mod remote;
 mod scene;
+mod shelf;
 mod slide;
 mod states;
 mod views;
@@ -30,7 +31,8 @@ use std::{env, fs, io, process, thread};
 use app::{App, CoverId, Effect, Input, Key, Source, Web};
 use canvas::{Image, Rect};
 use device::Device;
-use library::{Game, System};
+use library::System;
+use shelf::Title;
 use slide::Slide;
 use views::library::Grid;
 
@@ -92,7 +94,7 @@ enum Event {
     Message(String),
     Gone,
     Cover(CoverId, Option<Image>),
-    Games(&'static System, Vec<Game>),
+    Games(&'static System, Vec<Title>),
 }
 
 struct Workers {
@@ -171,7 +173,7 @@ fn librarian(events: Sender<Event>) -> Sender<&'static System> {
     thread::spawn(move || {
         device::give_way();
         for system in queue {
-            if events.send(Event::Games(system, library::scan(Path::new(ROOT), system))).is_err() {
+            if events.send(Event::Games(system, shelf::read(Path::new(ROOT), system))).is_err() {
                 return;
             }
         }
@@ -481,7 +483,7 @@ fn preview(root: &str, size: &str, out: &str, screen: &str, keys: &[&str]) -> io
                     effects.extend(app.handle(Input::Web(if change == Some(true) { on } else { Web::Off })));
                 }
                 Effect::Scan(system) => {
-                    effects.extend(app.handle(Input::Games(system, library::scan(Path::new(root), system))));
+                    effects.extend(app.handle(Input::Games(system, shelf::read(Path::new(root), system))));
                 }
                 Effect::Osd(image) => osd = Some(image),
                 Effect::Screen(_) | Effect::Slide(_) => osd = None,

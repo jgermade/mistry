@@ -53,6 +53,8 @@ pub struct Library<'a> {
     pub games: &'a [Game],
     pub selected: usize,
     pub favourites: &'a [Game],
+    /// How many versions the selected one has.
+    pub versions: usize,
     /// The games are of several systems.
     pub mixed: bool,
     /// Shown when there are no games.
@@ -159,9 +161,13 @@ pub fn nodes(v: &Library, w: i32, h: i32, cover: impl Fn(&Game) -> Option<Arc<Im
         }
     }
 
-    let name = v.games.get(v.selected).map_or(v.empty, |g| g.title.as_str());
+    let name = match v.games.get(v.selected) {
+        Some(game) if v.versions > 1 => format!("{}  \u{b7}  {} versions", game.short_title(), v.versions),
+        Some(game) => game.title.clone(),
+        None => v.empty.to_string(),
+    };
     let y = h - m.pad - small.line - m.pad / 2 - base.line;
-    out.push(Node::centred(w / 2, y, m.base, WHITE, base.fit(name, w - 2 * margin)));
+    out.push(Node::centred(w / 2, y, m.base, WHITE, base.fit(&name, w - 2 * margin)));
     let menu = ("MENU", if v.home { "classic menu" } else { "continue" });
     if v.on_tabs {
         hints(&mut out, w, h, &[("A", "games"), ("LEFT / RIGHT", "system"), menu]);

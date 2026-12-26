@@ -210,7 +210,10 @@ def pause():
         select_item(kb, 'Change game')
         kb.tap(ENTER, wait=0.8)
         kb.hold(RIGHT, 1.2)
-        kb.tap(ENTER, wait=11)
+        kb.tap(ENTER, wait=0.5)
+        if 'version=' in dump('versions'):
+            kb.tap(ENTER)
+        time.sleep(11)
         check('launches another game', core() + ' ' + state(), 'SNES', 'main=none')
         dump('launched')
     finally:

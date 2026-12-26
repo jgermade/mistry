@@ -178,7 +178,8 @@ impl Game {
 
     /// The title without region and revision tags.
     pub fn short_title(&self) -> &str {
-        let end = self.title.find(" (").filter(|&i| i > 0).unwrap_or(self.title.len());
+        let tags = [" (", " ["].iter().filter_map(|open| self.title.find(open)).filter(|&i| i > 0);
+        let end = tags.min().unwrap_or(self.title.len());
         &self.title[..end]
     }
 
@@ -463,15 +464,16 @@ impl Covers {
     }
 }
 
-/// The picture of a game: one put in `mistry/covers/` by hand, or one that the web
+/// The picture of a game, of the first of its versions that has one: put in `mistry/covers/` by hand, or one that the web
 /// manager downloaded.
-pub fn cover(root: &Path, game: &Game) -> Option<PathBuf> {
-    let own = root.join("mistry/covers").join(game.system.id).join(format!("{}.png", game.title));
-    if own.exists() {
+pub fn cover(root: &Path, versions: &[Game]) -> Option<PathBuf> {
+    let system = versions.first()?.system;
+    let own = |game: &Game| root.join("mistry/covers").join(system.id).join(format!("{}.png", game.title));
+    if let Some(own) = versions.iter().map(own).find(|path| path.exists()) {
         return Some(own);
     }
-    let covers = Covers::open(root, game.system);
-    covers.find(game).map(|name| covers.folder.join(name))
+    let covers = Covers::open(root, system);
+    versions.iter().find_map(|game| covers.find(game)).map(|name| covers.folder.join(name))
 }
 
 /// Year, maker, genre and players. Any of them may be empty.
@@ -582,20 +584,20 @@ pub fn remember(root: &Path, game: &Game) -> std::io::Result<()> {
     List::Recent.write(root, &list)
 }
 
-/// Adds the game to the favourites or takes it out.
-pub fn toggle_favourite(root: &Path, game: &Game) -> std::io::Result<()> {
+/// Adds the first of these versions to the favourites, or takes out the ones that are there.
+pub fn toggle_favourite(root: &Path, versions: &[Game]) -> std::io::Result<()> {
     let mut list = List::Favourites.read(root);
     let before = list.len();
-    list.retain(|g| g != game);
+    list.retain(|g| !versions.contains(g));
     if list.len() == before {
-        list.push(game.clone());
+        list.extend(versions.first().cloned());
         list.sort_by_cached_key(|g| g.title.to_lowercase());
     }
     List::Favourites.write(root, &list)
 }
 
 /// Lower case letters and digits without accents, and single spaces.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars().flat_map(char::to_lowercase) {
         let ch = match ch {
@@ -632,33 +634,6 @@ pub fn group(title: &str) -> String {
     } else {
         name.to_string()
     }
-}
-
-/// Games whose title has every word of `query`; the ones that start with it go first.
-pub fn search<'a>(games: impl Iterator<Item = &'a Game>, query: &str) -> Vec<Game> {
-    let query = plain(query);
-    let words: Vec<&str> = query.split_whitespace().collect();
-    if words.is_empty() {
-        return Vec::new();
-    }
-    let mut found: Vec<(u8, String, &Game)> = games
-        .filter_map(|game| {
-            let title = plain(&game.title);
-            if !words.iter().all(|w| title.contains(w)) {
-                return None;
-            }
-            let rank = if title.starts_with(words[0]) {
-                0
-            } else if title.split(' ').any(|t| t.starts_with(words[0])) {
-                1
-            } else {
-                2
-            };
-            Some((rank, title, game))
-        })
-        .collect();
-    found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    found.into_iter().map(|f| f.2.clone()).collect()
 }
 
 #[cfg(test)]
@@ -729,6 +704,8 @@ pub(crate) mod tests {
         let games = scan(&root, snes);
         assert_eq!(titles(&games), ["Contra", "F-Zero (USA)", "Goof Troop (Europe)", "Umihara Kawase", "Zelda"]);
         assert_eq!(games[1].short_title(), "F-Zero");
+        let old = Game { system: snes, title: "Zelda [E] (hack)".into(), path: String::new() };
+        assert_eq!(old.short_title(), "Zelda");
         let crcs: Vec<_> = catalogue(&root, snes).into_iter().map(|(_, sums)| sums.map(|s| s.crc)).collect();
         assert_eq!(crcs, [Some(1), None, Some(0), None, Some(0)]);
         assert_eq!(games[0].path, "Pack.zip/b/Contra.smc");
@@ -748,9 +725,9 @@ pub(crate) mod tests {
             remember(&root, game).unwrap();
         }
         assert_eq!(List::Recent.read_present(&root), [games[2].clone(), games[1].clone()]);
-        toggle_favourite(&root, &games[3]).unwrap();
-        toggle_favourite(&root, &games[1]).unwrap();
-        toggle_favourite(&root, &games[3]).unwrap();
+        toggle_favourite(&root, &games[3..4]).unwrap();
+        toggle_favourite(&root, &games[1..2]).unwrap();
+        toggle_favourite(&root, &games[3..4]).unwrap();
         assert_eq!(List::Favourites.read(&root), [games[1].clone()]);
         fs::remove_file(dir.join("F-Zero (USA).sfc")).unwrap();
         assert_eq!(List::Recent.read_present(&root), [games[2].clone()]);
@@ -769,7 +746,7 @@ pub(crate) mod tests {
         fs::write(folder.join("covers.tsv"), "ff3.sfc\tFinal Fantasy III.US.case.png\ngone.sfc\tGone.png\n").unwrap();
         let find = |title: &str, path: &str| {
             let game = Game { system: &SYSTEMS[1], title: title.into(), path: path.into() };
-            cover(&root, &game).map(|p| p.file_name().unwrap().to_str().unwrap().to_string())
+            cover(&root, &[game]).map(|p| p.file_name().unwrap().to_str().unwrap().to_string())
         };
         assert_eq!(find("F-Zero (USA)", "a.sfc").unwrap(), "F-Zero.US.case.png");
         assert_eq!(find("F-Zero (Japan)", "a.sfc").unwrap(), "F-Zero.EU.case.png");
@@ -818,17 +795,5 @@ pub(crate) mod tests {
         let launcher = first("_Arcade").launcher(&root, &root.join("x.mgl")).unwrap();
         assert_eq!(launcher, root.join("_Arcade/1942 (Revision B).mra"));
         fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn search_ignores_case_accents_and_order() {
-        let snes = &SYSTEMS[1];
-        let game = |title: &str| Game { system: snes, title: title.into(), path: String::new() };
-        let all = ["Super Mario Kart", "Mario Paint", "Pokémon Stadium", "Dr. Mario", "Kirby's Fun Pak"].map(game);
-        assert_eq!(titles(&search(all.iter(), "MARIO")), ["Mario Paint", "Dr. Mario", "Super Mario Kart"]);
-        assert_eq!(titles(&search(all.iter(), "kart mar")), ["Super Mario Kart"]);
-        assert_eq!(titles(&search(all.iter(), "pokemon")), ["Pokémon Stadium"]);
-        assert_eq!(titles(&search(all.iter(), "kirbys")), ["Kirby's Fun Pak"]);
-        assert!(search(all.iter(), " ").is_empty());
     }
 }

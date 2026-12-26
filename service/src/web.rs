@@ -16,10 +16,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::arrange::{self, Progress};
-use crate::library::{self, Covers, Encyclopedia, Game, System, SYSTEMS};
+use crate::library::{self, Covers, Encyclopedia, System, SYSTEMS};
 use crate::remote::{Address, Remote};
+use crate::shelf::same_games;
 use crate::watch::{News, Watch};
-use crate::zip::{self, Sums, Zip};
+use crate::zip::{self, Zip};
 
 pub const PORT: u16 = 8779;
 const CONNECTIONS: usize = 24;
@@ -716,30 +717,6 @@ fn unless_known(text: String, headers: &HashMap<String, String>) -> Reply {
     reply.with("Cache-Control", "private, no-cache").with("ETag", tag)
 }
 
-/// The group of each game: by its title, and with the ones whose copy has another title, as the
-/// files a zip was made of may have.
-fn same_games(games: &[(Game, Option<Sums>)]) -> Vec<String> {
-    let groups: Vec<String> = games.iter().map(|(game, _)| library::group(&game.title)).collect();
-    // Each name leads to another one of the same games, until one that leads to none.
-    let mut leads: HashMap<&str, &str> = HashMap::new();
-    fn last<'a>(leads: &HashMap<&'a str, &'a str>, mut name: &'a str) -> &'a str {
-        while let Some(next) = leads.get(name) {
-            name = next;
-        }
-        name
-    }
-    let mut seen: HashMap<u32, &str> = HashMap::new();
-    for ((_, sums), group) in games.iter().zip(&groups) {
-        let Some(sums) = sums else { continue };
-        let other = seen.entry(sums.bare.unwrap_or(sums.crc)).or_insert(group);
-        let (one, other) = (last(&leads, group), last(&leads, other));
-        if one != other {
-            leads.insert(one, other);
-        }
-    }
-    groups.iter().map(|group| last(&leads, group).to_string()).collect()
-}
-
 /// A cover as the page asks for it.
 fn cover_path(system: &System, name: &str) -> String {
     quoted(&format!(".meta/{}/{name}", system.id))
@@ -1016,17 +993,6 @@ mod tests {
         assert_eq!(client.change("DELETE", "/api/file?path=.", b""), 400);
         assert_eq!(client.change("DELETE", "/api/file?path=", b""), 403);
         fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn copies_with_another_title_are_the_same_game() {
-        let game = |title: &str, crc: u32| {
-            let game = Game { system: &SYSTEMS[0], title: title.into(), path: String::new() };
-            (game, (crc > 0).then_some(Sums { crc, bare: None }))
-        };
-        let games = [("Bonk (USA)", 1), ("Bonk", 2), ("Bonk 1", 1), ("PC Genjin", 3), ("Kyukyoku", 2), ("Other", 0)];
-        let groups = same_games(&games.map(|(title, crc)| game(title, crc)));
-        assert_eq!(groups, ["bonk", "bonk", "bonk", "pc genjin", "bonk", "other"]);
     }
 
     #[test]

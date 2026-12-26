@@ -9,11 +9,13 @@ use std::sync::Arc;
 use crate::canvas::{Image, Rect};
 use crate::library::{self, Encyclopedia, Game, List, System, SYSTEMS};
 use crate::scene::{Compositor, Node};
+use crate::shelf::{self, Title};
 use crate::states::{self, Slot, SLOTS};
 use crate::views::library::{Grid, Library};
 use crate::views::pause::{self, Osd, Pause, Row, SlotView};
 use crate::views::rows::{self, Layout, RowView, Rows, Strip};
 use crate::views::search::{self, Search};
+use crate::views::versions;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
@@ -48,7 +50,7 @@ pub enum Input {
     },
     Key(Key),
     Cover(CoverId, Option<Image>),
-    Games(&'static System, Vec<Game>),
+    Games(&'static System, Vec<Title>),
     Web(Web),
     /// The main program closed the screen on its own.
     Closed,
@@ -88,15 +90,15 @@ pub enum Effect {
 #[derive(Debug, PartialEq)]
 pub enum Source {
     File(PathBuf),
-    /// Wherever its cover is.
-    Game(Game),
+    /// Wherever the cover is of one of these versions of a game.
+    Game(Vec<Game>),
 }
 
 impl Source {
     pub fn path(self, root: &std::path::Path) -> Option<PathBuf> {
         match self {
             Source::File(path) => Some(path),
-            Source::Game(game) => library::cover(root, &game),
+            Source::Game(versions) => library::cover(root, &versions),
         }
     }
 }
@@ -226,7 +228,9 @@ pub struct App {
     tab: usize,
     focus: Focus,
     /// What was read from the SD card, by system.
-    shelves: HashMap<&'static str, Vec<Game>>,
+    shelves: HashMap<&'static str, Vec<Title>>,
+    /// The main version of each, in the same order.
+    mains: HashMap<&'static str, Vec<Game>>,
     /// Systems asked for since the library was opened.
     asked: Vec<&'static str>,
     favourites: Vec<Game>,
@@ -238,6 +242,8 @@ pub struct App {
     encyclopedia: Encyclopedia,
     games: Vec<Game>,
     game: usize,
+    /// Which version is marked, while they are being chosen from.
+    version: Option<usize>,
     query: String,
     letter: usize,
     web: Web,
@@ -276,6 +282,7 @@ impl App {
             tab: 0,
             focus: Focus::Games,
             shelves: HashMap::new(),
+            mains: HashMap::new(),
             asked: Vec::new(),
             favourites: Vec::new(),
             recents: Vec::new(),
@@ -284,6 +291,7 @@ impl App {
             encyclopedia: Default::default(),
             games: Vec::new(),
             game: 0,
+            version: None,
             query: String::new(),
             letter: 0,
             web: Web::Off,
@@ -299,7 +307,7 @@ impl App {
     /// One line for the device tests.
     pub fn describe(&self) -> String {
         format!(
-            "view={:?} theme={:?} style={} item={} slot={}{} tab={} focus={:?} query={} games={} game={} screen={}",
+            "view={:?} theme={:?} style={} item={} slot={}{} tab={} focus={:?}{} query={} games={} game={} screen={}",
             self.view,
             self.theme,
             if self.style == Style::Osd { "osd" } else { "full" },
@@ -308,6 +316,7 @@ impl App {
             if self.asking { "?" } else { "" },
             self.tabs.get(self.tab).map_or("", |t| t.name()),
             self.focus,
+            self.version.map_or(String::new(), |n| format!(" version={}", n + 1)),
             self.query,
             self.games.len(),
             self.games.get(self.game).map_or("", |g| g.title.as_str()),
@@ -361,6 +370,7 @@ impl App {
                 }
             }
             Input::Games(system, games) => {
+                self.mains.insert(system.id, games.iter().map(|title| title.main().clone()).collect());
                 if self.shelves.insert(system.id, games).as_ref() == self.shelves.get(system.id) {
                     return Vec::new();
                 }
@@ -471,6 +481,7 @@ impl App {
 
     fn open_library(&mut self) -> Vec<Effect> {
         self.view = View::Library;
+        self.version = None;
         self.asked.clear();
         self.favourites = List::Favourites.read_present(&self.root);
         self.tabs.clear();
@@ -528,12 +539,17 @@ impl App {
     fn fill(&mut self) {
         let selected = self.games.get(self.game).map(|g| (g.system, g.path.clone()));
         self.games = match self.tabs[self.tab] {
-            Tab::Search => library::search(self.shelves.values().flatten(), &self.query),
+            Tab::Search => shelf::search(self.shelves.values().flatten(), &self.query),
             tab => self.shelf(tab).to_vec(),
         };
         let place = match selected {
             Some((s, p)) => self.games.iter().position(|g| g.system == s && g.path == p),
-            None => self.games.iter().position(|g| g.title == self.title),
+            // The game that is running, which may not be the main version.
+            None => match self.tabs[self.tab] {
+                Tab::System(s) => (self.shelves.get(s.id).into_iter().flatten())
+                    .position(|title| title.all().any(|g| g.title == self.title)),
+                _ => self.games.iter().position(|g| g.title == self.title),
+            },
         };
         self.game = place.unwrap_or(self.game.min(self.games.len().saturating_sub(1)));
     }
@@ -543,7 +559,7 @@ impl App {
         match tab {
             Tab::Recent => &self.recents,
             Tab::Favourites => &self.favourites,
-            Tab::System(system) => self.shelves.get(system.id).map_or(&[], |games| games),
+            Tab::System(system) => self.mains.get(system.id).map_or(&[], |games| games),
             Tab::Search | Tab::Web | Tab::Theme => &[],
         }
     }
@@ -563,6 +579,12 @@ impl App {
             effects[0] = Effect::Slide(down * Layout::new(self.size.0, self.size.1).step());
         }
         effects
+    }
+
+    /// The favourites, and the games they are a version of.
+    fn starred(&self) -> Vec<Game> {
+        let mains = self.favourites.iter().filter_map(|game| self.title_of(game)).map(|title| title.main());
+        self.favourites.iter().chain(mains).cloned().collect()
     }
 
     /// Still being read from the SD card, with nothing to show yet.
@@ -632,8 +654,41 @@ impl App {
         self.show()
     }
 
+    /// The title that a game is a version of. None while its system is not read.
+    fn title_of(&self, game: &Game) -> Option<&Title> {
+        self.shelves.get(game.system.id)?.iter().find(|title| title.has(game))
+    }
+
+    /// The versions of the game under the cursor and which one to offer: the last one played,
+    /// or the main one. What is in the list of recent games is a version already.
+    fn versions(&self) -> (&[Game], usize) {
+        let Some(game) = self.games.get(self.game) else { return (&[], 0) };
+        let title = if self.tabs[self.tab] == Tab::Recent { None } else { self.title_of(game) };
+        let Some(title) = title else { return (std::slice::from_ref(game), 0) };
+        let place = |played: &Game| title.versions.iter().position(|v| v == played);
+        (&title.versions, self.recents.iter().find_map(place).unwrap_or(0))
+    }
+
+    fn version_key(&mut self, version: usize, key: Key) -> Vec<Effect> {
+        let count = self.versions().0.len();
+        self.version = match key {
+            Key::Up => Some((version + count - 1) % count.max(1)),
+            Key::Down => Some((version + 1) % count.max(1)),
+            Key::Back => None,
+            Key::Select => return self.launch(),
+            _ => return Vec::new(),
+        };
+        self.show()
+    }
+
+    /// Starts the game, or asks which of its versions.
     fn launch(&mut self) -> Vec<Effect> {
-        let Some(game) = self.games.get(self.game).cloned() else { return Vec::new() };
+        let (versions, offered) = self.versions();
+        if self.version.is_none() && versions.len() > 1 {
+            self.version = Some(offered);
+            return self.show();
+        }
+        let Some(game) = versions.get(self.version.unwrap_or(0)).cloned() else { return Vec::new() };
         let path = match game.launcher(&self.root, &std::env::temp_dir().join("mistry.mgl")) {
             Ok(path) => path,
             Err(e) => {
@@ -651,7 +706,8 @@ impl App {
         let Some(game) = self.games.get(self.game).filter(|_| matches!(self.focus, Focus::Games | Focus::Rows)) else {
             return;
         };
-        if let Err(e) = library::toggle_favourite(&self.root, game) {
+        let versions = self.title_of(game).map_or(vec![game.clone()], |title| title.all().cloned().collect());
+        if let Err(e) = library::toggle_favourite(&self.root, &versions) {
             eprintln!("cannot save the favourites: {e}");
         }
         self.favourites = List::Favourites.read_present(&self.root);
@@ -668,6 +724,9 @@ impl App {
     }
 
     fn library_key(&mut self, key: Key) -> Vec<Effect> {
+        if let Some(version) = self.version.filter(|_| key != Key::Menu) {
+            return self.version_key(version, key);
+        }
         if self.focus == Focus::Rows && !matches!(key, Key::Menu | Key::Back) {
             return self.rows_key(key);
         }
@@ -778,7 +837,7 @@ impl App {
     fn show(&mut self) -> Vec<Effect> {
         let (w, h) = self.size;
         let mut effects = Vec::new();
-        let nodes = if self.view == View::Library && self.focus == Focus::Rows {
+        let mut nodes = if self.view == View::Library && self.focus == Focus::Rows {
             self.rows_nodes(&mut effects)
         } else if self.view == View::Pause {
             match self.pause_nodes(&mut effects) {
@@ -800,6 +859,7 @@ impl App {
             let rows = self.theme == Theme::Rows;
             let tabs = if rows { &self.tabs[self.tab..=self.tab] } else { &self.tabs[..] };
             let tabs: Vec<&str> = tabs.iter().map(|t| t.name()).collect();
+            let starred = self.starred();
             let view = Library {
                 heading: if self.home { "Mistry" } else { "Change game" },
                 tabs: &tabs,
@@ -807,7 +867,8 @@ impl App {
                 on_tabs: self.focus == Focus::Tabs,
                 games: &self.games,
                 selected: self.game,
-                favourites: &self.favourites,
+                favourites: &starred,
+                versions: self.versions().0.len(),
                 mixed: !matches!(tab, Tab::System(_)),
                 empty: self.empty_note(tab),
                 home: self.home,
@@ -823,6 +884,10 @@ impl App {
                 crate::views::library::nodes(&view, w, h, |g| self.covers.get(&cover_id(g)).cloned().flatten())
             }
         };
+
+        if let (View::Library, Some(version), Some(game)) = (self.view, self.version, self.games.get(self.game)) {
+            nodes.extend(versions::nodes(game.short_title(), self.versions().0, version, w, h));
+        }
 
         let frame = &self.frame;
         let compositor = self.compositor.get_or_insert_with(|| Compositor::new(backdrop(frame.as_ref(), w, h)));
@@ -862,7 +927,14 @@ impl App {
         self.want_covers(visible, |system| layout.cover(Some(system)), effects);
         let states = self.saved_states(layout.state_size(w, h), effects);
         let game = self.games.get(self.game).filter(|_| row < tools);
-        let facts = game.map(|game| self.encyclopedia.facts(&self.root, game));
+        let versions: Vec<Game> = match game.map(|game| (game, self.title_of(game))) {
+            Some((_, Some(title))) => title.all().cloned().collect(),
+            Some((game, None)) => vec![game.clone()],
+            None => Vec::new(),
+        };
+        let mut facts = versions.iter().map(|game| self.encyclopedia.facts(&self.root, game));
+        let facts = facts.find(|facts| facts.iter().any(|fact| !fact.is_empty()));
+        let count = if row < tools { self.versions().0.len() } else { 0 };
 
         let address = match &self.web {
             Web::On { address: Some(address), .. } => format!("On, at {address}"),
@@ -880,13 +952,15 @@ impl App {
             chosen: chosen[i],
             system: self.tabs[i].system(),
         };
+        let starred = self.starred();
         let rows = Rows {
             before: row.checked_sub(1).map(view),
             row: view(row),
             below: (row + 1..=last).map(view).collect(),
             states,
             facts: facts.unwrap_or_default(),
-            favourites: &self.favourites,
+            versions: count,
+            favourites: &starred,
             home: self.home,
         };
         rows::nodes(&rows, w, h, |g| self.covers.get(&cover_id(g)).cloned().flatten())
@@ -894,10 +968,11 @@ impl App {
 
     /// The used save states of the chosen game. Asks for the pictures that were never asked for.
     fn saved_states(&mut self, (w, h): (i32, i32), effects: &mut Vec<Effect>) -> Vec<rows::State> {
-        let Some(game) = self.games.get(self.game) else { return Vec::new() };
+        let (versions, offered) = self.versions();
+        let Some(game) = versions.get(offered).cloned() else { return Vec::new() };
         let name = game.state_name();
-        if self.saved.as_ref().is_none_or(|(known, _)| known != game) {
-            self.saved = Some((game.clone(), states::slots(&self.root, &name)));
+        if self.saved.as_ref().is_none_or(|(known, _)| *known != game) {
+            self.saved = Some((game, states::slots(&self.root, &name)));
         }
         let mut out = Vec::new();
         for (i, slot) in self.saved.iter().flat_map(|(_, slots)| slots).enumerate().filter(|(_, s)| s.used) {
@@ -925,7 +1000,8 @@ impl App {
             if !self.covers.contains_key(&id) {
                 self.covers.insert(id.clone(), None);
                 let (w, h) = size(game.system);
-                effects.push(Effect::LoadCover { id, source: Source::Game(game), w, h });
+                let versions = self.title_of(&game).map(|title| title.all().cloned().collect());
+                effects.push(Effect::LoadCover { id, source: Source::Game(versions.unwrap_or(vec![game])), w, h });
             }
         }
     }
@@ -977,7 +1053,7 @@ mod tests {
             let mut effects = self.app.handle(input);
             while let Some(i) = effects.iter().position(|e| matches!(e, Effect::Scan(_))) {
                 let Effect::Scan(system) = effects.remove(i) else { unreachable!() };
-                effects.extend(self.app.handle(Input::Games(system, library::scan(&self.root, system))));
+                effects.extend(self.app.handle(Input::Games(system, shelf::read(&self.root, system))));
             }
             effects
         }
@@ -1206,6 +1282,53 @@ mod tests {
         d.keys(&[Key::Down; 9]);
         d.has("tab=Search");
         assert!(matches!(d.keys(&[Key::Right])[0], Effect::Screen(_)));
+    }
+
+    #[test]
+    fn versions_are_one_game_and_can_be_chosen() {
+        let mut d = Device::new("versions");
+        for name in ["Zelda (USA)", "Zelda (Europe)", "Zelda (Japan)"] {
+            fs::write(d.root.join(format!("games/SNES/{name}.sfc")), b"x").unwrap();
+        }
+        d.handle(Input::Home { w: 1280, h: 720 });
+        d.keys(&[Key::Down, Key::Down, Key::Down, Key::Right, Key::Right]);
+        d.has("games=13 game=Zelda (Europe)");
+        assert!(matches!(d.keys(&[Key::Select])[..], [Effect::Screen(_)]));
+        d.has("focus=Games version=1");
+        d.keys(&[Key::Up, Key::Back]);
+        d.has("focus=Games query= games=13 game=Zelda (Europe)");
+        d.keys(&[Key::Select, Key::Down]);
+        d.has("version=2");
+        assert!(matches!(d.keys(&[Key::Select])[..], [Effect::Load(_)]));
+        assert_eq!(List::Recent.read(&d.root)[0].title, "Zelda (USA)");
+
+        // Next time that is the one offered, and from the recent games it starts at once.
+        d.handle(Input::Home { w: 1280, h: 720 });
+        d.has("tab=Recent focus=Games query= games=1 game=Zelda (USA)");
+        assert!(matches!(d.keys(&[Key::Select])[..], [Effect::Load(_)]));
+        d.handle(Input::Home { w: 1280, h: 720 });
+        d.keys(&[Key::Next]);
+        d.keys(&[Key::Down, Key::Down, Key::Down, Key::Right, Key::Right]);
+        d.keys(&[Key::Mark, Key::Select]);
+        d.has("version=2 query= games=13 game=Zelda (Europe)");
+        assert_eq!(d.keys(&[Key::Menu]), [Effect::Classic]);
+        // One mark for all of them, whichever it was put on.
+        assert_eq!(List::Favourites.read(&d.root)[0].title, "Zelda (Europe)");
+        fs::write(d.root.join("mistry/favourites"), "SNES\tZelda (Japan)\tZelda (Japan).sfc\n").unwrap();
+        d.handle(Input::Home { w: 1280, h: 720 });
+        d.keys(&[Key::Next, Key::Next]);
+        d.keys(&[Key::Down, Key::Down, Key::Down, Key::Right, Key::Right]);
+        d.has("tab=SNES");
+        assert!(d.app.starred().iter().any(|g| g.title == "Zelda (Europe)"));
+        d.keys(&[Key::Mark]);
+        assert!(List::Favourites.read(&d.root).is_empty());
+
+        // A game in progress is found by the title of any version.
+        let states = String::new();
+        let title = "Zelda (Japan)".into();
+        d.handle(Input::Pause { core: "SNES".into(), title, w: 1280, h: 720, states, frame: None });
+        d.keys(&[Key::Down, Key::Select]);
+        d.has("game=Zelda (Europe)");
     }
 
     #[test]

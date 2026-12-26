@@ -112,6 +112,8 @@ pub struct Rows<'a> {
     pub states: Vec<State>,
     /// About the chosen game.
     pub facts: Facts,
+    /// How many versions of it there are.
+    pub versions: usize,
     pub favourites: &'a [Game],
     pub home: bool,
 }
@@ -247,7 +249,12 @@ fn details(out: &mut Vec<Node>, v: &Rows, l: &Layout, w: i32, h: i32) {
                     y += title.line;
                 }
                 let mut about = vec![game.system.name];
-                about.extend(tags(&game.title));
+                let versions = format!("{} versions", v.versions);
+                if v.versions > 1 {
+                    about.push(&versions);
+                } else {
+                    about.extend(tags(&game.title));
+                }
                 let line = small.fit(&about.join("  \u{b7}  "), space);
                 y += m.pad / 4;
                 out.push(Node::text(l.margin, y, m.small, SOFT, line));
