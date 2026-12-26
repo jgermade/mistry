@@ -19,6 +19,7 @@ void mistry_cmd(const char *cmd);
 // Implemented inside the upstream files by main/mistry.patch.
 void mistry_fb_size(int *width, int *height);
 int  mistry_fb_active();
+void mistry_fb_line(int line);                  // which line of the pages 1 and 2 is the top of the screen
 bool mistry_fb_taken();                         // the classic background hid the picture since the last call
 const char *mistry_state_name();                // under savestates/, no slot; empty without save states
 void mistry_osd_blit(const uint8_t *rows);      // 16 rows of 256 column bytes

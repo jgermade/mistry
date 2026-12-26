@@ -10,6 +10,7 @@
 #include <sched.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -51,6 +52,7 @@ static bool home_wanted = true;     // open Home as soon as the menu core is idl
 static bool home_left = false;      // the player went from Home to the classic menu
 static unsigned long deadline = 0;  // of the answer being waited for
 static int sent_w = 0, sent_h = 0;
+static int line = 0;                // of video memory at the top of the screen
 
 static int sock = -1;
 static bool spawned = false;
@@ -167,11 +169,18 @@ static bool hear(std::string &payload)
 
 // ------------------------------------------------------------------ the screen
 
+static void go_to_line(int to)
+{
+	line = to;
+	mistry_fb_line(line);
+}
+
 static void close_screen()
 {
 	screen = SCREEN_NONE;
 	opening = requested = osd_shown = false;
 	deadline = 0;
+	go_to_line(0);
 	if (mistry_fb_active()) video_fb_enable(0);
 	mistry_osd_pause(0);
 	OsdClear();
@@ -196,6 +205,7 @@ static void request_screen()
 	sent_w = w;
 	sent_h = h;
 	mistry_fb_taken();
+	go_to_line(0); // where the service draws a screen that was asked for
 	key_sent = now_ms();
 	if (screen == SCREEN_HOME) requested = say("home\t%d\t%d", w, h);
 	else requested = say("pause\t%s\t%d\t%d\t%s\t%s", user_io_get_core_name(), w, h, mistry_state_name(),
@@ -255,6 +265,7 @@ static bool obey(const std::string &order)
 		osd_shown = false;
 		video_fb_enable(1, 1);
 	}
+	else if (!order.compare(0, 5, "line\t")) go_to_line(atoi(order.c_str() + 5));
 	else if (order.size() == 4 + 4096 && !order.compare(0, 4, "osd\t"))
 	{
 		opening = false;
@@ -391,6 +402,8 @@ bool mistry_ui(uint32_t &key, bool idle)
 		}
 	}
 
+	// Home was drawn over the classic background.
+	if (classic && is_menu()) video_menu_bg(-1);
 	// The menu core shows its classic menu by itself; in a game it has to be opened.
 	key = classic && !is_menu() ? (KEY_F12 | UPSTROKE) : 0;
 	return false;
@@ -409,9 +422,9 @@ void mistry_cmd(const char *cmd)
 	{
 		FILE *f = fopen("/tmp/mistry_state", "w");
 		if (!f) return;
-		fprintf(f, "main=%s opening=%d osd=%d fb=%d fpga_fb=%d keys=%d outputs=%d size=%dx%d last_ms=%.1f max_ms=%.1f\n",
+		fprintf(f, "main=%s opening=%d osd=%d fb=%d fpga_fb=%d keys=%d outputs=%d size=%dx%d line=%d last_ms=%.1f max_ms=%.1f\n",
 			screen == SCREEN_HOME ? "home" : screen == SCREEN_PAUSE ? "pause" : "none", opening, osd_shown,
-			mistry_fb_active(), (int)current_video_info.fb_en, user_io_osd_is_visible(), OsdTarget() == OSD_ALL ? 2 : 1, sent_w, sent_h, last_ms, max_ms);
+			mistry_fb_active(), (int)current_video_info.fb_en, user_io_osd_is_visible(), OsdTarget() == OSD_ALL ? 2 : 1, sent_w, sent_h, line, last_ms, max_ms);
 		fclose(f);
 		max_ms = 0;
 	}

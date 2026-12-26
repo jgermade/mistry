@@ -143,10 +143,27 @@ index d1e1552..79af31f 100644
  	}
  
 diff --git a/video.cpp b/video.cpp
-index 4ab0228..ffafdc3 100644
+index 4ab0228..7ec54f7 100644
 --- a/video.cpp
 +++ b/video.cpp
-@@ -3738,6 +3738,17 @@ int video_fb_state()
+@@ -3656,6 +3656,8 @@ static void fb_write_module_params()
+ 	});
+ }
+ 
++static int mistry_line = 0;
++
+ void video_fb_enable(int enable, int n)
+ {
+ 	PROFILE_FUNCTION();
+@@ -3675,6 +3677,7 @@ void video_fb_enable(int enable, int n)
+ 			{
+ 				uint32_t fb_addr = FB_ADDR + (FB_SIZE * 4 * n) + (n ? 0 : 4096);
+ 				fb_num = n;
++				if (n == 1) fb_addr += mistry_line * fb_width * 4;
+ 
+ 				int xoff = 0, yoff = 0;
+ 				if (video_is_direct())
+@@ -3738,6 +3741,32 @@ int video_fb_state()
  }
  
  
@@ -161,10 +178,25 @@ index 4ab0228..ffafdc3 100644
 +	return fb_enabled;
 +}
 +
++// The FPGA takes the new address between two frames.
++void mistry_fb_line(int line)
++{
++	mistry_line = line;
++	if (!fb_enabled || fb_num != 1 || !fb_base) return;
++	uint32_t fb_addr = FB_ADDR + (FB_SIZE * 4) + line * fb_width * 4;
++	if (spi_uio_cmd_cont(UIO_SET_FBUF))
++	{
++		spi_w((uint16_t)(FB_EN | FB_FMT_RxB | FB_FMT_8888));
++		spi_w((uint16_t)fb_addr);
++		spi_w(fb_addr >> 16);
++	}
++	DisableIO();
++}
++
  static void video_fb_config()
  {
  	PROFILE_FUNCTION();
-@@ -4074,6 +4085,16 @@ static Imlib_Image menubg = 0;
+@@ -4074,6 +4103,16 @@ static Imlib_Image menubg = 0;
  static int bg_has_picture = 0;
  extern uint8_t  _binary_logo_png_start[], _binary_logo_png_end[];
  
@@ -181,7 +213,15 @@ index 4ab0228..ffafdc3 100644
  void video_menu_bg(int n, int idle)
  {
  	static Imlib_Image bg1 = 0, bg2 = 0;
-@@ -4327,6 +4348,7 @@ void video_menu_bg(int n, int idle)
+@@ -4081,6 +4120,7 @@ void video_menu_bg(int n, int idle)
+ 
+ 	static int cached_idle = 0;
+ 	bg_has_picture = 0;
++	mistry_fb_line(0);
+ 
+ 	if (n < 0)
+ 	{
+@@ -4327,6 +4367,7 @@ void video_menu_bg(int n, int idle)
  	}
  
  	video_fb_enable(0);

@@ -9,10 +9,11 @@ use std::ptr;
 
 use crate::canvas::{Image, Rect};
 
-/// Page 1 of the framebuffer area in Main_MiSTer's video.cpp. Page 0 is the
-/// Linux console.
+/// Pages 1 and 2 of the framebuffer area in Main_MiSTer's video.cpp. Page 0 is the
+/// Linux console, and some cores use what comes after them.
 const PAGE_BYTES: usize = 1920 * 1080 * 4;
-const PAGE_1: usize = 0x2200_0000 + PAGE_BYTES;
+const PAGES: usize = 0x2200_0000 + PAGE_BYTES;
+const PAGES_BYTES: usize = 2 * PAGE_BYTES;
 /// Main_MiSTer's scaler.h.
 const SCALER: usize = 0x2000_0000;
 const SCALER_BYTES: usize = 2048 * 1024 * 3;
@@ -50,29 +51,52 @@ impl Drop for Mapping {
 }
 
 pub struct Device {
-    page: Mapping,
+    pages: Mapping,
     scaler: Mapping,
+    /// Tells when a frame starts.
+    console: Option<File>,
 }
 
 impl Device {
     pub fn open() -> io::Result<Device> {
         let memory = OpenOptions::new().read(true).write(true).custom_flags(libc::O_SYNC).open("/dev/mem")?;
         Ok(Device {
-            page: Mapping::new(&memory, PAGE_1, PAGE_BYTES)?,
+            pages: Mapping::new(&memory, PAGES, PAGES_BYTES)?,
             scaler: Mapping::new(&memory, SCALER, SCALER_BYTES)?,
+            console: File::open("/dev/fb0").ok(),
         })
     }
 
-    pub fn present(&self, canvas: &Image, damage: &[Rect]) {
-        if canvas.px.len() * 4 > self.page.len {
+    /// How many lines of this width there are.
+    pub fn lines(&self, w: i32) -> i32 {
+        (self.pages.len / 4) as i32 / w.max(1)
+    }
+
+    /// Waits for the start of the next frame.
+    pub fn wait_frame(&self) {
+        const FBIO_WAITFORVSYNC: u32 = 0x4004_4620;
+        let zero = 0u32;
+        // SAFETY: the request reads one u32.
+        let waited = self
+            .console
+            .as_ref()
+            .is_some_and(|c| unsafe { libc::ioctl(c.as_raw_fd(), FBIO_WAITFORVSYNC as _, &zero) } == 0);
+        if !waited {
+            std::thread::sleep(crate::slide::FRAME);
+        }
+    }
+
+    /// Copies parts of the canvas, whose first line goes to the line `top`.
+    pub fn present(&self, canvas: &Image, top: i32, damage: &[Rect]) {
+        if top < 0 || top + canvas.h > self.lines(canvas.w) {
             return;
         }
         for r in damage.iter().map(|r| r.intersect(&canvas.rect())).filter(|r| !r.is_empty()) {
             for y in r.y..r.y + r.h {
                 let row = canvas.row(y, r.x, r.w);
-                let offset = (y * canvas.w + r.x) as usize * 4;
-                // SAFETY: the row ends inside the canvas, which fits in the page.
-                unsafe { copy_out(row, self.page.at.add(offset).cast()) };
+                let offset = ((top + y) * canvas.w + r.x) as usize * 4;
+                // SAFETY: the row ends inside the canvas, which fits in the pages from `top`.
+                unsafe { copy_out(row, self.pages.at.add(offset).cast()) };
             }
         }
     }
@@ -102,6 +126,15 @@ impl Device {
         // SAFETY: the range was just checked against the mapping.
         unsafe { ptr::copy_nonoverlapping(self.scaler.at.add(offset), to.as_mut_ptr(), to.len()) };
         Some(())
+    }
+}
+
+/// Makes this thread give way to the ones that move the picture.
+pub fn give_way() {
+    // SAFETY: plain call. In Linux 0 is this thread, not the whole program.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
     }
 }
 

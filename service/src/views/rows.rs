@@ -49,6 +49,11 @@ impl Layout {
         self.details() + self.details_h + self.pad + (n - 1) * (self.label + self.cover_h + self.pad)
     }
 
+    /// From the chosen row to the next one.
+    pub fn step(&self) -> i32 {
+        self.below(1) - self.top
+    }
+
     /// How many of the rows below are on screen, at least in part.
     pub fn rows_below(&self, h: i32) -> usize {
         (1..).take_while(|n| self.below(*n) + self.label < h).count()

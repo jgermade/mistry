@@ -11,12 +11,15 @@ mod library;
 mod link;
 mod remote;
 mod scene;
+mod slide;
 mod states;
 mod views;
 mod watch;
 mod web;
 mod zip;
 
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -25,9 +28,10 @@ use std::time::Instant;
 use std::{env, fs, io, process, thread};
 
 use app::{App, CoverId, Effect, Input, Key, Source, Web};
-use canvas::Image;
+use canvas::{Image, Rect};
 use device::Device;
 use library::{Game, System};
+use slide::Slide;
 use views::library::Grid;
 
 const SOCKET: &str = "/tmp/mistry.sock";
@@ -139,6 +143,7 @@ struct CoverJob {
 fn cover_loader(events: Sender<Event>) -> Sender<CoverJob> {
     let (jobs, queue) = mpsc::channel::<CoverJob>();
     thread::spawn(move || {
+        device::give_way();
         let mut waiting: Vec<CoverJob> = Vec::new();
         loop {
             if waiting.is_empty() {
@@ -164,6 +169,7 @@ fn cover_loader(events: Sender<Event>) -> Sender<CoverJob> {
 fn librarian(events: Sender<Event>) -> Sender<&'static System> {
     let (jobs, queue) = mpsc::channel();
     thread::spawn(move || {
+        device::give_way();
         for system in queue {
             if events.send(Event::Games(system, library::scan(Path::new(ROOT), system))).is_err() {
                 return;
@@ -171,6 +177,50 @@ fn librarian(events: Sender<Event>) -> Sender<&'static System> {
         }
     });
     jobs
+}
+
+/// What happened and was not dealt with yet.
+struct Inbox {
+    from: Receiver<Event>,
+    waiting: VecDeque<Event>,
+}
+
+impl Inbox {
+    fn next(&mut self) -> Option<Event> {
+        self.waiting.pop_front().or_else(|| self.from.recv().ok())
+    }
+
+    /// Whether the main program said something.
+    fn message(&mut self) -> bool {
+        self.waiting.extend(self.from.try_iter());
+        self.waiting.iter().any(|e| matches!(e, Event::Message(_) | Event::Gone))
+    }
+}
+
+/// The picture in motion.
+struct Moving<'a> {
+    canvas: &'a Image,
+    device: &'a Device,
+    client: &'a mut UnixStream,
+    inbox: &'a mut Inbox,
+}
+
+impl slide::Screen for Moving<'_> {
+    fn copy(&mut self, lines: Range<i32>, top: i32) {
+        self.device.present(self.canvas, top, &[Rect::new(0, lines.start, self.canvas.w, lines.len() as i32)]);
+    }
+
+    fn show(&mut self, line: i32) -> io::Result<()> {
+        link::send(self.client, format!("line\t{line}").as_bytes())
+    }
+
+    fn wait_frame(&mut self) {
+        self.device.wait_frame();
+    }
+
+    fn key_waiting(&mut self) -> bool {
+        self.inbox.message()
+    }
 }
 
 fn serve() -> io::Result<()> {
@@ -181,7 +231,8 @@ fn serve() -> io::Result<()> {
     let listener = UnixListener::bind(SOCKET)?;
     fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o600))?;
     let device = Device::open()?;
-    let (events, inbox) = mpsc::channel();
+    let (events, from) = mpsc::channel();
+    let mut inbox = Inbox { from, waiting: VecDeque::new() };
     let mut workers =
         Workers { covers: cover_loader(events.clone()), library: librarian(events.clone()), web: None, turn: 0 };
     if Path::new(ROOT).join("mistry/web_enabled").exists() {
@@ -201,7 +252,7 @@ fn serve() -> io::Result<()> {
             }
             let _ = events.send(Event::Gone);
         });
-        if let Err(e) = session(&mut app, &device, client, &inbox, &mut workers) {
+        if let Err(e) = session(&mut app, &device, client, &mut inbox, &mut workers) {
             eprintln!("session: {e}");
         }
     }
@@ -212,12 +263,25 @@ fn session(
     app: &mut App,
     device: &Device,
     mut client: UnixStream,
-    inbox: &Receiver<Event>,
+    inbox: &mut Inbox,
     workers: &mut Workers,
 ) -> io::Result<()> {
     let trace = Path::new("/tmp/mistry-trace").exists();
     let mut osd = Vec::new();
-    for event in inbox {
+    // The line of video memory at the top of the screen, and how far the picture moved last.
+    let (mut top, mut reach) = (0, 0);
+    loop {
+        // Before the next key comes, a copy of the picture goes where it can move from again.
+        if let Some(canvas) = app.canvas().filter(|_| reach != 0) {
+            let place = slide::better(top, reach, canvas.h, device.lines(canvas.w));
+            if let Some(place) = place.filter(|_| !inbox.message()) {
+                let mut moving = Moving { canvas, device, client: &mut client, inbox };
+                if slide::copy_away(&mut moving, canvas.h, place)? {
+                    top = place;
+                }
+            }
+        }
+        let Some(event) = inbox.next() else { return Ok(()) };
         let start = Instant::now();
         let (name, input) = match event {
             Event::Gone => {
@@ -252,9 +316,12 @@ fn session(
                 (message, input)
             }
         };
-        let from_main = !matches!(input, Input::Cover(..) | Input::Games(..));
+        if matches!(input, Input::Pause { .. } | Input::Home { .. } | Input::Closed) {
+            (top, reach) = (0, 0);
+        }
+        let mut from_main = !matches!(input, Input::Cover(..) | Input::Games(..));
         workers.turn += 1;
-        let mut effects = std::collections::VecDeque::from(app.handle(input));
+        let mut effects = VecDeque::from(app.handle(input));
         while let Some(effect) = effects.pop_front() {
             match effect {
                 Effect::Web(change) => {
@@ -265,11 +332,40 @@ fn session(
                 Effect::Screen(damage) => {
                     let drawn = start.elapsed();
                     osd.clear();
-                    device.present(app.canvas().expect("a screen was drawn"), &damage);
+                    device.present(app.canvas().expect("a screen was drawn"), top, &damage);
                     link::send(&mut client, b"screen")?;
                     if trace {
                         let area: i32 = damage.iter().map(|r| r.w * r.h).sum();
                         eprintln!("{name:?} drawn {:.1} ms, shown {:.1} ms, {area} px", ms(drawn), ms(start.elapsed()));
+                    }
+                }
+                // It takes a while: the covers can be read meanwhile, and the next key can come.
+                Effect::Slide(_) if !effects.is_empty() => effects.push_back(effect),
+                Effect::Slide(by) => {
+                    let drawn = start.elapsed();
+                    let canvas = app.canvas().expect("a screen was drawn");
+                    reach = by;
+                    let Some(slide) = Slide::new(top, by, canvas.h, device.lines(canvas.w)) else {
+                        // No place to move to: it appears where the next one can move from.
+                        top = slide::better(top, by, canvas.h, device.lines(canvas.w)).unwrap_or(top);
+                        device.present(canvas, top, &[canvas.rect()]);
+                        link::send(&mut client, format!("line\t{top}").as_bytes())?;
+                        if trace {
+                            eprintln!(
+                                "{name:?} drawn {:.1} ms, shown {:.1} ms, no slide",
+                                ms(drawn),
+                                ms(start.elapsed())
+                            );
+                        }
+                        continue;
+                    };
+                    link::send(&mut client, b"done")?;
+                    from_main = false;
+                    let frames = slide::run(&slide, &mut Moving { canvas, device, client: &mut client, inbox })?;
+                    top = slide.to();
+                    if trace {
+                        let (drawn, all) = (ms(drawn), ms(start.elapsed()));
+                        eprintln!("{name:?} drawn {drawn:.1} ms, slid in {:.1} ms, {frames} frames", all - drawn);
                     }
                 }
                 Effect::Osd(image) => {
@@ -304,7 +400,6 @@ fn session(
             link::send(&mut client, b"done")?;
         }
     }
-    Ok(())
 }
 
 fn ms(d: std::time::Duration) -> f64 {
@@ -374,7 +469,7 @@ fn preview(root: &str, size: &str, out: &str, screen: &str, keys: &[&str]) -> io
     }
     let mut osd = None;
     for input in inputs {
-        let mut effects = std::collections::VecDeque::from(app.handle(input));
+        let mut effects = VecDeque::from(app.handle(input));
         while let Some(effect) = effects.pop_front() {
             match effect {
                 Effect::LoadCover { id, source, w, h } => {
@@ -389,7 +484,7 @@ fn preview(root: &str, size: &str, out: &str, screen: &str, keys: &[&str]) -> io
                     effects.extend(app.handle(Input::Games(system, library::scan(Path::new(root), system))));
                 }
                 Effect::Osd(image) => osd = Some(image),
-                Effect::Screen(_) => osd = None,
+                Effect::Screen(_) | Effect::Slide(_) => osd = None,
                 _ => {}
             }
         }

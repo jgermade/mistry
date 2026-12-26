@@ -388,13 +388,14 @@ def rows():
             text = state()
             slowest.append(float(text.split('max_ms=')[1].split()[0]))
             check('moves ' + name, text, 'main=home')
+            if key == DOWN:
+                check('the picture was moved, not drawn again', str(' line=0 ' in text), 'False')
         check('quick enough to follow the hand', '%s %s ms' % (max(slowest) < 60, slowest), 'True')
         dump('rows2')
-        for _ in range(12):
-            if 'tab=Search' in dump('scratch'):
-                break
-            kb.tap(DOWN, wait=0.6)
-        check('the last row has the tools', dump('rows3'), 'tab=Search focus=Rows')
+        kb.hold(DOWN, 5)
+        time.sleep(0.5)
+        if not check('the last row has the tools', dump('rows3'), 'tab=Search focus=Rows'):
+            return
         kb.tap(RIGHT, RIGHT, ENTER, wait=0.6)
         check('the theme is chosen here', dump('rows4'), 'tab=Theme focus=Games')
         kb.tap(ENTER, wait=0.8)

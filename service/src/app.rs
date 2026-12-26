@@ -58,6 +58,8 @@ pub enum Input {
 pub enum Effect {
     /// Copy these parts of the canvas and show the framebuffer.
     Screen(Vec<Rect>),
+    /// The same, with everything new, for a picture that comes from this many lines below.
+    Slide(i32),
     Osd(Osd),
     Close,
     Classic,
@@ -548,12 +550,18 @@ impl App {
 
     fn change_tab(&mut self, tab: usize) -> Vec<Effect> {
         self.places.insert(self.tabs[self.tab].name(), self.game);
+        let tools = self.tabs.len() - TOOLS.len();
+        let down = tab.min(tools) as i32 - self.tab.min(tools) as i32;
         self.tab = tab;
         let mut effects = self.open_tab();
         if !matches!(self.focus, Focus::Tabs | Focus::Rows) {
             self.focus = if self.tabs[tab] == Tab::Search { Focus::Letters } else { Focus::Games };
         }
+        let slides = self.on_screen && self.focus == Focus::Rows && down.abs() == 1;
         effects.splice(0..0, self.show());
+        if let (true, Some(Effect::Screen(_))) = (slides, effects.first()) {
+            effects[0] = Effect::Slide(down * Layout::new(self.size.0, self.size.1).step());
+        }
         effects
     }
 
@@ -1176,6 +1184,28 @@ mod tests {
         d.has("tab=SNES focus=Rows query= games=12 game=Game 01");
         d.keys(&[Key::Back]);
         d.has("view=Pause");
+    }
+
+    #[test]
+    fn rows_slide_to_the_next_one() {
+        let mut d = Device::new("slide");
+        fs::write(d.root.join("mistry/theme"), "rows").unwrap();
+        d.app = App::new(d.root.clone());
+        assert!(matches!(d.handle(Input::Home { w: 1280, h: 1024 })[0], Effect::Screen(_)));
+        let step = Layout::new(1280, 1024).step();
+        for _ in 0..9 {
+            d.keys(&[Key::Up]);
+        }
+        assert!(d.keys(&[Key::Down]).contains(&Effect::Slide(step)));
+        assert!(d.keys(&[Key::Up]).contains(&Effect::Slide(-step)));
+        while !d.app.describe().contains("tab=SNES") {
+            d.keys(&[Key::Down]);
+        }
+        assert!(matches!(d.keys(&[Key::Right])[0], Effect::Screen(_)), "along a row nothing slides");
+        // The tools are all in the same row.
+        d.keys(&[Key::Down; 9]);
+        d.has("tab=Search");
+        assert!(matches!(d.keys(&[Key::Right])[0], Effect::Screen(_)));
     }
 
     #[test]
