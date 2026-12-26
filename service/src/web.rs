@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::arrange::{self, Progress};
-use crate::library::{self, Covers, Encyclopedia, System, SYSTEMS};
+use crate::library::{self, Covers, Encyclopedia, List, System, SYSTEMS};
 use crate::remote::{Address, Remote};
 use crate::shelf::{mains, same_games};
 use crate::shortcuts;
@@ -309,6 +309,7 @@ impl Site {
             ("GET" | "HEAD", "file") => self.read(path, &request.headers),
             ("GET", "crc32") => self.crc32(path),
             ("GET", "games") => self.games(path, &request.headers),
+            ("GET", "lists") => self.lists(path, &request.headers),
             ("GET", "zip") => self.zip(path),
             ("GET", "remote") => self.remote_state(door),
             ("POST", "remote") => {
@@ -404,6 +405,21 @@ impl Site {
         let system = SYSTEMS.iter().find(|s| s.id.eq_ignore_ascii_case(system));
         let system = system.ok_or_else(|| Reply::error(404, "not a system"))?;
         Ok(unless_known(self.listed(system).games.clone(), headers))
+    }
+
+    /// The favourites and the lists of the player, with the paths of their games of a system.
+    fn lists(&self, system: &str, headers: &HashMap<String, String>) -> Result<Reply, Reply> {
+        let paths = |list: &List| {
+            let games = list.read(&self.root).into_iter().filter(|game| game.system.id.eq_ignore_ascii_case(system));
+            games.map(|game| quoted(&game.path)).collect::<Vec<_>>().join(",")
+        };
+        let own = List::own(&self.root).into_iter().filter_map(|list| {
+            let paths = Some(paths(&list)).filter(|paths| !paths.is_empty())?;
+            let List::Own(name) = list else { return None };
+            Some(format!("{{\"name\":{},\"paths\":[{paths}]}}", quoted(&name)))
+        });
+        let own = own.collect::<Vec<_>>().join(",");
+        Ok(unless_known(format!("{{\"favourites\":[{}],\"own\":[{own}]}}", paths(&List::Favourites)), headers))
     }
 
     fn remote_state(&self, door: Door) -> Result<Reply, Reply> {
@@ -943,6 +959,15 @@ mod tests {
               \"cover\":\".meta/SNES/F-Zero.EU.case.png\",\"facts\":[\"1991\",\"Nintendo\",\"Racing\",\"1\"]}]"
         );
         assert_eq!(client.get("/api/games?path=..").0, 404);
+        assert_eq!(client.get("/api/lists?path=SNES").1, "{\"favourites\":[],\"own\":[]}");
+        fs::create_dir_all(root.join("mistry/lists")).unwrap();
+        fs::write(root.join("mistry/favourites"), "SNES\tF-Zero (USA)\tF-Zero (USA).sfc\nNES\tA\ta.nes\n").unwrap();
+        fs::write(root.join("mistry/lists/Two"), "SNES\tF-Zero (USA)\tF-Zero (USA).sfc\n").unwrap();
+        fs::write(root.join("mistry/lists/Other"), "NES\tA\ta.nes\n").unwrap();
+        assert_eq!(
+            client.get("/api/lists?path=SNES").1,
+            "{\"favourites\":[\"F-Zero (USA).sfc\"],\"own\":[{\"name\":\"Two\",\"paths\":[\"F-Zero (USA).sfc\"]}]}"
+        );
         assert_eq!(
             client.get("/api/systems").1,
             "[{\"id\":\"SNES\",\"name\":\"SNES\",\"colour\":\"#4a3f7f\",\"games\":1,\"covers\":[\".meta/SNES/F-Zero.EU.case.png\"]}]"

@@ -40,12 +40,12 @@ index 0000000..835a41c
 +</div>
 diff --git a/src/helpers/mister-library.test.ts b/src/helpers/mister-library.test.ts
 new file mode 100644
-index 0000000..2b322e1
+index 0000000..58cbc6a
 --- /dev/null
 +++ b/src/helpers/mister-library.test.ts
-@@ -0,0 +1,67 @@
+@@ -0,0 +1,113 @@
 +import { describe, expect, it } from 'vitest';
-+import { factsOf, fileOfGame, groupGames, groupWith, plainTitle, misterGameOf, type MisterGame, readShowAll, treeGameOf, writeShowAll } from './mister-library';
++import { factsOf, fileOfGame, groupGames, groupWith, plainTitle, misterGameOf, type MisterGame, readSection, readShowAll, sectionsOf, treeGameOf, withLists, writeSection, writeShowAll } from './mister-library';
 +import type { WizardNode } from './wizard-tree';
 +
 +const game = (path: string, ...facts: string[]): MisterGame => ({
@@ -111,12 +111,59 @@ index 0000000..2b322e1
 +    expect(readShowAll(storage)).toBe(true);
 +  });
 +});
++
++describe('the parts of a system', () => {
++  const game = (path: string, more: Partial<MisterGame> = {}): MisterGame => {
++    const title = path.split('/').at(-1)!.replace(/\.\w+$/, '');
++    return { title, group: plainTitle(title).toLowerCase(), path, crc: null, cover: null, facts: ['', '', '', ''], ...more };
++  };
++  const parts = (games: MisterGame[]) => sectionsOf(games).map(({ key, games }) => [key, games.map(({ title }) => title)]);
++
++  it('are the lists, the originals, the modern ones and the rest', () => {
++    const games = withLists(
++      [
++        game('Originals.zip/Zelda (Europe).sfc', { main: true }),
++        game('Originals.zip/Versions/Zelda/Zelda (Japan).sfc'),
++        game('Originals.zip/F-Zero (USA).sfc', { main: true }),
++        game('Modern.zip/Nova (World) (Homebrew).sfc', { main: true }),
++        game('Others.zip/A demo.sfc', { main: true }),
++        game('new.sfc', { main: true }),
++      ],
++      // Any version makes a favourite of the game.
++      { favourites: ['Originals.zip/Versions/Zelda/Zelda (Japan).sfc'], own: [{ name: 'Two', paths: ['new.sfc', 'Originals.zip/F-Zero (USA).sfc'] }] },
++    );
++    expect(parts(games)).toEqual([
++      ['favourites', ['Zelda']],
++      ['list:Two', ['F-Zero', 'new']],
++      ['originals', ['Zelda', 'F-Zero']],
++      ['modern', ['Nova']],
++      ['others', ['A demo', 'new']],
++    ]);
++  });
++
++  it('are told by the title where nothing was put in order', () => {
++    expect(parts([game('Sonic CD (USA).chd'), game('Xeno Crisis (World) (Aftermarket).chd')])).toEqual([
++      ['favourites', []],
++      ['originals', ['Sonic CD']],
++      ['modern', ['Xeno Crisis']],
++    ]);
++  });
++
++  it('remember the one being looked at', () => {
++    const kept = new Map<string, string>();
++    const storage = { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value) };
++    expect(readSection(storage)).toEqual({ system: '', key: 'all' });
++    writeSection({ system: 'SNES', key: 'list:Two' }, storage);
++    expect(readSection(storage)).toEqual({ system: 'SNES', key: 'list:Two' });
++  });
++});
 diff --git a/src/helpers/mister-library.ts b/src/helpers/mister-library.ts
 new file mode 100644
-index 0000000..3073721
+index 0000000..0d7a556
 --- /dev/null
 +++ b/src/helpers/mister-library.ts
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,204 @@
++import { isModern } from './mister-plan';
 +import type { WizardGame, WizardNode } from './wizard-tree';
 +
 +/** A game as Mistry lists it. The path starts at the folder of its system and may go into a zip. */
@@ -137,6 +184,25 @@ index 0000000..3073721
 +  cover: string | null;
 +  /** Year, maker, genre and players. Any of them may be empty. */
 +  facts: [string, string, string, string];
++  favourite?: true;
++  /** The lists of the player that it is in. */
++  lists?: string[];
++}
++
++/** The lists of the player with games of a system, by the paths of their games. */
++export interface MisterLists {
++  favourites: string[];
++  own: { name: string; paths: string[] }[];
++}
++
++/** Says in each game which lists it is in. */
++export function withLists(games: MisterGame[], { favourites, own }: MisterLists): MisterGame[] {
++  const favourite = new Set(favourites);
++  const lists = own.map(({ name, paths }) => ({ name, paths: new Set(paths) }));
++  return games.map((game) => {
++    const names = lists.filter(({ paths }) => paths.has(game.path)).map(({ name }) => name);
++    return { ...game, ...(favourite.has(game.path) && { favourite: true as const }), ...(names.length > 0 && { lists: names }) };
++  });
 +}
 +
 +/** A system that has games. */
@@ -228,6 +294,35 @@ index 0000000..3073721
 +  return Array.from(groups.values(), groupOf);
 +}
 +
++/** Part of the games of a system. The ones in the lists are in the other parts too. */
++export interface MisterSection {
++  key: string;
++  kind: 'favourites' | 'list' | 'originals' | 'modern' | 'others';
++  /** Of a list of the player. */
++  name?: string;
++  games: MisterGroup[];
++}
++
++/** The lists first and then all the games by their kind. The favourites are there even without games. */
++export function sectionsOf(games: readonly MisterGame[]): MisterSection[] {
++  const groups = groupGames(games);
++  // In a system that was never put in order, a loose game is one more.
++  const inOrder = games.some(({ path }) => /^(Originals|Modern)(\/|\.zip\/)/.test(path));
++  const kindOf = ({ files, best }: MisterGroup) => {
++    const { path, title } = files.find((file) => file.main) ?? best;
++    const made = /^(Originals|Modern|Others)(?:\/|\.zip\/)/.exec(path)?.[1];
++    if (made) return made.toLowerCase();
++    return isModern(title) ? 'modern' : inOrder ? 'others' : 'originals';
++  };
++  const kinds = groups.map(kindOf);
++  const names = [...new Set(games.flatMap(({ lists }) => lists ?? []))].sort((a, b) => a.localeCompare(b));
++  return [
++    { key: 'favourites', kind: 'favourites', games: groups.filter(({ files }) => files.some((file) => file.favourite)) },
++    ...names.map((name): MisterSection => ({ key: `list:${name}`, kind: 'list', name, games: groups.filter(({ files }) => files.some(({ lists }) => lists?.includes(name))) })),
++    ...(['originals', 'modern', 'others'] as const).filter((kind) => kinds.includes(kind)).map((kind): MisterSection => ({ key: kind, kind, games: groups.filter((_, i) => kinds[i] === kind) })),
++  ];
++}
++
 +/** The game a file is a version of. */
 +export function groupWith(games: readonly MisterGame[] | undefined, game: MisterGame): MisterGroup {
 +  const files = games?.filter((it) => it.group === game.group) ?? [];
@@ -250,6 +345,26 @@ index 0000000..3073721
 +    storage.setItem(KEY, all ? 'all' : 'games');
 +  } catch {
 +    // Only for next time.
++  }
++}
++
++const SECTION = 'rom-manager:section';
++
++/** The part of a system that was being looked at. Until the page is closed. */
++export function readSection(storage: Pick<Storage, 'getItem'> = sessionStorage): { system: string; key: string } {
++  try {
++    const [system, key] = JSON.parse(storage.getItem(SECTION) ?? '[]');
++    return { system: system ?? '', key: key ?? 'all' };
++  } catch {
++    return { system: '', key: 'all' };
++  }
++}
++
++export function writeSection({ system, key }: { system: string; key: string }, storage: Pick<Storage, 'setItem'> = sessionStorage): void {
++  try {
++    storage.setItem(SECTION, JSON.stringify([system, key]));
++  } catch {
++    // Only for the way back.
 +  }
 +}
 diff --git a/src/helpers/mister-plan.test.ts b/src/helpers/mister-plan.test.ts
@@ -887,12 +1002,12 @@ index 9e21ce5..3c7c83a 100644
  
 diff --git a/src/lib/MisterAdapter.ts b/src/lib/MisterAdapter.ts
 new file mode 100644
-index 0000000..bdfaa67
+index 0000000..a458466
 --- /dev/null
 +++ b/src/lib/MisterAdapter.ts
-@@ -0,0 +1,168 @@
+@@ -0,0 +1,173 @@
 +import type { ByteRange, VFSAdapter, VFSListEntry, VFSStat } from '@cloudauthn/vfs-sync';
-+import type { MisterGame, MisterSystem } from '../helpers/mister-library';
++import { withLists, type MisterGame, type MisterLists, type MisterSystem } from '../helpers/mister-library';
 +import type { NewZip } from '../helpers/mister-plan';
 +
 +/** How the MiSTer is reached from outside the home. */
@@ -989,8 +1104,13 @@ index 0000000..bdfaa67
 +    return this.json('GET', 'zip', { path });
 +  }
 +
-+  games(system: string): Promise<MisterGame[]> {
-+    return this.json('GET', 'games', { path: system });
++  /** With the lists that each one is in, so that they are shown in their place from the start. */
++  async games(system: string): Promise<MisterGame[]> {
++    const [games, lists] = await Promise.all([
++      this.json<MisterGame[]>('GET', 'games', { path: system }),
++      this.json<MisterLists>('GET', 'lists', { path: system }),
++    ]);
++    return withLists(games, lists);
 +  }
 +
 +  /** Makes zips out of games that are on the card already, which stay where they are. It goes on by itself. */
@@ -1798,7 +1918,7 @@ index 7926a9f..d62d7cb 100644
  /** The launcher's root, same origin: rom-manager sits at `/roms/` under it. */
  export const LAUNCHER_BASE = '/';
 diff --git a/src/lib/messages/en.yaml b/src/lib/messages/en.yaml
-index 09a2005..8bea884 100644
+index 09a2005..01f4a26 100644
 --- a/src/lib/messages/en.yaml
 +++ b/src/lib/messages/en.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -1817,7 +1937,7 @@ index 09a2005..8bea884 100644
    key: 'System key'
    medium:
      disc: 'Disc System'
-@@ -402,6 +404,80 @@ mobile:
+@@ -402,6 +404,88 @@ mobile:
    versions: '{count} files'
    oneVersion: '1 file'
  
@@ -1838,6 +1958,14 @@ index 09a2005..8bea884 100644
 +    label: 'Systems to show'
 +    games: 'With games'
 +    all: 'All'
++  sections:
++    label: 'Games to show'
++    all: 'All'
++    favourites: 'Favourites'
++    originals: 'Originals'
++    modern: 'Modern'
++    others: 'Others'
++    noFavourites: 'No favourites here yet. In Mistry, on the TV, press X on a game.'
 +
 +remote:
 +  title: 'Access from outside'
@@ -1898,7 +2026,7 @@ index 09a2005..8bea884 100644
  errors:
    library: "Could not open this browser's library"
    sync: 'Could not sync with the library'
-@@ -437,6 +513,8 @@ progress:
+@@ -437,6 +521,8 @@ progress:
    copyingOf: 'Copying {file} ({done} of {total})…'
    adding: 'Adding {file}…'
    addingOf: 'Adding {file} ({done} of {total})…'
@@ -1908,7 +2036,7 @@ index 09a2005..8bea884 100644
  modal:
    confirm: 'Confirm'
 diff --git a/src/lib/messages/es.yaml b/src/lib/messages/es.yaml
-index 9bce088..d77d73c 100644
+index 9bce088..e931344 100644
 --- a/src/lib/messages/es.yaml
 +++ b/src/lib/messages/es.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -1927,7 +2055,7 @@ index 9bce088..d77d73c 100644
    key: 'Clave del Sistema'
    medium:
      disc: 'Sistema de disco'
-@@ -401,6 +403,80 @@ mobile:
+@@ -401,6 +403,88 @@ mobile:
    versions: '{count} archivos'
    oneVersion: '1 archivo'
  
@@ -1948,6 +2076,14 @@ index 9bce088..d77d73c 100644
 +    label: 'Sistemas que se muestran'
 +    games: 'Con juegos'
 +    all: 'Todos'
++  sections:
++    label: 'Juegos que se muestran'
++    all: 'Todos'
++    favourites: 'Favoritos'
++    originals: 'Originales'
++    modern: 'Modernos'
++    others: 'Otros'
++    noFavourites: 'Aún no hay favoritos aquí. En Mistry, en la tele, pulsa X sobre un juego.'
 +
 +remote:
 +  title: 'Acceso desde fuera'
@@ -2008,7 +2144,7 @@ index 9bce088..d77d73c 100644
  errors:
    openFolder: 'No se ha podido abrir la carpeta'
    library: 'No se ha podido abrir la biblioteca de este navegador'
-@@ -436,6 +512,8 @@ progress:
+@@ -436,6 +520,8 @@ progress:
    copyingOf: 'Copiando {file} ({done} de {total})…'
    adding: 'Añadiendo {file}…'
    addingOf: 'Añadiendo {file} ({done} de {total})…'
@@ -2018,7 +2154,7 @@ index 9bce088..d77d73c 100644
  modal:
    confirm: 'Confirmar'
 diff --git a/src/styles/index.css b/src/styles/index.css
-index c3e278e..c04432d 100644
+index c3e278e..e4c925b 100644
 --- a/src/styles/index.css
 +++ b/src/styles/index.css
 @@ -250,14 +250,18 @@ code {
@@ -2068,7 +2204,7 @@ index c3e278e..c04432d 100644
    .explorer-title {
      font-size: 1.1rem;
    }
-@@ -3393,3 +3404,693 @@ code {
+@@ -3393,3 +3404,744 @@ code {
      padding: 0.25rem 0.75rem;
    }
  }
@@ -2403,6 +2539,56 @@ index c3e278e..c04432d 100644
 +  background-color: rgba(255, 255, 255, 0.28);
 +}
 +
++/* Stays at hand: a system may have a thousand games. */
++.mister-sections {
++  position: sticky;
++  top: 0;
++  z-index: 1;
++  display: flex;
++  gap: 0.4rem;
++  margin-bottom: 1rem;
++  padding: 0.5rem 0;
++  overflow-x: auto;
++  scrollbar-width: none;
++}
++
++.details-pane .mister-sections {
++  top: -1rem; /* into the space around the pane */
++}
++
++.mister-sections button {
++  flex: none;
++  padding: 0.4rem 0.85rem;
++  border: none;
++  border-radius: 999px;
++  background-color: color-mix(in srgb, var(--text) 14%, var(--surface)); /* games pass behind */
++  color: var(--text-muted);
++  font: inherit;
++  font-size: 0.85rem;
++  cursor: pointer;
++}
++
++.mister-sections button span {
++  margin-left: 0.2rem;
++  opacity: 0.75;
++}
++
++.mister-sections button.on {
++  background-color: var(--accent);
++  color: var(--accent-on);
++  font-weight: 600;
++}
++
++.mister-section {
++  margin-bottom: 2rem;
++}
++
++.mister-section h3 {
++  margin: 0 0 0.9rem;
++  font-size: 1.15rem;
++  font-weight: 700;
++}
++
 +.mister-games {
 +  display: grid;
 +  grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr));
@@ -2500,6 +2686,7 @@ index c3e278e..c04432d 100644
 +.mister-button:focus-visible,
 +.mister-way button:focus-visible,
 +.mister-others button:focus-visible,
++.mister-sections button:focus-visible,
 +.systems-filter button:focus-visible {
 +  outline: 0.1875rem solid var(--accent);
 +  outline-offset: 0.125rem;
@@ -3270,18 +3457,19 @@ index 0000000..496d08a
 +</section>
 diff --git a/src/views/MisterSystem.html b/src/views/MisterSystem.html
 new file mode 100644
-index 0000000..ca67d82
+index 0000000..d3abbe7
 --- /dev/null
 +++ b/src/views/MisterSystem.html
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,72 @@
 +<!--
-+  A system of a MiSTer that has games: what it is in one low band, and below, its games.
-+  `games` is undefined while they are read.
++  A system of a MiSTer that has games: what it is in one low band, and below, its games: the
++  favourites, the lists of the player, the originals, the modern ones and the rest, each part
++  under its name. The buttons above show only one of them. `games` is undefined while they are read.
 +
 +  Events: pick-game (MisterGame), fetch-covers, plan.
 +-->
 +<script :setup="{ system, games = undefined, coversReady = false, coversNotice = undefined, canPlan = false }" lang="ts">
-+  const [SystemLogo, { pictureUrl }, { getSystemInfo }, { systemAspectRatio }, { t }, { groupGames }] = await $importAll([
++  const [SystemLogo, { pictureUrl }, { getSystemInfo }, { systemAspectRatio }, { t }, { sectionsOf, readSection, writeSection }] = await $importAll([
 +    '../components/SystemLogo.html',
 +    '../lib/MisterAdapter',
 +    '../helpers/system-info',
@@ -3292,7 +3480,17 @@ index 0000000..ca67d82
 +
 +  $: info = getSystemInfo(system.id)
 +  $: line = info ? `${info.manufacturer} · ${info.releaseYear}` : ''
-+  $: groups = groupGames(games ?? [])
++  $: sections = sectionsOf(games ?? [])
++  // It is there again on the way back from a game.
++  let picked = readSection()
++  $: chosen = picked.system === system.id ? picked.key : 'all'
++  const choose = (key: string) => {
++    picked = { system: system.id, key }
++    writeSection(picked)
++  }
++  $: only = sections.find((section: any) => section.key === chosen)
++  $: shown = only ? [only] : sections.filter((section: any) => section.games.length > 0)
++  const nameOf = (section: any) => section.name ?? t(`mister.sections.${section.kind}`)
 +  const lineOf = ({ best, versions }: any) =>
 +    [versions > 1 && t('mister.versions', { count: String(versions) }), best.facts[0], best.facts[1]].filter(Boolean).join(' · ')
 +</script>
@@ -3312,8 +3510,17 @@ index 0000000..ca67d82
 +  </header>
 +
 +  <p :if="!games" class="mister-empty">{{ t('mobile.reading') }}</p>
-+  <ul :else class="mister-games">
-+    <li :each="game in groups" :key="game.key">
++  <div :if="games" class="mister-sections" role="group" :aria-label="t('mister.sections.label')">
++    <button :class="only ? '' : 'on'" :aria-pressed="only ? 'false' : 'true'" @click="choose('all')">{{ t('mister.sections.all') }}</button>
++    <button :each="section in sections" :key="section.key" :class="only === section ? 'on' : ''" :aria-pressed="only === section ? 'true' : 'false'" @click="choose(section.key)">
++      {{ nameOf(section) }} <span>{{ section.games.length }}</span>
++    </button>
++  </div>
++  <p :if="games && only && only.games.length === 0" class="mister-empty">{{ t('mister.sections.noFavourites') }}</p>
++  <section :each="section in shown" :key="section.key" class="mister-section">
++  <h3 :if="shown.length > 1">{{ nameOf(section) }}</h3>
++  <ul class="mister-games">
++    <li :each="game in section.games" :key="game.key">
 +      <button class="mister-game" @click="$emit('pick-game', game.best)" :title="game.title">
 +        <span class="mister-box">
 +          <img :if="game.cover" :src="pictureUrl(game.cover)" alt="" loading="lazy" />
@@ -3324,6 +3531,7 @@ index 0000000..ca67d82
 +      </button>
 +    </li>
 +  </ul>
++  </section>
 +</div>
 diff --git a/src/views/MobilePanels.html b/src/views/MobilePanels.html
 index 945a4cb..f47d0b4 100644
@@ -3504,7 +3712,7 @@ index f71f274..4a2576e 100644
        <div :if="storage?.usage != null && storage.quota != null" class="prefs-storage-meter" aria-hidden="true">
          <span :style="`width: ${Math.min(100, (storage.usage / storage.quota) * 100)}%`"></span>
 diff --git a/src/views/ROMExplorer.html b/src/views/ROMExplorer.html
-index 975da44..aed011c 100644
+index 975da44..9bc560f 100644
 --- a/src/views/ROMExplorer.html
 +++ b/src/views/ROMExplorer.html
 @@ -14,13 +14,17 @@
@@ -3545,7 +3753,7 @@ index 975da44..aed011c 100644
      /** Object URLs minted for local covers, revoked when they are replaced. */
      objectUrls: string[] = []
      /** Persisted handles restored from IndexedDB on startup. */
-@@ -215,6 +224,222 @@
+@@ -215,6 +224,235 @@
    }
    $: cacheCovers(activeNode, game, records)
  
@@ -3626,6 +3834,8 @@ index 975da44..aed011c 100644
 +    book.readingGames.add(system)
 +    try {
 +      const games = await node.misterGames(system)
++      // The same again would draw a thousand games for nothing.
++      if (JSON.stringify(games) === JSON.stringify($toRaw($toRaw(misterGames).get(system)))) return
 +      misterGames = new Map($toRaw(misterGames)).set(system, games)
 +    } catch (err) {
 +      storeService.setError(err instanceof Error ? err.message : String(err))
@@ -3633,6 +3843,13 @@ index 975da44..aed011c 100644
 +      book.readingGames.delete(system)
 +    }
 +  }
++
++  // Somebody may have marked a favourite on the TV meanwhile.
++  const onVisible = () => {
++    if (document.visibilityState === 'visible') for (const id of $toRaw(misterGames).keys()) void loadGames(id, true)
++  }
++  if (isMistry) document.addEventListener('visibilitychange', onVisible)
++  $destroyed(() => document.removeEventListener('visibilitychange', onVisible))
 +
 +  /** Putting a system in order: how it would be, and making it so. */
 +  type Progress = { done: number; total: number }
@@ -3733,6 +3950,10 @@ index 975da44..aed011c 100644
 +    folder = id
 +    void selectionChange([id])
 +  }
++  const backToSystem = (id: string) => {
++    ordering = undefined
++    openSystem(id)
++  }
 +  /** A file picked in the pane instead of the tree, which follows. */
 +  const openFile = (path: string) => {
 +    gameChange(undefined)
@@ -3768,7 +3989,7 @@ index 975da44..aed011c 100644
    const releaseCovers = () => {
      for (const url of book.objectUrls) URL.revokeObjectURL(url)
      book.objectUrls = []
-@@ -966,7 +1191,8 @@
+@@ -966,7 +1204,8 @@
        editing = false
        notice = undefined
        organize = undefined
@@ -3778,7 +3999,7 @@ index 975da44..aed011c 100644
      })
  
    /** A game picked in the phone panels: loaded the way the tree loads one. */
-@@ -1022,8 +1248,13 @@
+@@ -1022,8 +1261,13 @@
        const node = storageService.createNodeInstance()
        await node.initializeLibrary()
        storageNodes = new Map(storageNodes).set(LIBRARY_ORIGIN_ID, node)
@@ -3793,7 +4014,7 @@ index 975da44..aed011c 100644
      } catch (err) {
        storeService.setError(err instanceof Error ? err.message : t('errors.library'))
      }
-@@ -1095,6 +1326,20 @@
+@@ -1095,6 +1339,20 @@
        :known-systems="ui.knownSystems"
        :grouped-rows="groupedRows"
        :region-order="regionOrder"
@@ -3814,7 +4035,7 @@ index 975da44..aed011c 100644
        @grouping-needed="groupingNeeded($event.detail)"
        @pick-game="panelGame($event.detail)"
      >
-@@ -1103,6 +1348,8 @@
+@@ -1103,6 +1361,8 @@
          :game="detailsGame"
          :folder="folder"
          :wizard-folder="wizardFolder"
@@ -3823,7 +4044,7 @@ index 975da44..aed011c 100644
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1111,9 +1358,10 @@
+@@ -1111,9 +1371,10 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"
@@ -3836,7 +4057,7 @@ index 975da44..aed011c 100644
          :mods="gameMods?.mods ?? []"
          :mod-actions="modActions"
          @edit="editing = true"
-@@ -1135,10 +1383,13 @@
+@@ -1135,10 +1396,13 @@
        :can-group="canGroup"
        :is-grouped="isGrouped"
        :grouped-rows="groupedRows"
@@ -3853,7 +4074,7 @@ index 975da44..aed011c 100644
        @game-change="gameChange($event.detail)"
        @folder-change="folder = $event.detail ?? undefined"
        @visible-change="visibleChange($event.detail)"
-@@ -1150,12 +1401,48 @@
+@@ -1150,12 +1414,48 @@
      />
  
      <!-- The pane takes files from outside: an image for the game on screen, or anything for the folder picked. -->
@@ -3868,7 +4089,7 @@ index 975da44..aed011c 100644
 +      <!-- The way back up: from a game to its system, from a system to all of them. -->
 +      <nav :if="isMistry && placePath && !gameFile" class="mister-way">
 +        <button @click="goHome()"><Icon name="arrow-left" /> {{ t('mister.home') }}</button>
-+        <button :if="misterPlace && (!atSystem || ordering)" @click="ordering = undefined; openSystem(misterPlace.id)">{{ misterPlace.name }}</button>
++        <button :if="misterPlace && (!atSystem || ordering)" @click="backToSystem(misterPlace.id)">{{ misterPlace.name }}</button>
 +      </nav>
 +      <MisterHome
 +        :if="atHome"
@@ -3903,7 +4124,7 @@ index 975da44..aed011c 100644
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1164,9 +1451,10 @@
+@@ -1164,9 +1464,10 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"
