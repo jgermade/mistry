@@ -19,6 +19,7 @@ use crate::arrange::{self, Progress};
 use crate::library::{self, Covers, Encyclopedia, System, SYSTEMS};
 use crate::remote::{Address, Remote};
 use crate::shelf::{mains, same_games};
+use crate::shortcuts;
 use crate::watch::{News, Watch};
 use crate::zip::{self, Zip};
 
@@ -643,6 +644,9 @@ impl Site {
             unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
             let _end = Finished(shared.clone());
             arrange::run(&root, system, &orders, &|change| change(&mut lock(&shared)));
+            if let Err(e) = shortcuts::refresh(&root) {
+                eprintln!("cannot write the shortcuts: {e}");
+            }
         });
         Ok(self.arranged())
     }

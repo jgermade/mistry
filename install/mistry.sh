@@ -46,6 +46,12 @@ uninstall() {
   if [ -x $DIR/mistry ]; then "$DIR/mistry" off || return 1; fi
   if grep -qis '^main=mistry/' $FAT/MiSTer.ini; then echo "MiSTer.ini still uses Mistry."; return 1; fi
 
+  if [ "${1:-}" = --all ] && [ -x $DIR/mistry ]; then
+    # Without favourites, their shortcuts of the classic menu go too.
+    rm -f $DIR/favourites
+    "$DIR/mistry" shortcuts
+  fi
+
   # The updater forgets Mistry and deletes what it installed. Without it, or if it was copied by hand:
   if grep -qis '^\[mistry\]' $FAT/downloader.ini $FAT/downloader_*.ini $FAT/downloader/*.ini; then
     $FAT/Scripts/update.sh --uninstall mistry || echo "The updater could not do it; deleting the files here."
@@ -54,7 +60,7 @@ uninstall() {
   rm -rf $DIR/web
   if [ "${1:-}" = --all ]; then
     rm -rf $DIR/library $DIR/covers $DIR/zips $DIR/index $DIR/states
-    rm -f $DIR/{favourites,recents,pause_style,theme,web_enabled,web_pin,web_domain,web_key,web_key.pub,MiSTer.ini}
+    rm -f $DIR/{favourites,shortcuts,recents,pause_style,theme,web_enabled,web_pin,web_domain,web_key,web_key.pub,MiSTer.ini}
   fi
   rmdir $DIR 2>/dev/null
   rm -f $FAT/Scripts/mistry.sh

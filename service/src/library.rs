@@ -117,6 +117,10 @@ impl System {
         self.entries.iter().find(|e| has_extension(name, e.extensions))
     }
 
+    pub fn is_arcade(&self) -> bool {
+        self.id == ARCADE
+    }
+
     /// Whether a file can go in a zip with others. The core reads discs in pieces, which it cannot do there.
     pub fn zips(&self, name: &str) -> bool {
         self.opens_zips() && self.entry(name).is_some_and(|entry| entry.kind == 'f')
@@ -147,7 +151,7 @@ impl Game {
         Ok(mgl.to_path_buf())
     }
 
-    fn mgl(&self, root: &Path) -> String {
+    pub fn mgl(&self, root: &Path) -> String {
         let entry = self.system.entry(&self.path).unwrap_or(&self.system.entries[0]);
         let name = if self.system.renamed { format!("<setname>{}</setname>\n", self.system.id) } else { String::new() };
         // Two seconds is what the slowest cores need before they take a file.
@@ -637,7 +641,7 @@ impl List {
         games
     }
 
-    fn write(self, root: &Path, games: &[Game]) -> std::io::Result<()> {
+    pub fn write(self, root: &Path, games: &[Game]) -> std::io::Result<()> {
         let text: String = games.iter().map(|g| format!("{}\t{}\t{}\n", g.system.id, g.title, g.path)).collect();
         fs::write(self.file(root), text)
     }
@@ -646,6 +650,7 @@ impl List {
 const RECENTS: usize = 20;
 
 pub fn remember(root: &Path, game: &Game) -> std::io::Result<()> {
+    let _alone = crate::shortcuts::alone();
     let mut list = List::Recent.read(root);
     list.retain(|g| g != game);
     list.insert(0, game.clone());
@@ -655,6 +660,7 @@ pub fn remember(root: &Path, game: &Game) -> std::io::Result<()> {
 
 /// Adds the first of these versions to the favourites, or takes out the ones that are there.
 pub fn toggle_favourite(root: &Path, versions: &[Game]) -> std::io::Result<()> {
+    let _alone = crate::shortcuts::alone();
     let mut list = List::Favourites.read(root);
     let before = list.len();
     list.retain(|g| !versions.contains(g));

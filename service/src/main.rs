@@ -13,6 +13,7 @@ mod nes;
 mod remote;
 mod scene;
 mod shelf;
+mod shortcuts;
 mod slide;
 mod states;
 mod views;
@@ -49,6 +50,7 @@ fn main() {
         ["off"] => install::set(Path::new(ROOT), false),
         ["status"] => install::status(Path::new(ROOT)).map(|on| println!("{}", if on { "on" } else { "off" })),
         ["pin"] => pin(Path::new(ROOT)).map(|text| println!("{text}")),
+        ["shortcuts"] => shortcuts::refresh(Path::new(ROOT)),
         ["web"] => web::serve(Path::new(ROOT), web::PORT),
         ["web", root, port] => {
             port.parse().map_err(|_| io::Error::other("bad port")).and_then(|p| web::serve(Path::new(root), p))
@@ -56,7 +58,7 @@ fn main() {
         ["preview", root, size, out, screen, ref keys @ ..] => preview(root, size, out, screen, keys),
         ["games", root, system, ref title @ ..] => games(Path::new(root), system, title.first().copied()),
         _ => {
-            eprintln!("usage: mistry serve\n       mistry on|off|status\n       mistry pin\n       mistry web [ROOT PORT]\n       mistry preview ROOT WIDTHxHEIGHT OUT.png home|FRAME.png [KEY...]\n       mistry games ROOT SYSTEM [TITLE]");
+            eprintln!("usage: mistry serve\n       mistry on|off|status\n       mistry pin\n       mistry shortcuts\n       mistry web [ROOT PORT]\n       mistry preview ROOT WIDTHxHEIGHT OUT.png home|FRAME.png [KEY...]\n       mistry games ROOT SYSTEM [TITLE]");
             process::exit(2);
         }
     };
@@ -174,6 +176,9 @@ fn librarian(events: Sender<Event>) -> Sender<&'static System> {
     let (jobs, queue) = mpsc::channel();
     thread::spawn(move || {
         device::give_way();
+        if let Err(e) = shortcuts::refresh(Path::new(ROOT)) {
+            eprintln!("cannot write the shortcuts: {e}");
+        }
         for system in queue {
             if events.send(Event::Games(system, shelf::read(Path::new(ROOT), system))).is_err() {
                 return;

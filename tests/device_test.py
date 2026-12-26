@@ -568,10 +568,51 @@ def home():
         check('and out again', state(), 'main=none', 'keys=1', 'outputs=2')
     finally:
         kb.close()
-        if kept is None:
-            os.remove(FAVOURITES)
-        else:
-            open(FAVOURITES, 'w').write(kept)
+        favourites_back(kept)
+
+
+def favourites_back(kept):
+    if kept is not None:
+        open(FAVOURITES, 'w').write(kept)
+    elif os.path.exists(FAVOURITES):
+        os.remove(FAVOURITES)
+    subprocess.run([SERVICE, 'shortcuts'], check=True)
+
+
+def favourites():
+    """Starts them from the classic menu, going to them with the keyboard."""
+    kept = open(FAVOURITES).read() if os.path.exists(FAVOURITES) else None
+    folder = '/media/fat/_Favourites'
+    if kept or os.path.exists(folder):
+        sys.exit('there are favourites already, and this test needs its own')
+    listing = subprocess.run([SERVICE, 'games', '/media/fat', '_Arcade'], stdout=subprocess.PIPE, universal_newlines=True)
+    arcade = next(line for line in listing.stdout.splitlines() if line.startswith('1942 (Revision B)'))
+    try:
+        with open(FAVOURITES, 'w') as f:
+            f.write('_Arcade\t%s\nSNES\tF-Zero (USA)\t%s\n' % (arcade, game('SNES', 'F-Zero (USA).sfc')))
+        subprocess.run([SERVICE, 'shortcuts'], check=True)
+        check('the shortcuts are there', '%s %s' % (os.listdir(folder + '/_Arcade'), os.listdir(folder + '/_SNES')), '1942.mra', 'F-Zero.mgl')
+        # Folders go first and by name; inside, the way back is the first one.
+        at = sorted(d for d in os.listdir('/media/fat') if d.startswith('_') and os.path.isdir('/media/fat/' + d)).index('_Favourites')
+        for name, below, core_name in (('the arcade one', 1, '1942'), ('the SNES one', 2, 'SNES')):
+            cmd('load_core /media/fat/menu.rbf', 9)
+            kb = Keyboard()
+            try:
+                kb.tap(F12, wait=1.5)
+                check_state('the classic menu is open', 'main=none')
+                kb.tap(*[DOWN] * at, wait=0.3)
+                for steps in (below, 1):
+                    kb.tap(ENTER, wait=1)
+                    kb.tap(*[DOWN] * steps, wait=0.3)
+                kb.tap(ENTER, wait=14)
+            finally:
+                kb.close()
+            seen = film(1.5)
+            check(name + ' starts from the classic menu', '%s, light %s' % (core(), max(sum(f) / max(len(f), 1) for f in seen) > 2), core_name, 'light True')
+    finally:
+        cmd('load_core /media/fat/menu.rbf', 9)
+        favourites_back(kept)
+        check('nothing is left', str(os.path.exists(folder)), 'False')
 
 
 if __name__ == '__main__':
@@ -579,7 +620,7 @@ if __name__ == '__main__':
         sys.exit('not in the menu core, somebody may be playing: ' + core())
     os.makedirs(OUT, exist_ok=True)
     try:
-        {'pause': pause, 'size': size, 'home': home, 'state-snes': state_snes, 'state-n64': state_n64, 'systems': systems, 'web': web, 'rows': rows}[sys.argv[1]]()
+        {'pause': pause, 'size': size, 'home': home, 'state-snes': state_snes, 'state-n64': state_n64, 'systems': systems, 'web': web, 'rows': rows, 'favourites': favourites}[sys.argv[1]]()
     except (Exception, SystemExit) as error:  # keep going: the MiSTer must end in the menu
         check('no exception', repr(error), 'none')
     print('FAILED: %s' % failures if failures else 'ALL OK')

@@ -10,6 +10,7 @@ use crate::canvas::{Image, Rect};
 use crate::library::{self, Encyclopedia, Game, List, System, SYSTEMS};
 use crate::scene::{Compositor, Node};
 use crate::shelf::{self, Title};
+use crate::shortcuts;
 use crate::states::{self, Slot, SLOTS};
 use crate::views::library::{Grid, Library};
 use crate::views::pause::{self, Osd, Pause, Row, SlotView};
@@ -718,6 +719,9 @@ impl App {
         let versions = self.title_of(game).map_or(vec![game.clone()], |title| title.all().cloned().collect());
         if let Err(e) = library::toggle_favourite(&self.root, &versions) {
             eprintln!("cannot save the favourites: {e}");
+        }
+        if let Err(e) = shortcuts::write(&self.root) {
+            eprintln!("cannot write the shortcuts: {e}");
         }
         self.favourites = List::Favourites.read_present(&self.root);
         // The tab itself stays until the library is opened again.
