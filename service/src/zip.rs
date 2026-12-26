@@ -102,13 +102,15 @@ pub struct Member {
     pub name: String,
     pub crc: u32,
     pub size: u64,
+    /// How much it takes in the zip.
+    pub packed: u64,
     method: u16,
-    packed: u64,
     at: u64,
 }
 
 pub struct Zip {
     file: fs::File,
+    pub comment: Vec<u8>,
     pub members: Vec<Member>,
 }
 
@@ -130,6 +132,7 @@ impl Zip {
             }
         }
         let end = tail.get(end?..)?;
+        let comment = end.get(22..)?.to_vec();
         let (length, start) = (u32_at(end, 12)?, u32_at(end, 16)?);
         if length > 16 << 20 {
             return None;
@@ -154,7 +157,7 @@ impl Zip {
             }
             at += 46 + (28..34).step_by(2).filter_map(|i| u16_at(header, i)).map(usize::from).sum::<usize>();
         }
-        Some(Zip { file, members })
+        Some(Zip { file, comment, members })
     }
 
     /// The bytes of a file inside as they are stored, up to `length`.
@@ -260,13 +263,14 @@ impl<W: Write> Writer<W> {
         Ok(())
     }
 
-    pub fn finish(mut self) -> io::Result<W> {
+    pub fn finish(mut self, comment: &[u8]) -> io::Result<W> {
         let start = u32::try_from(self.at).map_err(|_| io::ErrorKind::InvalidData)?;
-        let count = self.count.to_le_bytes();
-        let length = (self.directory.len() as u32).to_le_bytes();
         self.out.write_all(&self.directory)?;
-        self.out
-            .write_all(&[b"PK\x05\x06\0\0\0\0", &count[..], &count, &length, &start.to_le_bytes(), &[0; 2]].concat())?;
+        self.out.write_all(b"PK\x05\x06\0\0\0\0")?;
+        [self.count; 2].iter().try_for_each(|count| self.out.write_all(&count.to_le_bytes()))?;
+        [self.directory.len() as u32, start].iter().try_for_each(|n| self.out.write_all(&n.to_le_bytes()))?;
+        self.out.write_all(&(comment.len() as u16).to_le_bytes())?;
+        self.out.write_all(comment)?;
         Ok(self.out)
     }
 }

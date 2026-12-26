@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::arrange::{self, Wanted};
+use crate::arrange::{self, Progress};
 use crate::library::{self, Covers, Encyclopedia, Game, System, SYSTEMS};
 use crate::remote::{Address, Remote};
 use crate::watch::{News, Watch};
@@ -39,8 +39,8 @@ struct Site {
     uploads: AtomicU64,
     remote: Remote,
     index: Mutex<Index>,
-    /// One zip at a time: the card is slow, and the memory little.
-    arranging: Mutex<()>,
+    /// The system being put in order, or the last one. One at a time: the card is slow.
+    arranging: Arc<Mutex<Progress>>,
 }
 
 /// What is known of the systems, ready to send.
@@ -195,6 +195,7 @@ pub fn address() -> Option<String> {
 
 impl Site {
     fn open(root: &Path, delay: Duration) -> io::Result<Site> {
+        arrange::clean(root);
         Ok(Site {
             root: root.to_path_buf(),
             pin: pin(root)?,
@@ -205,7 +206,7 @@ impl Site {
             uploads: AtomicU64::new(0),
             remote: Remote::new(root, random_hex(16)?),
             index: Mutex::new(Index { watch: Watch::new(root.join("games")), known: HashMap::new() }),
-            arranging: Mutex::new(()),
+            arranging: Arc::default(),
         })
     }
 
@@ -329,6 +330,7 @@ impl Site {
                 fs::create_dir_all(place)?;
                 Ok(Reply::json("true"))
             }
+            ("GET", "arrange") => Ok(self.arranged()),
             ("POST", "arrange") => self.arrange(path, body),
             ("POST", "rename") => {
                 let to = request.query.get("to").map_or("", String::as_str);
@@ -612,37 +614,43 @@ impl Site {
         Ok(Reply::json("true"))
     }
 
-    /// Makes the zip of a game out of the files that the body lists: CRC32, path in the system and
-    /// name in the zip. They stay where they are.
-    fn arrange(&self, path: &str, body: &mut impl Read) -> Result<Reply, Reply> {
-        let (place, own) = self.place(path)?;
-        let parts: Vec<&str> = path.split('/').collect();
-        let [system, folder, name] = parts[..] else { return Err(Reply::error(400, "bad path")) };
-        let system = SYSTEMS.iter().find(|s| s.id == system && shown(s.id) && !own);
+    /// Starts putting a system in order as the body says, see `arrange::orders`. It goes on by itself,
+    /// as it may take minutes.
+    fn arrange(&self, system: &str, body: &mut impl Read) -> Result<Reply, Reply> {
+        let system = SYSTEMS.iter().find(|s| s.id == system && shown(s.id));
         let system = system.ok_or_else(|| Reply::error(403, "not the folder of a system"))?;
-        if !arrange::FOLDERS.contains(&folder) || !name.ends_with(".zip") || name.starts_with('.') {
-            return Err(Reply::error(400, "bad path"));
-        }
         let mut list = String::new();
-        body.take(1 << 20).read_to_string(&mut list)?;
-        let wanted: Option<Vec<Wanted>> = list.lines().map(Wanted::parse).collect();
-        let wanted = wanted.filter(|w| !w.is_empty()).ok_or_else(|| Reply::error(400, "bad list"))?;
-        for Wanted { from, to, .. } in &wanted {
-            self.place(from)?;
-            if to.contains(['/', '\\']) || to.starts_with('.') || !system.zips(from) || !system.zips(to) {
-                return Err(Reply::error(400, "not a game that can go in a zip"));
+        body.take(8 << 20).read_to_string(&mut list)?;
+        let orders = arrange::orders(&list, system).ok_or_else(|| Reply::error(400, "bad list"))?;
+        {
+            let mut progress = lock(&self.arranging);
+            if progress.running {
+                return Err(Reply::error(409, "it is already putting a system in order"));
             }
+            let total = 2 * orders.iter().map(|order| order.files.len()).sum::<usize>();
+            *progress = Progress { system: system.id, running: true, total, ..Progress::default() };
         }
-        let _turn = self.arranging.lock().unwrap_or_else(|e| e.into_inner());
-        let part = place.with_file_name(format!(".{}{PART}", self.uploads.fetch_add(1, Ordering::Relaxed)));
-        match arrange::gather(&system.folder(&self.root), &wanted, &part, &place) {
-            Ok(made) => Ok(Reply::json(format!("{{\"made\":{made}}}"))),
-            // Only about these files, so the others can go on.
-            Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidData) => {
-                Ok(Reply::json(format!("{{\"made\":false,\"refused\":{}}}", quoted(&e.to_string()))))
-            }
-            Err(e) => Err(e.into()),
-        }
+        let (root, shared) = (self.root.clone(), self.arranging.clone());
+        std::thread::spawn(move || {
+            // Behind the game and the menus.
+            // SAFETY: plain call; 0 is this thread.
+            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
+            let _end = Finished(shared.clone());
+            arrange::run(&root, system, &orders, &|change| change(&mut lock(&shared)));
+        });
+        Ok(self.arranged())
+    }
+
+    fn arranged(&self) -> Reply {
+        let Progress { system, running, done, total, made, refused, failed } = lock(&self.arranging).clone();
+        let refused: Vec<String> = refused.iter().map(|why| quoted(why)).collect();
+        Reply::json(format!(
+            "{{\"system\":{},\"running\":{running},\"done\":{done},\"total\":{total},\"made\":{made},\
+             \"refused\":[{}],\"failed\":{}}}",
+            quoted(system),
+            refused.join(","),
+            failed.map_or("null".into(), |why| quoted(&why))
+        ))
     }
 
     /// The files of the page itself.
@@ -678,6 +686,19 @@ impl Site {
 }
 
 const PART: &str = ".mistry-part";
+
+fn lock<T>(what: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    what.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Says that it is over, however it ends.
+struct Finished(Arc<Mutex<Progress>>);
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        lock(&self.0).running = false;
+    }
+}
 
 /// Folders of `games/` that the page shows.
 fn shown(folder: &str) -> bool {
@@ -962,32 +983,22 @@ mod tests {
 
         // Putting in order makes a zip and leaves the rest as it was.
         fs::write(root.join("games/SNES/Pack.zip"), b"").unwrap();
-        let list = "CBF43926\tF-Zero (USA).sfc\tF-Zero (USA).sfc\n";
-        let arrange = |path: &str, list: &str| {
-            let (status, _, body) =
-                client.ask("POST", &format!("/api/arrange?path={path}"), "X-Mistry: 1\r\n", list.as_bytes());
-            (status, String::from_utf8(body).unwrap())
+        let list = "Originals.zip\tCBF43926\tF-Zero (USA).sfc\tF-Zero (USA).sfc\n";
+        let arrange = |system: &str, list: &str| {
+            let status = client.change("POST", &format!("/api/arrange?path={system}"), list.as_bytes());
+            while client.get("/api/arrange").1.contains("\"running\":true") {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            (status, client.get("/api/arrange").1)
         };
-        assert_eq!(arrange("SNES/Originals/F-Zero.zip", list), (200, "{\"made\":true}".into()));
-        assert_eq!(arrange("SNES/Originals/F-Zero.zip", list), (200, "{\"made\":false}".into()));
+        let answer =
+            "{\"system\":\"SNES\",\"running\":false,\"done\":2,\"total\":2,\"made\":1,\"refused\":[],\"failed\":null}";
+        assert_eq!(arrange("SNES", list), (200, answer.into()));
         assert!(root.join("games/SNES/F-Zero (USA).sfc").exists());
-        assert!(client.get("/api/games?path=SNES").1.contains("Originals/F-Zero.zip/F-Zero (USA).sfc"));
-        assert!(arrange("SNES/Originals/Other.zip", &list.replace("CB", "00")).1.contains("refused"));
-        for (path, list) in [
-            ("SNES/F-Zero.zip", list),
-            ("SNES/Other/F-Zero.zip", list),
-            ("SNES/Originals/F-Zero.sfc", list),
-            ("SNES/Originals/../../a.zip", list),
-            ("SNES/Originals/a.zip", ""),
-            ("SNES/Originals/a.zip", "CBF43926\t../../MiSTer.sfc\ta.sfc"),
-            ("SNES/Originals/a.zip", "CBF43926\tF-Zero (USA).sfc\tb/a.sfc"),
-            ("SNES/Originals/a.zip", "CBF43926\tF-Zero (USA).sfc\ta.exe"),
-        ] {
-            assert_eq!(arrange(path, list).0, 400, "{path} {list}");
-        }
-        assert_eq!(arrange("Windows/Originals/a.zip", list).0, 403);
-        assert_eq!(arrange("PSX/Originals/a.zip", "CBF43926\ta.cue\ta.cue").0, 400);
-        assert_eq!(fs::read_dir(root.join("games/SNES/Originals")).unwrap().count(), 1);
+        assert!(client.get("/api/games?path=SNES").1.contains("Originals.zip/F-Zero (USA).sfc"));
+        assert!(arrange("SNES", &list.replace("CB", "00")).1.contains("\"refused\":[\"F-Zero"));
+        assert_eq!(arrange("SNES", "Originals.zip\t1\t../a.sfc\ta.sfc").0, 400);
+        assert_eq!(arrange("Windows", list).0, 403);
 
         // Its own notes, in Mistry's folder.
         assert_eq!(client.change("PUT", "/api/file?path=.meta/SNES/a.json", b"{"), 200);

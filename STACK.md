@@ -34,6 +34,7 @@ where `ROOT` is a folder laid out like the SD card.
 
 - Never move, rename or delete anything in `games/`, `saves/` or `savestates/`.
 - The web server is off until the player turns it on, needs a PIN, and can only add files to `games/`. Putting a system
-  in order (`service/src/arrange.rs`) also only adds: it makes new zips and leaves the files they are made of.
+  in order (`service/src/arrange.rs`) makes new zips and leaves the files they are made of. The only zips it replaces
+  or deletes are its own (their comment says so), once every game in them is in the new ones.
 - Never replace `/media/fat/MiSTer`. Back up `MiSTer.ini` before editing it.
 - Never load a core unless the MiSTer is in the menu: somebody may be playing.
