@@ -10,7 +10,7 @@ makes zips with each game and its versions, leaving the files they come from as 
 
 ## Install
 
-There is only a [test version](https://github.com/jgermade/mistry/releases/tag/v0.1.4) for now.
+There is only a [test version](https://github.com/jgermade/mistry/releases/tag/v0.1.5) for now.
 
 1. Copy the `downloader_mistry.ini` of that page to the root of the SD card, next to `downloader.ini`.
 2. Run `update_all` or `update` from the Scripts menu. Nothing changes yet: Mistry is installed, but off.
@@ -20,6 +20,9 @@ The menu button goes from Home to the classic menu, then to its settings, and th
 
 X in Home makes a game a favourite. Held for half a second, it opens the lists of the game, where you can make your own.
 A list goes away with its last game.
+
+On the web page a star makes a game a favourite, also on the TV. "Select" picks games of any system, to copy a list of
+where they are.
 
 Both are in the classic menu too, by system, in `Favourites` and `Lists`. They are launch files in `_Favourites` and
 `_Lists`, on the SD card, and work with Mistry off as well. Mistry only changes and deletes the ones that it wrote.
