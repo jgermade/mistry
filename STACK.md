@@ -13,7 +13,7 @@
   `scripts/build-release.sh TAG` puts a release and its Downloader database (`tools/release.py`) in
   `.build/release`; publishing it is manual. `MiSTer.ini` is edited by `service/src/install.rs`.
 - `tests/device_test.py` — runs on a MiSTer through `scripts/device-test.sh`, from the menu core. Needs
-  F-Zero, Goof Troop and Super Mario World in `games/SNES`, Super Mario 64 in `games/N64`, and for `systems`
+  F-Zero, Goof Troop and Super Mario World in `games/SNES` (loose or in Mistry's `Originals.zip`), Super Mario 64 in `games/N64`, and for `systems`
   the games it names.
 
 ## Verification commands

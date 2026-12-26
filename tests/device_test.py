@@ -2,7 +2,7 @@
 
 python3 device_test.py pause|size|home|state-snes|state-n64|systems|web|rows    Screens go to /tmp/mistry-test/. Always returns to the menu core.
 """
-import fcntl, glob, mmap, os, signal, struct, subprocess, sys, time
+import fcntl, glob, mmap, os, signal, struct, subprocess, sys, time, zipfile, zlib
 import urllib.error, urllib.request
 
 UP, LEFT, RIGHT, DOWN, ENTER, ESC, F12 = 103, 105, 106, 108, 28, 1, 88
@@ -140,6 +140,15 @@ def snes_slot():
     return 1 if max(dates) >= '20250707' else 0
 
 
+def snes_game(name):
+    """Where a game is in games/SNES: loose, or in the zip that Mistry made."""
+    folder = '/media/fat/games/SNES'
+    if os.path.exists(folder + '/' + name):
+        return name
+    with zipfile.ZipFile(folder + '/Originals.zip') as made:
+        return 'Originals.zip/' + min((n for n in made.namelist() if n.split('/')[-1] == name), key=len)
+
+
 def start(system, delay, index, path, wait):
     with open('/tmp/mistry_test.mgl', 'w') as f:
         f.write('<mistergamedescription>\n<rbf>_Console/%s</rbf>\n'
@@ -149,7 +158,7 @@ def start(system, delay, index, path, wait):
 
 
 def start_snes():
-    start('SNES', 2, snes_slot(), 'F-Zero (USA).sfc', 12)
+    start('SNES', 2, snes_slot(), snes_game('F-Zero (USA).sfc'), 12)
     return check('SNES runs on the Mistry build', core() + ' ' + main_exe(), 'SNES', 'mistry')
 
 
@@ -311,13 +320,14 @@ def states(system, delay, index, path, boot, later, slot=2):
     `boot` and `later` are seconds into the game when the picture is clearly different.
     """
     pattern = '/media/fat/savestates/%s/*' % system
+    name = os.path.splitext(os.path.basename(path))[0]
     mine = '/media/fat/mistry/test-states'
     known = open(mine).read().splitlines() if os.path.exists(mine) else []
     others = [f for f in glob.glob(pattern) if f not in known]
     if others:
         sys.exit('save states that are not from this test, not touching them: %s' % others)
     with open(mine, 'a') as f:
-        f.write('/media/fat/savestates/%s/%s_%d.ss\n' % (system, os.path.splitext(path)[0], slot))
+        f.write('/media/fat/savestates/%s/%s_%d.ss\n' % (system, name, slot))
     before = time.time()
     start(system, delay, index, path, boot)
     check('the game runs on the Mistry build', core() + ' ' + main_exe(), system, 'mistry')
@@ -329,7 +339,7 @@ def states(system, delay, index, path, boot, later, slot=2):
         time.sleep(later)
         files = [(os.path.basename(f), os.path.getsize(f)) for f in glob.glob(pattern) if os.path.getmtime(f) >= before - 2]
         check('one file on the SD card', '%d %s' % (len(files), files), '1 [', '_%d.ss' % slot)
-        shot = '/media/fat/mistry/states/%s/%s_%d.png' % (system, os.path.splitext(path)[0], slot)
+        shot = '/media/fat/mistry/states/%s/%s_%d.png' % (system, name, slot)
         check('its picture is kept', '%d s old' % (time.time() - os.path.getmtime(shot)), '')
         moved = distance(saved, film(1))
         check('the game moved on', '%s difference %.1f' % (moved > 6, moved), 'True')
@@ -353,7 +363,7 @@ def states(system, delay, index, path, boot, later, slot=2):
 
 
 def state_snes():
-    states('SNES', 2, snes_slot(), 'Super Mario World (USA).sfc', 12, 12)
+    states('SNES', 2, snes_slot(), snes_game('Super Mario World (USA).sfc'), 12, 12)
 
 
 def state_n64():
@@ -447,12 +457,16 @@ def web():
         cookie = ask('/api/login', 'POST', pin)[2].split(';')[0]
         check('the PIN opens it', cookie[:7], 'mistry=')
         check('the page is there', str(b'id="app"' in ask('/', cookie=cookie)[1]), 'True')
-        check('it lists games', ask('/api/list?path=SNES', cookie=cookie)[1].decode()[:4000], 'F-Zero (USA).sfc')
-        game = '/api/file?path=SNES/F-Zero%20(USA).sfc'
+        # The smallest file that is there for sure: a game, or one of the zips that Mistry made.
+        name = next(n for n in ('F-Zero (USA).sfc', 'Modern.zip') if os.path.exists('/media/fat/games/SNES/' + n))
+        path = '/media/fat/games/SNES/' + name
+        check('it lists games', ask('/api/list?path=SNES', cookie=cookie)[1].decode()[:4000], name)
+        game = '/api/file?path=SNES/' + name.replace(' ', '%20')
         begin = time.time()
         check('it identifies one', '%s in %.2f s' % (
-            ask('/api/crc32?path=SNES/F-Zero%20(USA).sfc', cookie=cookie)[1].decode(), time.time() - begin), 'AA0E31DE')
-        size = os.path.getsize('/media/fat/games/SNES/F-Zero (USA).sfc')
+            ask(game.replace('file', 'crc32'), cookie=cookie)[1].decode(), time.time() - begin),
+            '%08X' % zlib.crc32(open(path, 'rb').read()))
+        size = os.path.getsize(path)
         # A file of this test, taken away by the test itself.
         mine = '/media/fat/games/SNES/mistry-device-test.bin'
         data = os.urandom(1 << 20)
@@ -468,7 +482,7 @@ def web():
                     os.remove(mine)
         check('it does not delete games', str(ask(game, 'DELETE', cookie=cookie)[0]), '403')
         check('it does not replace games', str(ask(game, 'PUT', b'x', cookie)[0]), '409')
-        check('the game is as it was', str(os.path.getsize('/media/fat/games/SNES/F-Zero (USA).sfc') == size), 'True')
+        check('the game is as it was', str(os.path.getsize(path) == size), 'True')
         kb.tap(ENTER, wait=0.8)
         check('it stops', '%s %s' % (ask('/')[0], os.path.exists(mark)), '0 False')
     finally:
