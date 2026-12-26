@@ -254,10 +254,10 @@ index 0000000..3073721
 +}
 diff --git a/src/helpers/mister-plan.test.ts b/src/helpers/mister-plan.test.ts
 new file mode 100644
-index 0000000..28b70db
+index 0000000..8d2df41
 --- /dev/null
 +++ b/src/helpers/mister-plan.test.ts
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,169 @@
 +import { describe, expect, it } from 'vitest';
 +import type { MisterGame } from './mister-library';
 +import { DEFAULT_LAYOUT, parseLayout, planOf, planText, zipsOf, zipsToMake, type Known, type Layout, type Plan } from './mister-plan';
@@ -315,6 +315,29 @@ index 0000000..28b70db
 +    const there = planOf([game('Originals.zip/Ristar (Europe).smd', 'X1', 'R1')], known);
 +    expect(zipsToMake(there, DEFAULT_LAYOUT)[0].files).toMatchObject([{ to: 'Ristar (Europe).md', crc: 'R1' }]);
 +    expect(zipsToMake(planOf([loose[0], game('Originals.zip/Ristar (Europe).md', 'R1')], known), DEFAULT_LAYOUT)).toEqual([]);
++  });
++
++  it('gives NES games the header they need', () => {
++    const header = { bytes: '020112080000700000000001', crc: 'GOOD' };
++    const known = () => ({ game: 'Zelda', official: 'Zelda (USA).nes', header });
++    const twice: MisterGame = { ...game('twice.nes', 'X3', 'B3'), inner: ['=0000000A', ''] };
++    const plan = planOf([game('zelda.nes', 'X1', '0000000A'), game('zelda2.nes', 'X2', '0000000A'), twice], known);
++    expect(plan.originals[0].files).toEqual([{ from: 'zelda.nes', to: 'Zelda (USA).nes', sure: true, crc: 'GOOD', header: header.bytes }]);
++    expect(plan.repeated).toEqual([{ path: 'twice.nes', same: 'zelda.nes' }, { path: 'zelda2.nes', same: 'zelda.nes' }]);
++    expect(planOf([game('Originals.zip/Zelda (USA).nes', 'GOOD', '0000000A')], known).originals[0].files[0].header).toBeUndefined();
++  });
++
++  it('writes in full the names without spaces', () => {
++    const known = () => ({ game: 'Ms. Pac-Man', plain: true });
++    const names = ['Ms_pacman.nes', 'MsPac-Man(Unl).nes', 'MSPAC.NES', 'Ms Pacman Hack.nes'].map((one, i) => game(one, `X${i}`));
++    expect(planOf(names, known).originals[0].files.map((one) => one.to).sort()).toEqual(['Ms Pacman Hack.nes', 'Ms. Pac-Man (Unl).nes', 'Ms. Pac-Man [MSPAC].nes', 'Ms. Pac-Man.nes']);
++    expect(planOf([game('Originals.zip/Ms_pacman.nes', 'X')], known).originals[0].files[0].to).toBe('Ms_pacman.nes');
++  });
++
++  it('keeps the headers of a NES game when nobody knows the right one', () => {
++    const plan = planOf([game('Mario 1.nes', 'X1', 'B'), game('Mario 2.nes', 'X2', 'B'), game('p.zip/Mario 1.nes', 'X1', 'B')], know);
++    expect(plan.originals[0].files.map((one) => one.from)).toEqual(['Mario 1.nes', 'Mario 2.nes']);
++    expect(plan.repeated).toEqual([{ path: 'p.zip/Mario 1.nes', same: 'Mario 1.nes' }]);
 +  });
 +
 +  it('puts together the names of a game in several countries', () => {
@@ -406,10 +429,10 @@ index 0000000..28b70db
 +});
 diff --git a/src/helpers/mister-plan.ts b/src/helpers/mister-plan.ts
 new file mode 100644
-index 0000000..774e1db
+index 0000000..f843e7e
 --- /dev/null
 +++ b/src/helpers/mister-plan.ts
-@@ -0,0 +1,258 @@
+@@ -0,0 +1,282 @@
 +/**
 + * How the games of a system would be put in order: one zip per game with all its versions, the
 + * ones of its time in a folder and the ones made later in another. It only says so: nothing here
@@ -430,8 +453,12 @@ index 0000000..774e1db
 +  same?: string;
 +  /** Its own name does not say the game. */
 +  unnamed?: boolean;
++  /** Files of its system are often from collections that wrote names without spaces. */
++  plain?: boolean;
 +  /** Every release of the game is a modern one. */
 +  modern?: boolean;
++  /** For a NES game, the header it needs and the checksum it has with it. */
++  header?: { bytes: string; crc: string };
 +}
 +
 +export interface PlanFile {
@@ -442,6 +469,8 @@ index 0000000..774e1db
 +  sure: boolean;
 +  /** Of the file as it will be in the zip. Without it, it cannot be put anywhere. */
 +  crc: string | null;
++  /** The one the MiSTer has to give it, when it has another. */
++  header?: string;
 +}
 +
 +export interface PlanZip {
@@ -482,6 +511,9 @@ index 0000000..774e1db
 +
 +/** With its bytes out of place, as some copiers of Mega Drive games left them. The MiSTer puts them back in the zip. */
 +const isSwapped = (game: MisterGame) => Boolean(game.bare) && /\.(?:smd|md|gen|bin)$/i.test(game.path);
++
++/** The checksum of a NES game that has parts of it twice, without them. */
++export const shortOf = (game: Pick<MisterGame, 'inner'>) => /^=([0-9A-F]{8})$/.exec(game.inner?.[0] ?? '')?.[1];
 +
 +/** Discs jump around in their files, which cannot be done inside a zip. */
 +export const isDisc = (path: string) => /\.(?:cue|chd)$/i.test(path);
@@ -526,6 +558,15 @@ index 0000000..774e1db
 +  };
 +}
 +
++/** As "Ms_pacman(Unl).nes" of old collections, which has no spaces: "Ms. Pac-Man (Unl).nes". */
++function ownName(itself: string, name: string, { unnamed, plain }: Known): string {
++  const [, title, tags] = /^([^([]*)(.*)$/.exec(stemOf(itself))!;
++  const rough = plain && !title.trim().includes(' ');
++  const same = lettersOf(title) === lettersOf(name);
++  if (rough && same) return `${name}${tags && ` ${tags}`}${extensionOf(itself)}`;
++  return rough || (unnamed && !lettersOf(itself).startsWith(lettersOf(name))) ? `${name} [${stemOf(itself)}]${extensionOf(itself)}` : itself;
++}
++
 +/** The files of each game go from the best one to play to the least. */
 +export function planOf(
 +  games: readonly MisterGame[],
@@ -536,7 +577,7 @@ index 0000000..774e1db
 +  plan.there = games.filter((game) => isInOrder(game.path)).map((game) => mark(game.path, game.crc));
 +  const same = new Map<string, MisterGame[]>();
 +  for (const game of games) {
-+    const sum = game.bare ?? game.crc;
++    const sum = shortOf(game) ?? game.bare ?? game.crc;
 +    // Without a checksum nothing says that it is the same as another.
 +    const key = isDisc(game.path) || ODD.test(game.path) || !sum ? `path:${game.path}` : sum;
 +    same.set(key, [...(same.get(key) ?? []), game]);
@@ -544,33 +585,39 @@ index 0000000..774e1db
 +
 +  const zips = { originals: new Map<string, PlanZip>(), modern: new Map<string, PlanZip>() };
 +  const names = new Map<PlanFile, string>();
-+  for (const copies of same.values()) {
-+    const found = copies.map((game) => (isDisc(game.path) || ODD.test(game.path) || !game.crc ? undefined : know(game)));
++  for (const all of same.values()) {
++    const found = all.map((game) => (isDisc(game.path) || ODD.test(game.path) || !game.crc ? undefined : know(game)));
 +    const known = found.find((one) => one?.official) ?? found.find(Boolean);
-+    const [kept, ...others] = [...copies].sort(betterFirst(known?.official));
-+    // The main version is twice in its zip on purpose.
-+    const home = IN_ORDER.exec(kept.path)?.[0];
-+    for (const other of others) if (!home || !other.path.startsWith(home)) plan.repeated.push({ path: other.path, same: kept.path });
-+    if (!known) {
-+      plan.left.push(kept.path);
-+      continue;
++    // The header of a NES game says how to run it. When nobody knows the right one, each is kept.
++    const headers = all[0].bare && !known?.header && all.every((game) => /\.nes$/i.test(game.path));
++    const kinds = headers ? [...new Set(all.map((game) => game.crc))].map((crc) => all.filter((game) => game.crc === crc)) : [all];
++    for (const copies of kinds) {
++      const [kept, ...others] = [...copies].sort(betterFirst(known?.official));
++      // The main version is twice in its zip on purpose.
++      const home = IN_ORDER.exec(kept.path)?.[0];
++      for (const other of others) if (!home || !other.path.startsWith(home)) plan.repeated.push({ path: other.path, same: kept.path });
++      if (!known) {
++        plan.left.push(kept.path);
++        continue;
++      }
++      const { game, official } = known;
++      const name = sanitizeName(game).replace(/^\.+/, '');
++      const itself = baseOf(kept.path).replace(/^\.+/, '');
++      // Its zip may have had another name than the file, and once it is in one of these it has the right one.
++      const own = isInOrder(kept.path) ? itself : ownName(itself, game.split('&').map(sanitizeName).join('&').replace(/^\.+/, ''), known);
++      // With a header it is not quite the catalogue's file, and the extension may say so.
++      const swapped = isSwapped(kept);
++      const extension = official && (swapped || !kept.bare) ? extensionOf(official) : swapped ? '.md' : extensionOf(own);
++      const to = `${stemOf(official ?? own)}${extension}`;
++      const kind = isModern(official ?? own) || (!official && known.modern) ? 'modern' : 'originals';
++      const key = (known.same ?? name).toLowerCase();
++      const zip = zips[kind].get(key) ?? { name: '', files: [] };
++      const file: PlanFile = { from: kept.path, to, sure: Boolean(official), crc: swapped ? kept.bare! : (known.header?.crc ?? kept.crc) };
++      if (known.header && known.header.crc !== kept.crc) file.header = known.header.bytes;
++      zip.files.push(file);
++      names.set(file, name);
++      zips[kind].set(key, zip);
 +    }
-+    const { game, official } = known;
-+    const name = sanitizeName(game).replace(/^\.+/, '');
-+    const itself = baseOf(kept.path).replace(/^\.+/, '');
-+    // Its zip may have had another name than the file, and once it is in one of these it has the right one.
-+    const own = known.unnamed && !lettersOf(itself).startsWith(lettersOf(name)) ? `${name} [${stemOf(itself)}]${extensionOf(itself)}` : itself;
-+    // With a header it is not quite the catalogue's file, and the extension may say so.
-+    const swapped = isSwapped(kept);
-+    const extension = official && (swapped || !kept.bare) ? extensionOf(official) : swapped ? '.md' : extensionOf(own);
-+    const to = `${stemOf(official ?? own)}${extension}`;
-+    const kind = isModern(official ?? own) || (!official && known.modern) ? 'modern' : 'originals';
-+    const key = (known.same ?? name).toLowerCase();
-+    const zip = zips[kind].get(key) ?? { name: '', files: [] };
-+    const file: PlanFile = { from: kept.path, to, sure: Boolean(official), crc: swapped ? kept.bare! : kept.crc };
-+    zip.files.push(file);
-+    names.set(file, name);
-+    zips[kind].set(key, zip);
 +  }
 +
 +  const byName = new Intl.Collator('en', { numeric: true, sensitivity: 'base' }).compare;
@@ -617,7 +664,7 @@ index 0000000..774e1db
 +export interface NewZip {
 +  /** From the folder of the system. */
 +  path: string;
-+  files: Pick<PlanFile, 'crc' | 'from' | 'to'>[];
++  files: Pick<PlanFile, 'crc' | 'from' | 'to' | 'header'>[];
 +}
 +
 +/** All the zips of a system in order. */
@@ -824,7 +871,7 @@ index 9e21ce5..3c7c83a 100644
  
 diff --git a/src/lib/MisterAdapter.ts b/src/lib/MisterAdapter.ts
 new file mode 100644
-index 0000000..8f6c83f
+index 0000000..bdfaa67
 --- /dev/null
 +++ b/src/lib/MisterAdapter.ts
 @@ -0,0 +1,168 @@
@@ -932,7 +979,7 @@ index 0000000..8f6c83f
 +
 +  /** Makes zips out of games that are on the card already, which stay where they are. It goes on by itself. */
 +  async arrange(system: string, zips: readonly NewZip[]): Promise<void> {
-+    const body = zips.flatMap(({ path, files }) => files.map(({ crc, from, to }) => [path, crc, from, to].join('\t'))).join('\n');
++    const body = zips.flatMap(({ path, files }) => files.map(({ crc, from, to, header }) => [path, crc, from, to, ...(header ? [header] : [])].join('\t'))).join('\n');
 +    await this.call('POST', 'arrange', { path: system }, { body });
 +  }
 +
@@ -998,10 +1045,10 @@ index 0000000..8f6c83f
 +}
 diff --git a/src/lib/MisterCovers.test.ts b/src/lib/MisterCovers.test.ts
 new file mode 100644
-index 0000000..bcbd591
+index 0000000..2b1880d
 --- /dev/null
 +++ b/src/lib/MisterCovers.test.ts
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,124 @@
 +import { describe, expect, it } from 'vitest';
 +import type { MisterGame } from '../helpers/mister-library';
 +import { groupDatGames } from '../helpers/rom-grouping';
@@ -1058,6 +1105,15 @@ index 0000000..bcbd591
 +    expect(find({ title: 'Adventure Island 2', crc: null })?.group.title).toBe('Adventure Island II');
 +    expect(find({ title: 'AdventureIsland2(U)', crc: null })?.titled).toBe(true);
 +    expect(find({ title: 'Mega Man 10', crc: null })).toBeUndefined();
++  });
++
++  it('knows NES games by what follows them, and without what they have twice', () => {
++    const nes = gameFinder(groupDatGames([dat('Contra (USA)', 'BBBB0001'), dat('Chiller (USA)', 'BBBB0002'), dat("Bump 'n' Jump (USA)", 'BBBB0003')]), {}, [['Chiller', 'CHIlLERS']]);
++    const found = (title: string, code = '', inner = '') => nes({ title, crc: 'FF', bare: 'FE', inner: [code, inner] });
++    expect(found('x', '=BBBB0001')?.file?.name).toBe('Contra (USA)');
++    expect(found('ContraE', '', "Contra - E  (Vimm's Lair - http://vimm.net)")?.group.title).toBe('Contra');
++    expect(found('x', '', 'CHIlLERS From MINDRAPE and EFX')?.group.title).toBe('Chiller');
++    expect(found('Bump_&_jump')?.group.title).toBe("Bump 'n' Jump");
 +  });
 +
 +  it('falls back to the name, however it is written', () => {
@@ -1119,16 +1175,17 @@ index 0000000..bcbd591
 +});
 diff --git a/src/lib/MisterCovers.ts b/src/lib/MisterCovers.ts
 new file mode 100644
-index 0000000..2ffe880
+index 0000000..b52ff7e
 --- /dev/null
 +++ b/src/lib/MisterCovers.ts
-@@ -0,0 +1,311 @@
+@@ -0,0 +1,328 @@
 +import { coverFileNameOf, coverKeyOf, coversOf, pickCover, storableCoversOf, type PublishedCover } from '../helpers/rom-covers';
 +import { normalizeRomanNumerals, parseGameName, type DatGame, type GameGroup, type GameVariant } from '../helpers/rom-grouping';
 +import { regionsOf, type Region } from '../helpers/rom-regions';
 +import { CoverService } from './CoverService';
 +import { GameCatalogService } from './GameCatalogService';
 +import type { MisterGame } from '../helpers/mister-library';
++import { shortOf } from '../helpers/mister-plan';
 +import { META_DIR } from './RomLibraryService';
 +import type { StorageNode } from './StorageService';
 +
@@ -1136,8 +1193,8 @@ index 0000000..2ffe880
 +
 +/** Titles as people write them: no accents, articles, punctuation or tags, nor what was done to them. */
 +function looseTitle(name: string): string {
-+  const title = name.replace(/[([].*$| PAL-to-\S*NTSC.*$/, '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
-+  return title.replace(/&/g, ' and ').replace(/\b(the|a|an)\b/g, ' ').replace(/[^\p{L}\p{N}]+/gu, '');
++  const title = name.replace(/_/g, ' ').replace(/[([].*$| PAL-to-\S*NTSC.*$/, '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
++  return title.replace(/&|\bn\b/g, ' and ').replace(/\b(the|a|an)\b/g, ' ').replace(/[^\p{L}\p{N}]+/gu, '');
 +}
 +
 +export interface Match {
@@ -1196,10 +1253,21 @@ index 0000000..2ffe880
 +
 +/** The games sold with another name in some countries, which their checksums and codes do not always tell. */
 +export async function namesFor(system: string): Promise<readonly (readonly string[])[]> {
-+  if (!['MegaDrive', 'SNES'].includes(system)) return [];
++  if (!['MegaDrive', 'NES', 'SNES'].includes(system)) return [];
 +  const response = await fetch(`${import.meta.env.BASE_URL}datasets/${system}/names.json`).catch(() => undefined);
 +  return response?.ok ? ((await response.json()) as string[][]) : [];
 +}
++
++/** The header that NES games need, by the checksum without it. See `tools/headers.py` of Mistry. */
++export async function headersFor(system: string): Promise<ReadonlyMap<string, string>> {
++  if (system !== 'NES') return new Map();
++  const response = await fetch(`${import.meta.env.BASE_URL}datasets/${system}/headers.json`).catch(() => undefined);
++  const headers = response?.ok ? ((await response.json()) as Record<string, string[]>) : {};
++  return new Map(Object.entries(headers).flatMap(([header, crcs]) => crcs.map((crc) => [crc, header] as const)));
++}
++
++/** What those who dumped NES games signed after the title. */
++const signed = (title: string) => title.replace(/\s*(?:\(Vimm's|-=-|(?:- )?released by\b|from mindrape\b|fo?e?r iNES\b).*$/i, '').replace(/ - E$/, '');
 +
 +/** Music put in a ROM with a tool, which is named after the game it is from. */
 +const isMusic = (game: Pick<MisterGame, 'inner'>) => /^VGM PLAYER/i.test(game.inner?.[1] ?? '');
@@ -1207,7 +1275,7 @@ index 0000000..2ffe880
 +/**
 + * Finds what a file is: by its checksum when it has one the catalogue knows, else by its name, else by the code inside.
 + */
-+export function gameFinder(catalogue: readonly GameGroup[], codes: Codes = {}) {
++export function gameFinder(catalogue: readonly GameGroup[], codes: Codes = {}, names: readonly (readonly string[])[] = []) {
 +  const byCRC = new Map<string, Match>();
 +  const byTitle = new Map<string, Match>();
 +  // "Advance Wars 2" for "Advance Wars 2 - Black Hole Rising", unless several start like that.
@@ -1235,6 +1303,11 @@ index 0000000..2ffe880
 +      for (const file of variant.files) byCRC.set(file.crc.toUpperCase(), { group, variant, file });
 +    }
 +  }
++  // Names that the catalogue does not have.
++  for (const all of names) {
++    const group = all.map((name) => byTitle.get(looseTitle(name))?.group).find(Boolean);
++    for (const name of group ? all : []) if (!byTight.has(tightTitle(name))) addTight(name, group!);
++  }
 +  const byCode = (game: Pick<MisterGame, 'title' | 'inner'>): Match | undefined => {
 +    const key = codeKey(game.inner?.[0] ?? '');
 +    const groups = [...new Set((key ? (codes[key] ?? []) : []).flatMap((crc) => byCRC.get(crc)?.group ?? []))];
@@ -1252,7 +1325,7 @@ index 0000000..2ffe880
 +  const byInner = ({ inner }: Pick<MisterGame, 'inner'>): Match | undefined => {
 +    if (!inner || codeKey(inner[0])) return undefined;
 +    if (byStated.has(inner[1])) return byStated.get(inner[1]);
-+    const said = tightTitle(inner[1]);
++    const said = tightTitle(signed(inner[1]));
 +    const whole = byTight.get(said)?.group;
 +    const cut = !whole && inner[1].length >= 19 ? new Set(groups.filter((one) => one.name.startsWith(said)).map((one) => one.group)) : [];
 +    const [group] = whole ? [whole] : [...cut].slice(0, new Set(cut).size === 1 ? 1 : 0);
@@ -1261,7 +1334,7 @@ index 0000000..2ffe880
 +    return match;
 +  };
 +  return (game: Pick<MisterGame, 'title' | 'crc' | 'bare' | 'inner'>): Match | undefined => {
-+    const known = (game.crc ? byCRC.get(game.crc) : undefined) ?? (game.bare ? byCRC.get(game.bare) : undefined);
++    const known = (game.crc ? byCRC.get(game.crc) : undefined) ?? (game.bare ? byCRC.get(game.bare) : undefined) ?? byCRC.get(shortOf(game) ?? '');
 +    if (known || isMusic(game)) return known;
 +    const title = looseTitle(game.title);
 +    return byTitle.get(title) ?? byTight.get(tightTitle(game.title)) ?? byCode(game) ?? byInner(game) ?? byStart.get(title);
@@ -1285,7 +1358,7 @@ index 0000000..2ffe880
 +    else if (other && idOf(other.group) !== idOf(match.group)) known.set(title, undefined);
 +  };
 +  // A code says more than this title.
-+  const stated = (game: MisterGame) => (game.inner && !codeKey(game.inner[0]) ? tightTitle(game.inner[1]) : '');
++  const stated = (game: MisterGame) => (game.inner && !codeKey(game.inner[0]) ? tightTitle(signed(game.inner[1])) : '');
 +  for (const game of games) {
 +    const match = find(game);
 +    if (!match?.file) continue;
@@ -1386,9 +1459,9 @@ index 0000000..2ffe880
 +  order: readonly Region[],
 +  onProgress: (done: number, total: number) => void,
 +): Promise<{ found: number; total: number }> {
-+  const [games, catalogues, codes] = await Promise.all([node.misterGames(system), cataloguesFor(system), codesFor(system)]);
-+  const found = gameFinder(catalogues.flatMap((one) => one.catalogue), codes);
-+  const namesake = namesakes(games, found, await namesFor(system));
++  const [games, catalogues, codes, names] = await Promise.all([node.misterGames(system), cataloguesFor(system), codesFor(system), namesFor(system)]);
++  const found = gameFinder(catalogues.flatMap((one) => one.catalogue), codes, names);
++  const namesake = namesakes(games, found, names);
 +  const find = (game: MisterGame) => found(game) ?? namesake(game);
 +  const fallbacks = await Promise.all(catalogues.map((one) => GameCatalogService.coversOf(one.system)));
 +  const boxes = await boxesOf(catalogues.flatMap((one) => one.catalogue));
@@ -1434,22 +1507,56 @@ index 0000000..2ffe880
 +  }
 +  return { found: lines.length, total: games.length };
 +}
+diff --git a/src/lib/MisterPlans.test.ts b/src/lib/MisterPlans.test.ts
+new file mode 100644
+index 0000000..503c6fe
+--- /dev/null
++++ b/src/lib/MisterPlans.test.ts
+@@ -0,0 +1,27 @@
++import { describe, expect, it } from 'vitest';
++import type { MisterGame } from '../helpers/mister-library';
++import { groupDatGames } from '../helpers/rom-grouping';
++import { planOf } from '../helpers/mister-plan';
++import { knower } from './MisterPlans';
++
++const game = (path: string, crc: string, bare: string): MisterGame => ({ title: path, group: path, path, crc, bare, cover: null, facts: ['', '', '', ''] });
++const file = (fileName: string, crc: string) => ({ name: fileName.slice(0, -4), fileName, size: 1, crc });
++
++describe('the header of a NES game', () => {
++  const catalogue = groupDatGames([file('Zelda (USA).nes', 'aaaa0001'), file('Zelda (USA).unh', 'aaaa0002'), file('Tetris (USA).nes', 'aaaa0003'), file('Tetris (USA).unh', 'aaaa0004')]);
++  const bytes = '020112080000700000000001';
++  const plan = (...games: MisterGame[]) => planOf(games, knower(games, catalogue, {}, [], new Map([['AAAA0002', bytes]])));
++
++  it('is put when it has another, and then it is in order', () => {
++    const wrong = game('zelda.nes', 'BBBB0001', 'AAAA0002');
++    expect(plan(wrong).originals[0].files).toEqual([{ from: 'zelda.nes', to: 'Zelda (USA).nes', sure: true, crc: 'AAAA0001', header: bytes }]);
++    const right = game('Originals.zip/Zelda (USA).nes', 'AAAA0001', 'AAAA0002');
++    const after = plan(wrong, right);
++    expect(after.originals[0].files).toEqual([{ from: right.path, to: 'Zelda (USA).nes', sure: true, crc: 'AAAA0001' }]);
++    expect(after.repeated).toEqual([{ path: 'zelda.nes', same: right.path }]);
++  });
++
++  it('stays as it is when nobody knows it', () => {
++    expect(plan(game('tetris.nes', 'BBBB0002', 'AAAA0004')).originals[0].files).toEqual([{ from: 'tetris.nes', to: 'Tetris (USA).nes', sure: true, crc: 'BBBB0002' }]);
++  });
++});
 diff --git a/src/lib/MisterPlans.ts b/src/lib/MisterPlans.ts
 new file mode 100644
-index 0000000..0c6ce00
+index 0000000..2807792
 --- /dev/null
 +++ b/src/lib/MisterPlans.ts
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,90 @@
 +import { DEFAULT_LAYOUT, isDisc, isModern, parseLayout, planOf, zipsOf, type Known, type Layout, type Plan } from '../helpers/mister-plan';
 +import type { MisterGame } from '../helpers/mister-library';
++import type { GameGroup } from '../helpers/rom-grouping';
 +import type { Region } from '../helpers/rom-regions';
 +import type { Arranging } from './MisterAdapter';
-+import { cataloguesFor, codesFor, gameFinder, namesakes, namesFor, type Match } from './MisterCovers';
++import { cataloguesFor, codesFor, gameFinder, headersFor, namesakes, namesFor, type Codes, type Match } from './MisterCovers';
 +import type { StorageNode } from './StorageService';
 +
 +/** Works out the order for a system of a MiSTer. Files by themselves are read once to know what they are. */
 +export async function planSystem(node: StorageNode, system: string, regions: readonly Region[], onProgress: (done: number, total: number) => void): Promise<Plan> {
-+  const [catalogues, codes, names] = [cataloguesFor(system), codesFor(system), namesFor(system)];
++  const [catalogues, codes, names, headers] = [cataloguesFor(system), codesFor(system), namesFor(system), headersFor(system)];
 +  let games = await node.misterGames(system);
 +  const unread = games.filter((game) => !game.crc && !isDisc(game.path));
 +  onProgress(0, unread.length);
@@ -1459,23 +1566,42 @@ index 0000000..0c6ce00
 +    onProgress(i + 1, unread.length);
 +  }
 +  if (unread.length > 0) games = await node.misterGames(system);
-+  const find = gameFinder((await catalogues).flatMap((one) => one.catalogue), await codes);
-+  const namesake = namesakes(games, find, await names);
++  return planOf(games, knower(games, (await catalogues).flatMap((one) => one.catalogue), await codes, await names, await headers), regions);
++}
++
++/** Says what each game is, only when it is sure of it. */
++export function knower(
++  games: readonly MisterGame[],
++  catalogue: readonly GameGroup[],
++  codes: Codes,
++  names: readonly (readonly string[])[],
++  headers: ReadonlyMap<string, string>,
++): (game: MisterGame) => Known | undefined {
++  const find = gameFinder(catalogue, codes, names);
++  const namesake = namesakes(games, find, names);
 +  const sure = (match: Match | undefined) => (match?.file || match?.titled || match?.coded ? match : undefined);
-+  const first = new Map((await names).flatMap((all) => all.map((name) => [name, all[0]] as const)));
-+  const know = (game: MisterGame): Known | undefined => {
++  const first = new Map(names.flatMap((all) => all.map((name) => [name, all[0]] as const)));
++  // The catalogue has NES games twice: as they were in the cartridge (.unh), and with the header they need (.nes).
++  const twice = headers.size > 0 ? catalogue.flatMap((group) => group.variants.flatMap((one) => one.files)) : [];
++  const crcs = new Map(twice.map((file) => [file.fileName, file.crc.toUpperCase()] as const));
++  return (game) => {
 +    const match = sure(find(game)) ?? namesake(game);
 +    if (!match) return undefined;
++    const official = match.file && (match.file.fileName ?? match.file.name);
++    const right = official?.replace(/\.unh$/, '.nes');
++    const header = headers.get(crcs.get(right?.replace(/\.nes$/, '.unh')) ?? '');
++    const crc = crcs.get(right);
 +    const releases = match.group.variants.flatMap((variant) => variant.files.map((file) => file.fileName ?? file.name));
 +    return {
 +      game: match.group.title,
 +      same: first.get(match.group.title),
-+      official: match.file && (match.file.fileName ?? match.file.name),
++      official: right,
++      header: header && crc ? { bytes: header, crc } : undefined,
 +      unnamed: match.coded,
++      plain: headers.size > 0,
 +      modern: releases.length > 0 && releases.every(isModern),
 +    };
 +  };
-+  return planOf(games, know, regions);
 +}
 +
 +const layoutFile = (system: string) => `.meta/${system}/order.json`;
@@ -5324,6 +5450,1134 @@ index 0000000..dbf2073
 +["YuYu Hakusho - Sunset Fighters", "Yu Yu Hakusho - Makyou Toitsusen"],
 +["Zombies Ate My Neighbors", "Zombies"],
 +["Zool - Ninja of the 'Nth' Dimension", "Zool"]
++]
+diff --git a/static/datasets/NES/headers.json b/static/datasets/NES/headers.json
+new file mode 100644
+index 0000000..4f5a17f
+--- /dev/null
++++ b/static/datasets/NES/headers.json
+@@ -0,0 +1,995 @@
++{
++"010000080000000700000001": ["0EA5E3FA", "0EDB2A70", "10650239", "1D1FA356", "21BA8CE6", "36F3E5FA", "4E2118E4", "90893CF0", "E43FCC70", "EE31C528"],
++"010000080000000700000002": ["AD1DB0DE"],
++"010000080000000702000001": ["1968FFD4", "BB1B892A"],
++"010001080000000700000001": ["05D36EA1", "0851843D", "0DA19F21", "20FCB4E4", "246C0CA6", "2B8757F5", "3E595BD2", "4477B906", "456120AC", "4ACDF560", "5486ED90", "6707C67A", "6FEBFFB3", "75E7F405", "7F3E2D74", "85714D60", "8C8589F3", "926848A1", "A2C2C172", "B92DDEC2", "E6FADC3F", "EF6C5FAC", "FA78DBF7"],
++"010001080000000700000008": ["0DFAEB3E", "30F7ED38"],
++"010001080000000702000001": ["6C80EE73", "8F055EAB", "B7BC47A3", "EA7BA0A9", "FF033DC2"],
++"010020082000000700000001": ["27CAD1BB", "5BBBE4E0", "9CBDE609"],
++"010021082000000700000001": ["2CA86503"],
++"010040080000000700000001": ["047A3D53"],
++"010100080000000000000000": ["2754DAB2"],
++"010100080000000000000001": ["019E6C7C", "02EFB0E1", "035DC2E9", "053ACE3B", "06384200", "078B3E8E", "09475BF9", "0A3FA3D5", "0B58880C", "0B996A7B", "0C918A65", "0D27648F", "0F839E3F", "105F0748", "12E6CB79", "133CB15B", "145A9A6C", "163ECCAE", "183E0DE0", "1A1B37A8", "1B45A73E", "1D54B1D6", "1D7501CE", "1FB5C75D", "24746B0E", "27738241", "2B462010", "2C7D68F3", "31D755B3", "3214E2D2", "33878CFA", "38C1CF0D", "39328BAA", "39C09D60", "39D1CE2E", "3D5DADD7", "3E95BA25", "400858B9", "401349A8", "4069D3DF", "41324F94", "43F7CFD5", "44D21F83", "47A633B4", "4A99B47E", "50A1B3FE", "5301504E", "552C7499", "5C9063E0", "5CC3D2CE", "5CDB2823", "5D1248CD", "5FAB6BCE", "622F059D", "629EA430", "6329102E", "63338C3C", "64BBCB77", "6AC915DC", "6DFB1B97", "6E088444", "711CCD04", "739A1027", "77512388", "78A48B23", "7ABB83D5", "7B48D78A", "7BFC57C0", "7E053E64", "7EE625EB", "836C4FA7", "8457CD0C", "8608B73F", "86CEFC12", "86FBB5C8", "8BAA5FF2", "8C50AFD3", "908505EE", "927C7A3A", "953CC59C", "95EC8617", "961ADCA7", "9947F4F6", "9AAA4BD0", "9B080B6E", "9D38F8F9", "9E4E9CC2", "9F2B9182", "A222F5A0", "A4A8D689", "A8E50268", "A9BBF44F", "AA939381", "AE9F6A82", "AEDA2962", "B174B680", "B22C41CD", "B53685A3", "B5A87AA8", "BAD43FD6", "BBAB82C8", "BBFA61C1", "BC6B17A1", "BC79A10F", "BEB30478", "BF044D72", "BF5C5F9C", "C1A602E8", "C3E88745", "C44D4FAA", "C4C3949A", "C979CBF6", "CAC9CC27", "CBD49C10", "CE67507A", "CF4DBDBE", "D4D9E21A", "D4E4B154", "D51B415B", "D5DB4369", "D9C093B1", "DAF9D7E3", "DB8E76C8", "DC735DFA", "DE3906A8", "DE4D9B23", "E067361D", "E1D7B9A1", "E47E9FA7", "E492D45A", "E4E3D2ED", "E7D2C49D", "E9023072", "E911BCC4", "F0A0D3B5", "F5F435B1", "F863D5BB", "FA48D426", "FC00A282", "FE3AFF0A", "FFD9DB04"],
++"010100080000000001000001": ["0C783F0C", "2BF0F9C5", "304FA926", "565B1BDB", "719571B3", "7A37A4A7", "81210F63", "D4CEA9E3", "D6AD4E9D", "E54138A9"],
++"010100080000000002000001": ["1A70B79E", "2419483A", "2A86004F", "331BCC87", "48F68D40", "4FA19398", "5581E835", "5AF637A4", "5C184CBB", "63DDD219", "67861A27", "6792BE06", "6F97C721", "70860FCA", "89E902C6", "9C4589E3", "A46ACAA6", "AFDCBD24", "B43D6C18", "B90303AB", "BA8BDB77", "BC3EAD71", "BC7ECBB8", "C9E2B4DE", "EE63ACCA", "F3967318", "FA94D850", "FB98D46E"],
++"010100080000000002000008": ["B06FCA41"],
++"010100080000000003000001": ["35DE8064", "7CCB8D1E"],
++"010101080000000000000001": ["0642BADD", "07C98AB5", "0808BAA6", "0B73F821", "0E215D4D", "0F3B89E3", "1004CE3F", "11ED6E02", "18AE1ECF", "1D87DBCC", "1FF449DB", "23D91BC6", "2969A5C1", "2F0CBA07", "2F55BE88", "33839BC0", "33FEB5D1", "37A3DAA5", "3AB38300", "3ED2DD12", "3F2A4533", "3FCA1E84", "4214AB84", "43F497BE", "493BD2FF", "4A04E47B", "4B34CCA4", "4D99712B", "51754C3C", "5332DFB4", "544E4FB2", "57811373", "5D1301C5", "5E22E266", "5F34F1D7", "623F0380", "63AEA200", "64C2913F", "64C96F53", "656196A6", "65B6AF68", "662B8C9C", "6641449F", "66A71D09", "673241B7", "6A769196", "6D6FF82E", "721961A4", "7513D09C", "7967E98C", "7B5D3040", "7B8FE0FB", "7C7C53BD", "7E118D05", "7E783932", "7F495283", "80642055", "81705EDC", "821FEB7A", "8364A8E4", "839A6570", "83C73797", "84BE00E9", "8B01EF93", "8BA75848", "8F6E3BFC", "8FF31896", "91987B41", "9336A319", "97A5E7EC", "982E1617", "988B446D", "98E3737E", "9902B9E1", "9AFCDA2D", "9BD7AD4C", "9C4B07D9", "9D059FA4", "A07C1F81", "A08B4701", "A2AF25D0", "A2F6419D", "A30BBBE4", "A547A6EC", "A6C05BDB", "A85283C9", "A91E5266", "A9842027", "AC92E9E0", "ADB5D0B3", "ADE023AE", "AE52DECE", "AF034991", "B003B77D", "B04AE8D7", "B1413DB6", "B3D917B2", "B5165FE2", "B6E7F756", "B8535CA3", "B87AB35A", "BABA0D94", "BED1703C", "C077E346", "C1C9D5F8", "C1D7AB1D", "C67865A2", "C9C74DC9", "CCFECF60", "D0D604B5", "D1FC0ED6", "D2BFE13E", "D2CB116E", "D308D52C", "D337212D", "D3CF6432", "D44681B1", "D8EA7672", "D91104F1", "DB9DCF89", "DE7D7AB9", "E0604F76", "E12E6F8F", "E211B93A", "E8000BF7", "E9530055", "E9EDBA24", "EC652013", "F2687568", "F2FC8212", "F4F286B5", "F5A67117", "F5B9EE9D", "F6B67BE1", "FC1140F2", "FEE6020A"],
++"010101080000000000000008": ["8A7D9467", "B8B9ACA3", "F4E7A58C"],
++"01010108000000000000000c": ["7A3CA5B7"],
++"010101080000000000000012": ["6AE762AE", "915A53A7", "980BE936"],
++"010101080000000000000020": ["0A3FC393", "393F1F36", "49AEB3A6", "59081961", "AF5676DE"],
++"010101080000000001000001": ["43CFE6AB", "477A7BDD"],
++"010101080000000001000020": ["8A0C7337"],
++"010101080000000002000001": ["02518C3D", "0504B007", "07BD51DB", "2472C3EB", "3CC4AB3C", "3F23C194", "4864C304", "4C1E44B0", "4EF2AD9F", "656D4265", "7D3B8D42", "AF950ABC", "B3D74C0D", "B4767838", "B82887E2", "BC06543C", "C3185047", "CA0B7A6C", "D5320E13", "DD518261", "E02D6BB4", "E0BA29E8", "EFB2B7E8"],
++"010101080000000002000008": ["24598791", "3488A174", "5112DC21", "5D4574E0", "FF24D794"],
++"010101080000000002000029": ["30024EF4", "601829C8", "F7D8766D"],
++"010101080000000003000001": ["98DA5AEC", "DC621DD1"],
++"010102080000700000000001": ["D889FAA9"],
++"010140080000000000000001": ["B5DC8CCE", "FA7CCB83"],
++"010210980000000000000001": ["80D63472"],
++"010230082000000000000001": ["BE387AF0"],
++"010231081000000000000001": ["8D2454B7"],
++"010271580000000000000001": ["13CCE32F", "20F98977", "D97595A3"],
++"0102f0480000000002000001": ["A2D074F5", "F5350410"],
++"0102f1480000000000000001": ["31AC927A", "DA97AC85"],
++"010430082000000002000001": ["973DFED9", "DCCAA142"],
++"010431082000000000000001": ["DB500CFE", "F3A36C5F"],
++"0104d0a80000000000000001": ["8F154A0D", "AD56C447"],
++"020000080000000700000001": ["50EBCEC5", "5D3875A9", "72F70C23", "77274333", "8562DFC1", "9E015033", "AA2EEB7F", "B201F266", "B2B6F8E0", "BE37E0B5", "CC3148F6", "DE0DB0BD", "EC9048F0"],
++"020000080000000703000001": ["DF343384"],
++"020001080000000700000001": ["35063511", "58994EEB", "71CAF097", "7D925F5C", "965413BB", "9D2B3D7C", "A3DF0370", "DB00F041", "E962B998", "F2BCE82C"],
++"020001080000000700000002": ["5B8D4378", "6D0C01DE", "9FC43DD8"],
++"020001080000000700000029": ["1629E5E2", "2E0B16D5", "2EAADD18", "3EC19565", "7B26BEA4", "7CCE6964", "A175CD8D"],
++"020001080000000702000001": ["06F3CA14"],
++"020001080000000703000001": ["9F48D524"],
++"020001080000070700000001": ["A1F87DC0"],
++"020010080000000702000001": ["2D91D14F", "A82E30F2", "D8758F9E"],
++"020040080000000700000001": ["25FF1FAF", "8C943C01", "DAFAFA5F", "E8761D40", "F9C89B1D"],
++"020040080000000800000001": ["5806ED5C"],
++"020070082000000700000001": ["A6737887"],
++"0200c0180000000700000002": ["236B52E8", "6FB19B70"],
++"0200c0180000000902000001": ["A9392746"],
++"0200d1080000000800000001": ["5E66EAEA"],
++"0200d1080000000802000001": ["C654AF59"],
++"0200d1080000000803000001": ["C7EDBC2E"],
++"0200f0080000070703000026": ["B066111A"],
++"020100080000000000000001": ["02797E0C", "02D7976B", "02EB5B4A", "06F15215", "078969E1", "08439D55", "0D6A769B", "0E86CDB9", "109A9CE2", "11A31B62", "133FE7E6", "171251E3", "192C9F17", "1B53E77B", "1C25A81D", "1D92EFCF", "1DB07C0D", "1EFB6C83", "220CF5D6", "23F38647", "259B459F", "25E8E49C", "26BD6EC6", "29EF0D00", "2A30196C", "2A54F338", "2AC87283", "2C5E1464", "2DB095D3", "2F504958", "2FD91D7E", "30C7F729", "319389B3", "31DA58A5", "32F3B51A", "32FA246F", "3742B5B8", "3A4AA562", "3E128550", "43D30C2F", "455CA7DE", "46FB1F8F", "47128A85", "472E6E3C", "4AAB9DC4", "4AE26826", "4AF793ED", "4C2C86DE", "52196024", "526E2C7B", "52988835", "536E5200", "53D85DD5", "5CDD800F", "5E345B6D", "63CA509E", "66DC9A15", "6790630B", "69736BBB", "699FA085", "6A9F81F3", "6B886DCA", "6C0E519D", "6CC687F0", "6E9A0BD0", "728BFA8D", "75A7E399", "767F60AE", "77BF8B23", "78048FC1", "786A4B2D", "78E43966", "79B1EBC9", "7A3A49ED", "7F3E2408", "7F91A88C", "8017B54C", "808911C9", "81389607", "814F7E11", "85ACAEBD", "8A088D79", "8A2BA796", "8A5E44BF", "8BD8E8DB", "8C95CB5C", "8D19671A", "8F75F3B0", "90D7B33C", "92DEA172", "93204B54", "9417B18B", "944E9DB2", "98494947", "9879160B", "98A3C077", "9A11A151", "9A31304C", "9D20AB45", "9EE689D1", "A0BCDC09", "A1739321", "A1B2E1B3", "A1CAEE04", "A20DAAAB", "A2469526", "A66A2DCE", "A9068D17", "A9AE836E", "AA4CB8BA", "ACADEA97", "AE74AAC2", "AFB5BC39", "B0733231", "B13B3603", "B1F6A5BA", "B3C30BEA", "B4A1988C", "B5899048", "B5D98039", "B9582F60", "BE1B7471", "BF250AF2", "C05A365B", "C0A45EE7", "C35A0B89", "C3F7C60A", "C7D541C3", "CD91E3F6", "CEF0863C", "CF701DA4", "CFFF139D", "D313189C", "D46B3C2D", "D692AC92", "D6BBD8BA", "D7EDE073", "D903B9F2", "DBD6FBE1", "DC4DC667", "DE01497A", "DF5F13AC", "DFD70E27", "E0FF82B1", "E1EB63EC", "E269072A", "E2825E53", "E30B2BCF", "E3158E17", "E3A1F780", "E7718C0B", "E8C12845", "EAA51D05", "EBFCC1F7", "EC0517C4", "ECFA6702", "F98AED88", "F9A53E72", "FBEBF6AA", "FCDACA80"],
++"020100080000000000000002": ["799E5EE1", "90D2E9F0", "A25DE57F", "F4EB34C1"],
++"020100080000000000000010": ["A6EF77E2"],
++"02010008000000000000001c": ["0EA56EAD"],
++"020100080000000000000020": ["22FAA285"],
++"020100080000000001000001": ["269C7DBA", "37DE1C8D", "46BE52E3", "999584A8", "A1C0DA00", "A3533D14", "B2CA2D40", "BC540F59", "D001C048", "D5E81198", "D745D7CB"],
++"020100080000000002000001": ["019ADE9D", "076701BB", "0E153C87", "12D43386", "15FB4D82", "352637F0", "39C26720", "3D564757", "3DCF7AA8", "3ED09322", "3F426E1C", "3F6567E2", "4B2CA0E8", "4FDBEC43", "587BA301", "5CA908EB", "5E31D51C", "6166BB81", "68AAED3D", "6AA4574C", "6C56CCA5", "7239BF47", "757EFB63", "7AD4C301", "7E58DF89", "7FEF8A49", "820BD46E", "87932B7D", "8DB31730", "9498ECF6", "9D779B08", "A6F6C6DE", "AE96688F", "B06A657F", "BA1BEFD1", "C898C165", "CA832D05", "D195DFDC", "D34D6E33", "D62BC37E", "DD3115DB", "DEEFE5FD", "DFE050F3", "DFEFE8CD", "EB97DCDC", "F0149000", "F86807CA", "F9C13D3D", "FAE31288", "FE731297", "FF1CEFAA"],
++"020100080000000002000020": ["9B506A48"],
++"02010008000000000200002e": ["DF67DAA1"],
++"020100080000000003000001": ["61721163", "6200C69D", "EAD40557", "EB6F80E8", "FAF3582F"],
++"020100080000070000000001": ["0517D11A", "07DE2720", "26E121EE", "781A1A76", "C6A58A12"],
++"020100080000070000000023": ["C7A9B5CD", "D3C38AF6"],
++"020101080000000000000001": ["01081197", "022032B3", "0265D64D", "04BDEC1F", "04BE2206", "08540B54", "0C1FE23D", "0C54BF48", "0D9AE579", "0E88C118", "10BAEEF3", "10F3AE1C", "11537FDC", "1185215B", "13FAF659", "167BBF41", "1687EB87", "17B279D5", "18235622", "1918F689", "1A50A92D", "1CA6D4C2", "1DBD1D2B", "1E407387", "1E75D8A3", "1F2D9DB7", "1FFC2801", "207DD1C4", "20D80189", "21684965", "24B61917", "26939A4C", "270EAED5", "27AA3933", "29E173FF", "2A9F6C54", "2BE254E9", "2DC05A6F", "2E0270EA", "2E6F1A75", "3196E99A", "330DE468", "37BEEB73", "3B6EC725", "3CA6E1AF", "3D4282D6", "408A99B0", "40C0815B", "416EEAB6", "4252F79D", "4450499E", "445A4F38", "44F34172", "462BBC2D", "48591193", "48F2DCF5", "49A7E8A4", "49BD4CA6", "4B5BCFB6", "4D378F49", "4D899B93", "4DFD949E", "4E005E2D", "4F654F21", "54C02733", "550DE399", "55761931", "55D12BE2", "5678664F", "5722160A", "5A2A1A0D", "5B1EB1F7", "5F27A73A", "5F3E5011", "5F43EB44", "5F559737", "6058C65D", "630CE01F", "636923BB", "654FD547", "657F7875", "659BAC67", "659C872B", "65BE689F", "67A9D33E", "6A105A39", "6D4D0DDD", "6D6BDD5C", "6D878526", "6DA3B7EF", "6E668AA1", "6EF3DBDD", "70A192C5", "70A2E100", "70CCA102", "70EA2515", "71271A8D", "71B8C401", "73418721", "739BA800", "73D5F7D3", "74AF1898", "77833016", "77EAD911", "781901F4", "7BC61F30", "7C596E45", "7E750B3A", "82FD4907", "851904C1", "852329CB", "856D7FCF", "8575A0CB", "86670C93", "86A8DA8B", "8870F5E7", "89550500", "89D42098", "8D83213D", "8E60ABED", "90600B85", "938533F4", "93C676B1", "956AF8B1", "95BB0DE1", "96314622", "97BB34E5", "99D15A91", "9A167849", "9F27C159", "A0025AA1", "A0A03BBB", "A204CEA3", "A36887D9", "A392020F", "A4AB6892", "A51F2EE7", "A80290A6", "AB7DD6E8", "ABDE0FC7", "AE42FC45", "AE64CA77", "B477D163", "B69F7C0F", "B6D2D300", "B84035A7", "BF65A106", "C05A972B", "C08961B9", "C0E0489A", "C1CC537F", "C32100D4", "C46FFF15", "C4A02712", "C5CBEC09", "C8DF8CBE", "C94BDA95", "C9D47DBF", "CA78B5D2", "CAA17AB5", "CB0CB24B", "CD723271", "D0B12568", "D3AC777E", "D3CDD97A", "D3F69CC0", "D40F4A66", "D5A3096B", "D5C64257", "D8C3F116", "DA9FA005", "DAC11258", "DADB8A8F", "DB22DCD8", "DB275231", "DBB06A25", "DEB21C9E", "DFD18439", "E2F03E56", "E317B30A", "E67DD00D", "E7467FA7", "E8A11BD7", "E9EE81E1", "EB764567", "EF318802", "F3DBFDAF", "F5C16D7C", "F66542BA", "F7466450", "F760F1CB", "F7BB5328", "FA12003D", "FABA94E6", "FD58DD57", "FDE14CCE", "FE18E6B6", "FE3E18AE", "FFC22881"],
++"020101080000000000000002": ["00D2CB22", "9AEA064B"],
++"020101080000000000000008": ["B38BDE2A"],
++"020101080000000000000020": ["38810A91", "59977A46"],
++"02010108000000000000002a": ["061AB51D"],
++"020101080000000001000001": ["19CE7F12", "1D9460DD", "464A67AB", "8DF7D875", "92924548", "972D2784", "9A2DB086", "C1E91D3F", "C30848D3", "C3A0A3E0", "E66AD6B8", "F49A1856"],
++"020101080000000001000020": ["E57E5384"],
++"020101080000000002000001": ["077B7DE8", "0B3513A0", "1B464EBD", "1F589DF1", "27777635", "3A0031A1", "3B1730A6", "3DCE3D48", "484D149F", "48B8E5CC", "55B4E431", "5AF2334D", "652D8EF6", "65C2E22A", "68D099AA", "71C01B19", "728E7F04", "77008F4B", "7CF6B30A", "83C8EDF7", "882B5131", "8A0A0066", "905B93F6", "906C65B8", "97116D42", "A625F8F2", "A69A1F2A", "AAC10C16", "B2806AA4", "B4BADF56", "B90C56BE", "BA3A28AC", "C3F3A4A0", "D1AAD0F5", "D445F698", "DA93DFD4", "DB15A96A", "DF8441F3", "E0014907", "E4EBECA2", "E64C5DDC", "EABBAB7E", "F0666B3C", "FE7704BA", "FFC055A7"],
++"020101080000000002000002": ["CE6E4743"],
++"020101080000000002000008": ["BCFDD7DE", "D0FBE052"],
++"02010108000000000200001f": ["023A5A32"],
++"020101080000000003000001": ["592329EA", "8C36176E", "FAAD108A"],
++"020101080000050000000023": ["D3F11E07"],
++"020101080000070000000001": ["06A16A4E", "31A550A5", "4C3471F5", "BC53A2CB", "D6211328", "D6C35798", "F63C8DBE"],
++"020102080000700000000001": ["0F6D5696", "C6515C2E"],
++"020103080000500000000023": ["895037BC", "912989DC", "ACB8FE86", "E39A0BE1", "F7606810", "F7DB8B5C"],
++"020103080000600000000023": ["B2530AFC"],
++"020103080000700000000001": ["3B833CCA", "99C3142E", "B08D0374", "B7CB1734", "D6408761", "F8D564F9"],
++"020103080000700001000001": ["3BC0ADE6"],
++"020110080000070000000023": ["03C59C6C", "10E4D8B5", "144E757A", "7611538E", "7A4839B0", "8E3B0334", "A412AD23", "CAA8B385", "E8814B3C"],
++"020110080000070002000001": ["4032FA0C", "61286D57"],
++"020110085000070000000023": ["3C500F80", "4FDC206F", "5D5B2135", "74E40821", "7EB38707", "8AAD5CBC", "C92523C7", "CDFB69E4", "D8E04A63", "DBA609CA"],
++"020130082000000000000001": ["DC4E8834"],
++"020131080000070000000001": ["03AB1DA6", "460C7796", "7A37E4AE", "A1AA28A1", "DD3A6EA3"],
++"020140080000000000000001": ["53C6B13B", "93BC647C", "BFA32C40"],
++"020140080000000002000001": ["479C690B", "8D8CFCE4", "C1924B6E"],
++"020140080000070000000001": ["8AADF83F"],
++"020140880000000000000001": ["29E63FC4", "C1D3082B"],
++"020142080000700000000001": ["FA27F763"],
++"020180980000000000000001": ["7F9C1DEC"],
++"020190b85000000000000001": ["9C521240", "D40FA953"],
++"020191b84000000000000001": ["0F05FF0A"],
++"020191b85000000000000001": ["CF0C9D97"],
++"0201a0a80000000000000001": ["F6ECF6F7"],
++"0201b0180000000000000001": ["105DD586", "43753886", "BC9BB6C1"],
++"0201f1880000000000000001": ["15454CB2"],
++"0201f1880000000002000001": ["BD018F0F"],
++"020210080000000000000001": ["AEC82F8A"],
++"020210080000000002000001": ["BF4277F4"],
++"020210085000000000000001": ["1394F57E", "5EDEC8CD"],
++"020210085000000001000001": ["FDFF80D5"],
++"020212080000700000000001": ["8BBDFB16", "9B208AB1"],
++"020230081000000000000001": ["13D156DE"],
++"020230082000000000000001": ["03BDC96F", "53D32862", "5FE82456", "8F4497EE", "925C63C3", "BBED6E6E"],
++"02023008200000000000000f": ["32FB0583"],
++"020230082000000000000010": ["512FBDE7", "D89E5A67"],
++"020230082000000002000001": ["10F25E07", "64044F64", "77EE877C", "D7EF47EA", "FFFCF749"],
++"020231080000000000000001": ["CF5D92AE"],
++"020231080000000001000001": ["8E7A07BE"],
++"020231081000000000000001": ["13DD16F7", "15BE3537", "1B74A25F", "60303330", "79804CF0", "8F387AA1", "991FB205", "9F3D08CF", "D37AA888", "D92DA0DB"],
++"020231082000000000000001": ["0115EAF0", "092EC15C", "3413E33B", "5C5A1AB8", "5FB2062A", "8434B263", "89E6C1F1", "B379F50D", "D074653D", "D14515BD", "F0F14C4C"],
++"020231082000000000000020": ["7C42CB7B", "86ACB36B", "CF4483AF"],
++"020231082000000002000001": ["09CA75FB", "0E3B9491", "0EC6E748", "AB2006B4", "BF6418AA"],
++"020240080000000000000001": ["0C41F180", "2C9C2A57", "5D4CAC4B", "8631E56F", "DBCA26F6", "EF9859E4"],
++"020240d8000000000000002a": ["662DEA62"],
++"020241980000000000000001": ["343C7BB0"],
++"020248080000000002000001": ["F6334554"],
++"020250980000000000000001": ["CC868D4E", "D4924CBA"],
++"020260980000000000000001": ["0775DC68", "301D4AB8", "680D2EDA", "922DD54E", "D8D42F2F"],
++"020260980000000002000001": ["247CC73D", "471173E7", "CAB40A6C"],
++"020270580000000000000001": ["985B1D05", "BDA7925E", "C12E5842"],
++"020271580000000000000001": ["38EF66B5", "656FA3B5", "883454EA", "E6DF6616", "EDF60D23"],
++"020271580000000000000012": ["21F85681"],
++"020281b80000000000000001": ["0CA0E589", "5062A34B", "731EF554", "F635C594", "F808AF60"],
++"0202b0080000000000000001": ["5DA9CEC8"],
++"0202b1080000000000000001": ["4D527D4A"],
++"0202c0380000000000000001": ["EA962132"],
++"0202c1684000000000000001": ["C045A36E"],
++"0202e0c81000000000000001": ["711C2B0E"],
++"0202f0480000000000000001": ["DC8E49BF"],
++"0202f1480000000000000001": ["5E918CD6"],
++"0202f1480000000002000001": ["68379FDB"],
++"0202f1480000000002000003": ["F8C358D7"],
++"020400080000000000000001": ["682EB854", "7B9ED6DC"],
++"020400780000070000000008": ["61061352"],
++"020410080000000001000001": ["8416A0D7"],
++"020410085000000000000001": ["198C2F41", "2AE77B9B", "31957AE4", "339437F6", "40ED2A9D", "482C79AF", "64BD6CDB", "6BB6A0CE", "6FD69F34", "71BF075F", "89567668", "99A9F57E", "A8F4D99E", "AAED295C", "C49FCAB4", "C6B5D7E0", "C84F6700", "DE581355", "EC0FC2DE", "FDF4569B"],
++"020410085000000001000001": ["3824F7A5", "46931EA0", "8B7D3C75", "9735D267", "DF4EDC13", "E5FCC4C1"],
++"02042148000000000000002d": ["B459EDC4", "D996AB4E"],
++"020430080000000000000001": ["0814457F", "5DB9E8D6", "61F508CB", "8B73490E", "A680F13D", "CF3E9077", "EDB4B267"],
++"020430081000000000000001": ["21178D4D", "B1C904C1", "EE1BA917"],
++"020430082000000000000001": ["01B4CA89", "026C1E1A", "04F80BBE", "0CD79B71", "1425D7F4", "16ABBCF7", "1773F76D", "1DA98519", "1FAB099B", "27D14A54", "29003686", "2B20ED9B", "2C043781", "2E68ACFC", "2EFE622F", "32086826", "38336451", "4057C51B", "40684E95", "50CCC8ED", "55185308", "69FEECB2", "6A154B68", "7080D1F8", "788E361C", "8752DCCB", "8B62807B", "90D68A43", "92FCDE25", "9992F445", "9A808C3B", "9E66A66B", "9FD35802", "A0A095C4", "A55FA397", "AA74A4D8", "AAC2E75E", "AC136F2D", "ACA145D8", "AE90380E", "B1723338", "B786AB95", "BFD0166D", "C3C7A568", "C7197FB1", "C83C57D5", "C8BD1908", "D821A1C6", "DBF90772", "E1C03EB6", "E326E0F5", "E3E2C3BF", "EB61133B", "F42B0DBD", "FA0A70C5"],
++"020430082000000000000002": ["1C31DD60", "B97BFDD7"],
++"02043008200000000000000c": ["5734EB9E", "AF4010EA", "FCE71311"],
++"02043008200000000000000d": ["9044550E", "E4A6E151"],
++"02043008200000000000000e": ["29DE87AF", "EA90F3E2"],
++"020430082000000000000021": ["B811C054"],
++"020430082000000001000001": ["40BFA660", "75C3E7D4", "809067D7", "842A3FD9", "95D3BFFF", "976893D2", "A23F0A27", "EE219A49", "FC2DA286", "FC5026EE"],
++"02043008200000000100000c": ["0DA28A50"],
++"020430082000000002000001": ["322C9F6A", "5519A326", "90B1B309", "BA96C270", "BF0C485D", "C69FBC1F", "DD8B7242", "E9AD2163"],
++"020430082000000002000002": ["9908C6C9"],
++"020430082000000003000001": ["081D9068", "09B292E9"],
++"020430082000050000000001": ["642855AB", "74F19C76", "FA7E02FA"],
++"020430082000050003000001": ["24719C5D"],
++"020431080000000000000001": ["0AA0D382", "40F96469", "4B446EF5", "FC8EB63A"],
++"020431081000000000000001": ["86B8C3FF", "B1857F3B"],
++"020431081000000001000008": ["10401705"],
++"020431082000000000000001": ["02CC3973", "0719260C", "0CEB9526", "0E48BA0A", "12906664", "15C43F78", "162F328E", "1829616A", "1B421E9C", "1CF48EF1", "1D41CC8C", "22D7C95E", "2337F45E", "25468546", "262B5A1D", "267DE4CC", "26BB1C8C", "2EC1E92E", "322F14C5", "3275FD7E", "350D835E", "363DE4BB", "38946C43", "3B90D11E", "3BF55966", "3C366704", "3D95D866", "3E00A373", "3FC1DC19", "407B4AFA", "4095BB67", "42110147", "43B0944B", "485AC098", "4BB6B430", "4D998633", "4E7A6181", "555042B3", "586A3277", "60A3B803", "623020FB", "6776A977", "67811DA6", "684AFCCD", "6997F5E1", "6A457A43", "6CD46979", "722F4E38", "7C6A3D51", "7F2D5FAE", "88053D25", "8AFA82C8", "8B4A2866", "90ECDADE", "96E6C1CE", "96EAFF33", "983948A5", "9AACD75D", "9BDE3267", "9C9F3571", "9CD3066A", "9D34EDC5", "9E4701CB", "9EF351DC", "A03A422B", "A574B2B4", "AA201D31", "AA588D49", "AC8DCDEA", "AE8666B4", "AEC8D250", "B5D28EA2", "B68BBEE0", "B96F8321", "B9762DA8", "B9DC755E", "BC30F8F0", "BCE77871", "BEB15855", "BFE49BBE", "C0B23520", "C70409AB", "C9EE15A7", "CE2450C0", "CF322BB3", "CFB4A313", "D1FE2138", "D3BFF72E", "D898A900", "D8EFF0DF", "D99A8804", "DE395EFD", "E4E874C7", "E7F2D15C", "E81C71E9", "E8AF6FF5", "EA89963F", "EAC38105", "EB465156", "EB9960EE", "EC8A884F", "EE9CF384", "F18C1CAF", "F56C282B", "F7B852E4", "F8A713BE", "FA6D4281", "FB270B96", "FCE408A4", "FE9FE4DA"],
++"020431082000000000000002": ["2F698C4D", "F54B34BD"],
++"020431082000000000000008": ["4E959173", "851EB9BE"],
++"02043108200000000000000b": ["1771EA8F"],
++"02043108200000000000000c": ["D74B2719"],
++"02043108200000000000000d": ["0354868A", "60AD090A"],
++"02043108200000000000000e": ["6CCA1C1F", "8A12A7D9"],
++"02043108200000000000001a": ["C7BCC981"],
++"020431082000000000000021": ["7FA2CC55"],
++"020431082000000001000001": ["2DBFB836", "51C51C35", "5CE55F5B", "5D99053D", "681798A8", "86867830", "E402B134"],
++"02043108200000000100000b": ["E592F53A"],
++"020431082000000002000001": ["1A018A26", "2BA86F76", "303D483D", "41ECE77B", "4C1BFF78", "4EB2D2DF", "6DB09CC7", "793B82BD", "84C2F5C1", "86083FBC", "9B405349", "9CE3374D", "BAACF521", "C3AACD94", "C59F1D85", "C83A89DA", "F0AEC5D7"],
++"020440080000000000000001": ["1992D163", "297198B9", "3EE1CFDC", "CE228874", "E9176129", "F3ECFDAA"],
++"020440080000000000000008": ["DE8FD935"],
++"020440080000000001000001": ["28492586", "6F41C26D", "853FEEA4"],
++"020440080000000001000008": ["790B295B"],
++"020440080000000003000001": ["131BFB2A"],
++"020440280000000002000001": ["2FBEA66D", "7984AE6D"],
++"020440880000000000000001": ["0ACFC3CD"],
++"020441280000000002000001": ["A23CB659"],
++"020441280000000002000008": ["74BEA652"],
++"020441880000000000000001": ["1A9BCA87", "81C88C71", "D96F61A9"],
++"020451880000000000000001": ["88C94739"],
++"020460980000000000000001": ["C06FACFC"],
++"020460980000000002000001": ["34DDF806", "A95A915A"],
++"020471580000000000000001": ["0DA5E32E", "2B750BF9", "61B4295A", "BA0D7561"],
++"020480880000000000000001": ["0BFCE1A9", "B550B627"],
++"020481880000000000000001": ["CEC28502"],
++"020481b80000000000000001": ["3A8F81B0", "62217BA7", "ED3642C7"],
++"020490880000000001000001": ["795BC424"],
++"0204a1780000000000000001": ["4366F0C2"],
++"0204b0080000000000000001": ["09C31CD4"],
++"0204b1080000000000000001": ["11D08CC6", "3C7E38F5", "C73B82FC"],
++"0204b1080000000002000009": ["171794A5", "231BC76E", "B79F2651"],
++"0204c0a80000000000000001": ["65AB46CD"],
++"0204c1a80000000000000001": ["AC97AA09", "BD4C827A"],
++"0204d0880000000000000001": ["2D8730E2"],
++"0204d0880000000002000001": ["4185ADA1"],
++"0204d0a80000000000000001": ["EF57FD09"],
++"0204d1a80000000000000001": ["A9154BBD"],
++"0204e0c80000000000000001": ["2457A912", "8AF25130", "E9990228"],
++"0204e0c81000000000000001": ["145FEE2E", "3719A26D", "55463622", "C6ADD8C5"],
++"0204e1c80000000000000001": ["48FD2FB7", "F49EBCFE"],
++"0204e1c80000000002000001": ["0287DC4A"],
++"0204e1c81000000000000001": ["235B71ED", "26CB086B", "CA6A7BF1", "E40B4973"],
++"0204f0480000000000000001": ["0442D136", "0955B54C", "29FDB592", "47562C40", "492FC509", "80F39D59", "B5499CEF", "BD29178A", "C47EFC0E", "C71BE787", "CCEC1416", "D360D5F9", "D4A76B07", "EA19080A", "F3841DCD"],
++"0204f0480000000002000001": ["3F2450EA", "F597E3B4"],
++"0204f1480000000000000001": ["0554394F", "1AA6ED81", "1EB4A920", "36B35988", "3E1271D5", "5E16861D", "637FE65C", "85323FD6", "882E1901", "B6A2B981", "BDE7A7B5", "C1B79B14", "C226157D", "C2A4612E"],
++"0204f1480000000001000001": ["DDA190F9"],
++"0204f1480000000002000001": ["7739672E", "EB4CCA31"],
++"020840080000000000000001": ["7A3D7004"],
++"020840980000000000000001": ["2F52BBE0", "3B044F6E", "7F3018F2", "9A23A458", "ADA1B12F", "BD323378", "D201EDCE", "DA02B1ED", "DA430FB3", "E9F16673"],
++"020841980000000000000001": ["25519E6E", "535C5446", "68AFEF5F", "932C2304", "EEE111C2"],
++"020860980000000000000001": ["7D420B49"],
++"020860980000000002000001": ["2394AE1C", "47918D84"],
++"0208b1080000000000000009": ["0FACAE08"],
++"0208e0c80000000000000001": ["44BB3792"],
++"0208f0480000000000000001": ["22F8E680", "70E05321", "831F9C1A", "B6A727FA", "B790864C", "C594E134"],
++"0208f0480000000002000001": ["FFFDC310"],
++"021010085000000000000001": ["3322105A", "489EF6A2", "51BEE3EA"],
++"021010085000000001000001": ["4D345422"],
++"021030f80000000000000001": ["4093A120"],
++"02103108200000000000000d": ["2F128512"],
++"021040080000000000000001": ["33DEB766", "54346B3F"],
++"022040080000000000000001": ["153D63B2"],
++"022042080000700002000008": ["64594DA3"],
++"028050080000000000000001": ["70EA6BF8"],
++"040011f80000000703000001": ["7617A7DA"],
++"040020082000000700000001": ["01461C7F", "0AA209C0", "280689D6", "338B6133", "37141810", "472B9734", "68D97836", "6AC5556D", "6B364C88", "6EAFF3DD", "7C8FBE24", "94766E4C", "99CE2A88", "A70C96C9", "BD4F86F7", "D03B6653"],
++"040020082000000702000001": ["AB8AAA82", "C34BE60B"],
++"040021081000000700000001": ["232CAFDE"],
++"040021082000000700000001": ["08A8D060", "16AB0DB0", "22B0D317", "29A67DFD", "2DEB59B3", "2E5E2453", "2EF2C87A", "31A89C00", "393B1284", "3D04E68C", "3EEDD0C9", "3F87F554", "4264FB6F", "49BE4E0F", "59E50E49", "63C96944", "677B5F4B", "680CE1C0", "6E4F064B", "6F6FBE7A", "758F7A6A", "784E97F8", "7AC17B61", "7D28D145", "8076B6C6", "81104A07", "8413E58F", "97A1D822", "A164139C", "A7FD6119", "ACD15774", "B174943E", "BB4569FA", "BEC21943", "CA14A7CA", "CC4EA3DB", "DEE8631E", "E8C53885", "EBCF45BE", "ED226ECE", "EDD18BB2", "EF08BD70", "F19B6932", "F753CD97", "FFDDEA7E"],
++"040021082000000700000002": ["1394DED0", "94CEA2E4"],
++"040021082000000702000001": ["0D24B2F7", "1833B431", "301CA5BB", "38117C05", "4C86AD14", "4CAC8341", "4CC4E7DE", "677EACC7", "6D618DDD", "829759FA", "9FB8F842", "AF28C35C", "BA392DA2", "CCEB1CE3", "D6E6623F", "F4DE6CC4", "F8FA4EF2", "FB130220"],
++"040021082000000800000001": ["0E6EB220"],
++"040021282000000700000002": ["274FAE3E", "3446EAE7", "9E7590BA"],
++"040040080000000700000001": ["8D3AB40C", "D319694D"],
++"040070081000000700000001": ["38A211D4", "40F71976", "418CC4AB", "57FBE28B", "DD062F9C"],
++"040070081000000701000001": ["E5A972BE"],
++"040070081000000702000001": ["368F2D8C", "5C4F4FCB", "5DE7CC24", "B2F882F5"],
++"040071081000000700000001": ["17E2473D"],
++"040071480000000702000001": ["3E81DD67", "40E1F09E", "6C93377C", "98430F49", "9AF57A7C"],
++"040071480000000702000002": ["BD75ED79"],
++"040081d80000000700000001": ["56B9F640"],
++"0400c0180000000900000001": ["076F11E0", "09216122", "14D4BB23", "25A4B588", "387C9234", "44AA2039", "6E53FEB5", "7FAEE0A7", "810C1DBA", "8D9F7C95", "93F4E749", "C2677ECF", "CEE56DDD", "ECC185F3"],
++"0400c0180000000902000001": ["1D09FF55"],
++"0400c1180000000800000001": ["055E78D5", "517931AB", "96E23163", "9C27F04C"],
++"0400c1180000000900000001": ["A061F351", "A625EE39"],
++"0400e0182000000900000001": ["318C0A59"],
++"0400e1180000000700000001": ["724519B8", "9E35D24E"],
++"0400f8680000000900000002": ["8659EDD3"],
++"0400f9680000000900000001": ["E270962C"],
++"040112080000700000000001": ["5DF5AB57"],
++"040120480000000002000001": ["20BBCA42", "C03B9077"],
++"040121082000000000000001": ["091F16FB"],
++"040142080000700000000001": ["11BE239E", "648A7163", "99278E0A", "E865E125", "FA1A5A6F"],
++"040142080000700002000001": ["41F8ECAD", "AB401DB0", "E0284F69"],
++"040181280000000000000001": ["718FA412", "7C5DA648", "8E010B17"],
++"040210080000000000000001": ["2C40B09B"],
++"040210080000000002000001": ["EBE3DCB4"],
++"040212080000700000000001": ["2545214C", "3B3F88F0", "5184A320"],
++"04022148000000000000002a": ["D26EFD78"],
++"04022148000000000100002a": ["91B4B1D7"],
++"040221480000000002000001": ["FD6C31AF"],
++"040242080000700002000001": ["5C1D0E7A", "BFCACDF0", "EE60465C"],
++"0402b0880000000000000001": ["3E170708"],
++"0402b0880000000002000001": ["58D1F46A"],
++"0402b1080000000000000001": ["72E66392"],
++"0402b1080000000000000008": ["B133CFA7", "BBE40DC4"],
++"0402f1480000000002000001": ["BBF464EB"],
++"040410080000000000000001": ["1E1FFF4E", "40734DA7", "E50A9130"],
++"04041008000000000000000c": ["6435C095", "9E382EBF"],
++"040410580000000000000001": ["2303B2EB"],
++"040420281000000000000001": ["0876E4AE"],
++"040420480000000000000001": ["14F477C3"],
++"040440080000000000000001": ["9C2DE911"],
++"040440880000000000000001": ["8FB5608C", "D2674B0A"],
++"040441880000000002000001": ["BB0F2D56"],
++"040450880000000000000001": ["A923E441"],
++"040450880000000002000001": ["5AEFBC94"],
++"040460980000000000000001": ["4CA11295"],
++"040460980000000002000001": ["40DBF7A2"],
++"0404b1080000000000000001": ["61253D1C", "CB53C523", "EB4D468B", "F1E6F5E8"],
++"0404c0380000000000000001": ["C1DD8610"],
++"0404c038000000000000002a": ["F07CD6DE"],
++"0404c0682000000000000001": ["2F865331"],
++"0404c138000000000000002a": ["041FE3A5", "16313932"],
++"0404d0880000000002000001": ["198F1C37"],
++"0404e1c80000000000000001": ["1300A8B7", "2E326A1D", "3C5C81D4", "A8F5C2AB", "DCDF06DE", "E73E7260"],
++"0404f1480000000000000001": ["6BD7047A"],
++"040800480000000000000001": ["64B8CDE2", "93F3A490"],
++"040800780000000000000008": ["DF31B364"],
++"040801980000000002000001": ["5CAA3E61", "7ED86908"],
++"040810080000000002000001": ["CA639307"],
++"040810780000000002000001": ["7B8A202F", "FB4D7FAE"],
++"040821281000070000000001": ["92A3D007"],
++"040821480000000000000001": ["5AECC042"],
++"040840080000000000000001": ["8A5BC0D3", "9CBB0291", "CCD18661", "D56EF1E3"],
++"040840080000000001000001": ["86E02D65"],
++"040840080000000003000001": ["153EB948"],
++"040840980000000000000001": ["A8E6A7C2", "FC778215"],
++"040841280000000002000001": ["2CECD630"],
++"040848080000000000000001": ["404B2E8B"],
++"040860980000000000000001": ["563E394A"],
++"040860980000000002000001": ["BE17E27B"],
++"040860980000000002000008": ["73FB55AC", "DDCBDA16"],
++"040880880000000000000001": ["99276583"],
++"040880d80000000003000001": ["20386F3C", "6DF0CDA2", "836BDADD", "F283B68A"],
++"0408b0880000000000000001": ["72FA78C3"],
++"0408b1080000000000000001": ["061FB609", "0AEA38F7", "10124E09", "1223757C", "14A81635", "16188B09", "1C7C7A75", "22276213", "26B48204", "345D3A1A", "39B7D24A", "40A5E676", "42749A95", "4BC75F16", "57D32D1B", "6025C660", "680DA78D", "692F2096", "6A483073", "73140EEF", "73C246D4", "7F24EFC0", "8E011A8B", "973BBF75", "9DA818F8", "A5E89675", "A781FFAA", "BD139BE7", "CA0A869E", "D188963D", "EA113128"],
++"0408b1080000000001000001": ["01FFCFD0"],
++"0408d0880000000000000001": ["E2265BF4"],
++"0408e0c80000000000000001": ["0FFDE258"],
++"0408e1c80000000000000001": ["5B4C6146", "5BB62688", "5F2C3195", "A49253C6"],
++"0408f0480000000000000001": ["3D3FF543", "48239B42", "850F25B3", "B8DAD5D2", "C829007E", "D114F544"],
++"0408f1480000000000000001": ["257D09C5", "3F5C53AD", "8EAB381C", "BEE54426", "F05870D5"],
++"0408f1480000000002000001": ["1488E95F"],
++"041000480000000000000001": ["B19A55DD"],
++"041010080000000000000001": ["66F4D9F5", "9262005F", "958E4BAE", "9FFE2F55", "EBCFE7C5"],
++"041010080000000000000002": ["5F8C7C5F", "C6C2EDB5"],
++"041010080000000000000008": ["4318A2F8", "5EE6008E"],
++"041010080000000001000001": ["280AD3C5"],
++"041010080000000001000008": ["1F6660E6"],
++"041031980000000002000001": ["7DD0AFC8"],
++"041042080000700002000001": ["0CE9CA00", "A04AD3BB"],
++"04106148000000000000000a": ["AD9C63E2"],
++"041080980000000000000011": ["0F141525", "FC8DEBEF"],
++"080001680000000900000017": ["9D048EA4", "C3C0811D"],
++"080010080000000700000001": ["03D56CF7", "1A2EA6B9", "1AE7B933", "24118960", "2A3BEB08", "3F57E040", "43539A3C", "49F745E0", "52880295", "6B53006A", "6CD9CC23", "7156CB4D", "74EE0FFC", "7B2324EC", "85C75711", "8B9D3E9C", "9568EB74", "9B53F848", "9C3E8FC0", "A38857EB", "AD12A34F", "BB98CD38", "BCF68611", "CF9CF7A2", "E14F0A3F", "E74AA15A", "EBB84D81", "F74DFC91"],
++"080010080000000700000016": ["D9F45BE9", "E44001D8"],
++"08001008000000070000001d": ["02589598"],
++"080010080000000701000001": ["654F4E90", "9AC644F4", "A97567A4"],
++"080010080000070700000001": ["52387646", "69BCDB8B", "69ED419E", "6ED31CCD", "70080810", "75901B18", "841B69B6", "95E4E594", "B4113F3C", "D59ADB3F", "D76154C7"],
++"080010080000070700000002": ["07E2163A", "0939852F", "1EBB5B42", "CFAE9DFA"],
++"080010080000070700000003": ["0ABDD5CA", "0C401790"],
++"080010080000070701000001": ["07E8D0CF", "2C105DE2", "7751588D"],
++"080010080000070701000002": ["34BB757B"],
++"080010080000070702000001": ["654EC7C0", "D67FD6A6", "D9F0749F"],
++"080012080000700700000001": ["174F860A", "34540318", "34DEBDFD", "3836EEAC", "3FE272FB", "3FF44F87", "44B060DA", "46E0D37D", "4ED5AA56", "6867F828", "7AE0BF3C", "9B821A83", "CD7A2FD7", "CEB4D8FF", "E50CC16A", "E63D9193", "EA92738F", "EAF7ED72", "F714FAE3", "FA434E09", "FD45E9C1"],
++"080012080000700700000002": ["1352F1B9"],
++"080012080000700700000021": ["D68A6F33"],
++"080012080000700701000001": ["6A74FF62", "A4BDCC1D", "BC7485B5", "D44B412E", "E05769C9", "ED7F5555", "EEBE0142"],
++"080012080000900700000001": ["044FCDBF", "39F954D0", "7CF5EFA9", "7DC9061D", "7DF17F6B", "ACE192B5", "D1E50064", "DB174611", "EB41E45D", "F24BED97", "F8DF11B2"],
++"080012080000900701000001": ["69945389"],
++"080013080000700700000001": ["6544D2E8", "A9E2FAA0"],
++"080020082000000700000001": ["0154072C", "04109355", "05A688C8", "12C6D5C7", "13F8C418", "163A6CB5", "18424F51", "19D8DA15", "1CCE929A", "1F74EA6C", "22A29F14", "2A46B57F", "2D273AA4", "2EA8CC16", "37CB1801", "38BFC03C", "3ECDB1F7", "3FF10E3D", "4178497A", "47461687", "4E22368D", "4E42F13A", "51BD8336", "5413C38E", "54F0319F", "5D40C08A", "63E992AC", "655EFEED", "6C430897", "6D65CAC6", "6E9E5890", "6F790F9B", "7329118D", "75F37B44", "7C2CBB96", "7E4C477A", "7FB3C5E0", "82BE4724", "85D3F785", "969EF9E4", "9776BAF0", "9EA1DC76", "A3BF2ADA", "A56208A0", "A8784932", "AAA5C526", "AB47A50E", "AFB46DD6", "B4A7B014", "B4B16C39", "B5CA23BE", "B6661BDA", "BEE2701B", "C0B34950", "C117A9AB", "C6000085", "C687EC8E", "CD1BAA1C", "CF6D0D7A", "DAC46396", "DC4DA5D4", "E292AA10", "E575687C", "F4DFDB14", "F6751D3D", "F89300FB", "F8D04AA0", "FA704C86", "FCB5CB1E"],
++"080020082000000700000002": ["8C19D03C"],
++"080020082000000701000001": ["538218B2", "6E2525DB", "759418D2", "7E9BCA05", "81AF4AF9", "83000991", "8D9AD3BF", "B79C320D", "CA0FFD38", "D78BFB28", "D7B35F7D", "D91CF3DC", "F9FC0700"],
++"080020082000000702000001": ["DF158E50"],
++"080020082000000703000001": ["C211C33A", "E08DA155"],
++"080020282000000700000001": ["A21E675C", "C2730C30"],
++"080021080000000900000001": ["34D68249"],
++"080021081000000700000001": ["2D7897C7", "469BB9F9", "4A8441B9", "70BB52D7", "8A8C634A", "E7A5CA23"],
++"080021081000000701000001": ["4C480B94", "ACFC7462", "B26EE912"],
++"080021082000000700000001": ["00E95D86", "0123BFFE", "0143EEB4", "01609F57", "02863604", "029F4DCE", "03C5E3DE", "04CCE62C", "066E2671", "06D72C83", "0753BE74", "077BA879", "07910BF9", "0846E8A4", "09919523", "0A23E5C6", "0A42D84F", "0A74E54B", "0AC1AA8F", "0AE6C9E2", "0B8E8649", "0BEEEC1D", "0DA1D6A8", "0EAA7515", "0F86FEB4", "0FEC90D2", "10D62149", "1394B713", "15B1CBBD", "15F0D3F1", "1C47D202", "1C66BAF6", "1CA40FAF", "1D0F4D6B", "1D5B03A5", "1D87B8A9", "1ED48C5C", "1F1F2FA8", "2061772A", "20621DEF", "219DFABF", "22776AA2", "235C6C22", "239971D1", "240863B9", "248566A7", "27DDF227", "28C1D3D5", "29996A4F", "2A877AF1", "2AC5233C", "2B9611BF", "2BB6A0F8", "2C26736B", "2D41EF92", "2F2D1FA9", "2F66E302", "2FFDE228", "303D4371", "313867A2", "32E94968", "3534FCCF", "35B6FEBF", "35EFFD0E", "37C474D5", "37F59450", "38431BF6", "3869E598", "399EBDBD", "3A024B2A", "3A47BA55", "3BE244EF", "3CD6BB0E", "3CF67AEC", "3DCADA42", "3E9D567B", "3EBBE69B", "3ECD1C11", "3FA96277", "4061D767", "4063F166", "40A5CEA7", "419461D0", "423ADA8E", "437E7B69", "43FB36BD", "4536FE1C", "45C33A1B", "48349B0B", "484A60DB", "4B1AA202", "4BAE96C2", "4C195E25", "4C314ED0", "4CF33848", "4D718C4C", "4F9DBBE5", "521CA4E7", "5229FCDD", "52CC68C4", "53328FC4", "5382488E", "53E723C3", "5440811C", "55568F0D", "55773880", "55B4052B", "57085979", "576A0DE8", "5871D9B8", "5A18F611", "5A65D0E8", "5E767671", "60E563F1", "611CA3D9", "64448C83", "64B710D2", "64C0FA3B", "67D5C3F9", "69D07DDB", "6A6B7239", "6A91F769", "6AC66D9C", "6B1E1FAF", "6C70A17B", "6DE0DF86", "6E0EB43E", "6EE4BB0A", "70BF9AE5", "70CE3771", "718EB40A", "721B5217", "72A980A6", "72D64679", "7320F2E3", "73332133", "73620901", "73C7FCF4", "73F84410", "755B7D59", "765FCED4", "7683EF34", "7708B286", "784272F2", "7AA02377", "7C3D2EA3", "7D563942", "7FA296AA", "804F898A", "805F81BC", "810B7AB9", "810D0132", "817431EC", "825313CA", "8324A464", "8366CF72", "8392A10D", "842D3C84", "8565D02B", "85BFFFEF", "87CF8EF6", "87E8CA9C", "8A368744", "8A94B57F", "8AB52A24", "8BCDE59A", "8D29CEDB", "8D97155C", "8E0B01D5", "8E7ABDFC", "8E85BD93", "8EA0C736", "912CB09C", "917D9262", "92F04530", "937447B2", "95B0891A", "95E5F917", "95F31B24", "962DFD50", "96BA90B0", "979C5314", "985112B8", "98C7B4DA", "999577B6", "99A62E47", "9D56BCAC", "9F0B0C5B", "9F2EEF20", "9F432594", "9F8336DB", "A0230D75", "A0568E1D", "A07E1EC5", "A0F99BB8", "A2194CAD", "A267FB4F", "A342A5FD", "A374252A", "A3C0D49F", "A48D26C1", "A56D484C", "A7A82B60", "A7C6BD80", "A7D3635E", "AA6BB985", "AB4A02D5", "ACEC652E", "ADB810F8", "AE128FAC", "AE5B4B2D", "AEF5B452", "AF2A79DC", "B04BA659", "B15653BD", "B3783F2A", "B3DE1BC7", "B4E4879E", "B624C4D8", "B668C7FC", "B834EB30", "B843EB84", "BAB201D0", "BD2E977D", "BD5932EC", "BD9D0E85", "BD9EF8EB", "BE95B219", "BEF5B90B", "BF3635CF", "C0493F4C", "C2BBFC2B", "C313EF54", "C37F225C", "C4BC85A2", "C52719FD", "C5B0B1AB", "C5CFE54E", "C76AADF4", "CA033B3A", "CB17D41E", "CBA634C7", "CBD7D955", "CDC641FC", "CF26A149", "D0DF726E", "D0E96F6B", "D1F7DF3A", "D31DC910", "D44FBB05", "D4EF08A8", "D4F7AAE9", "D738C059", "D9913516", "DAD88CC5", "DAFC6BAC", "DB196068", "DB1CD709", "DB1D03E5", "DCB7C0A1", "DD909C53", "DE25B90F", "DEECEE82", "DF01DA1E", "E0B6B7BB", "E1B0369D", "E1B260DA", "E1C41D7C", "E24DF353", "E2B43A68", "E5DC07D3", "E6A477B2", "E6F08E93", "EA31CCD3", "EBB5E666", "ED4D696F", "EDDCC468", "EE6892EB", "EF860E85", "EFB09075", "EFC29E9D", "EFCF375D", "F118EDD5", "F1FED9B8", "F2096D9C", "F2603454", "F304F1B9", "F3770002", "F3808245", "F3EF8B1D", "F43BE259", "F450DB3A", "F500383F", "F6035030", "F6139EE9", "F64CB545", "F7893859", "F7941463", "F7C2F074", "F92BE7F2", "F989296C", "FA43146B", "FBA8113B", "FBDD0F1B", "FC3E5C86", "FD8D6C75", "FF53D73E", "FFBBCFA8"],
++"080021082000000700000002": ["3417EC46"],
++"080021082000000700000003": ["72EEED23", "9F03B11F", "B1B16B8A"],
++"080021082000000700000008": ["D7CD7E8E"],
++"080021082000000700000009": ["E85B4D3D"],
++"080021082000000700000015": ["8E066CCB", "9FAE4D46"],
++"08002108200000070000001d": ["7D55CF29", "B39A3F5B"],
++"080021082000000701000001": ["01152851", "096D8364", "0D14285A", "138862C5", "18027A1F", "1FB06FEB", "22AB9694", "30C5E6CF", "36C3B13A", "373A8E57", "38D3CA84", "38DE7053", "4022C94E", "454659B9", "45A9DB6F", "4B1ED62E", "4F48B240", "58CDCC17", "60AA9AE0", "66EBDB64", "7002FE8D", "768F0949", "7B6AA2BE", "7F4CB1B4", "811029EE", "8293803A", "836FE2C2", "84C4A12E", "864B016C", "8897A8F1", "8977D102", "89EC53C8", "8A4433D7", "8F197B0A", "9369A2F8", "94476A70", "99A28276", "A93527E2", "B13F00D4", "B400172A", "B6B5C372", "B7C3DA0F", "B7F39933", "B80192B7", "C0EDEDD0", "CE0D0E95", "CF7CA9BD", "D029F841", "D149B35D", "D161888B", "D1DF88C6", "E0AC6242", "E100CFC7", "E4776A2B", "E68E2462", "ED77B453", "FA014BA1", "FC3236D1", "FE907015"],
++"080021082000000701000002": ["46135141", "D153CAF6"],
++"080021082000000702000001": ["054E51A3", "2D80C6DE", "3EBB0E6D", "534F11AE", "894FA1A1", "E8F57BCF", "F968E392"],
++"080021082000000703000001": ["247D9D07", "88886D98", "8DE2A26B", "B072E91B", "ED4984E0"],
++"080021282000000700000001": ["81ECDA0D"],
++"080021282000000703000001": ["162F1311", "AE1A88A9"],
++"080021282000000703000026": ["368C19A8"],
++"080021380000000700000001": ["313491ED"],
++"080023082000700700000001": ["455174D1"],
++"080028082000000702000001": ["63DAC336"],
++"080040080000000700000001": ["0DA0777B", "3D1C4894", "B5E24324", "DB8635E9"],
++"080040080000000900000001": ["182B1BD8"],
++"080040080000070700000001": ["CF992E34"],
++"080040b8000000070000001c": ["C68363F6"],
++"080042080000700703000001": ["6E0AAB5C", "B5766659"],
++"080052480000900700000001": ["D8D39A25"],
++"080070081000000700000001": ["009AF6BE", "09874777", "0BDD8DD9", "12B2C361", "26535EF5", "2A662AC7", "3368F7FB", "37138039", "4220C170", "4E392514", "505F9715", "5DC9BC41", "68383607", "6A88579F", "90E0E38F", "962CB9FA", "A8B1D1D1", "AE798B1F", "B5D10D5C", "C8AD4F32", "EDCF1B71", "F613A8F9", "FBF8A785"],
++"080070081000000701000001": ["51BF28AF", "5E6D9975", "6C4A9735", "7CB0D70D", "898E4232"],
++"080070082000000700000001": ["0537322A", "13D3EE7B", "13D5B1A4", "1CEE0C21", "8F3E25F9", "A6B6418B", "A72FDE03", "A91460B8", "BDF046EF", "C740EB46", "CEC718AB", "EB84C54C", "EFD26E37", "F518DD58"],
++"080070082000000700000002": ["4B041B6B", "C1B43207", "DA2CB59A"],
++"080070082000000701000001": ["1EFE38EB", "9198279E", "96CFB4D8", "DB9C072D"],
++"080070082000000701000002": ["05104517", "27CA0679"],
++"080070082000000702000001": ["BF3C0601"],
++"080070082000000703000001": ["19D1407C", "1ED99BA1", "6BDA7CB1"],
++"080070481000000702000001": ["1BC686A8"],
++"080070680000080700000001": ["8B692CBF"],
++"080070a80000070703000026": ["EAFEF58B"],
++"080071480000000702000001": ["2735FB3F", "3A990EE0", "63D38B86", "7499DA57", "A9630578", "DB99D0CB", "E62E3382"],
++"080071481000000702000001": ["7ABB81FD"],
++"080091480000070700000001": ["AC652B47"],
++"0800a1280000000700000001": ["6BF3F6A3"],
++"0800b3e85000300a01000024": ["9C987A2A"],
++"0800c0681000000700000001": ["AF799590"],
++"0800c0b80000000700000001": ["ADFAD6B6"],
++"0800c1683000000700000001": ["7CE4AA2C", "D8012992"],
++"0800c168300000070000001d": ["80589DF6"],
++"0800d0580000000700000001": ["10119E6B"],
++"0800d1180000070900000001": ["1B00C2B3", "98D60CF2", "EBA32A5C"],
++"0800d1580000000700000001": ["05C4AF33", "B20C1030"],
++"0800d1780000070700000001": ["09E3DCB4"],
++"0800e0580000000700000001": ["441AEAE6"],
++"0800e0880000000700000001": ["96DEFABE"],
++"0800e1184000000900000001": ["6ACF425D"],
++"0800e1184000000900000002": ["5C1AA732"],
++"0800e1184000000902000001": ["A029744A"],
++"0800e1880000000700000001": ["281326ED", "42886CC6", "4B8992A5", "7767C1D3"],
++"0800e8180000000900000001": ["3F1CA652", "FE3CBB56"],
++"080112080000700000000001": ["9E356267"],
++"0801b0080000000003000026": ["543AB532", "EBB56E10"],
++"080212080000770000000001": ["6377CB75"],
++"080410080000000000000001": ["1E4D3831", "4156A3CD", "41632CB6", "4D3FBA78", "5723D797", "5E900522", "5F0BCE2A", "61019EEA", "67A3C362", "69635A6E", "711896B8", "77DCBBA3", "7A11D2C9", "9C053F24", "9ECB9DCD", "A7E784ED", "AFC32114", "B4FF91E7", "E2A79A57", "E333FFA1", "E7EAD93B", "EA4EB69E", "F110BE46", "FB77099E", "FBD54D00"],
++"08041008000000000000001b": ["47232739"],
++"080410080000000001000001": ["101A76A0", "836685C4", "8F374DE1", "A99016C6", "C99B690A"],
++"080410080000070000000001": ["19F4CA6B", "35C41CD4", "9CA4FF7C", "D7F6320C"],
++"080410080000070001000001": ["A1F90826", "E3027EBE"],
++"080412080000700000000001": ["093E845F", "2470402B", "5A5A0CD9", "8DCD9486", "F5C90AAC"],
++"080412080000700000000021": ["3BBFF3A6", "E19293A2"],
++"080420480000000000000001": ["0BB5B3A0", "6C0D70AE", "A0174A28", "B63977FF", "CE07194F", "D5A4944F", "D80B44BC", "E7F7818F"],
++"080421480000000000000001": ["2526C943", "336093EF", "4FCE336E", "5F6E8A07", "67EC9657", "811F06D9", "9552E8DF", "BDE3AE9B"],
++"08042148000000000000000e": ["5CD5FDA4"],
++"080421480000000001000001": ["4F3B2E57", "B0BC46D1"],
++"080421480000000002000008": ["BEB8AB01"],
++"080440080000000000000001": ["23542D3C", "558F7A7C", "83FC38F8", "F7CF24FB"],
++"080440080000000002000001": ["E2F77868"],
++"080440080000070000000001": ["D91146D7"],
++"080461280000000002000008": ["4D68CFB1"],
++"080480183000000000000001": ["6531A850"],
++"080480183000000003000001": ["99D867FB"],
++"0804b1580000000000000001": ["DD33225F"],
++"0804b2980000700000000001": ["CFD4A281"],
++"0804c1880000000000000001": ["3293AFEA", "6BC65D7E", "E46B1C5D"],
++"0804e0c80000000000000001": ["1A77388B", "7BB5664F", "F7762A20"],
++"0804e1c80000000000000001": ["2A4F30CA", "2E563C66", "7C38CF24", "9CBC8253"],
++"0804f0580000000000000001": ["7B6DC772", "AD2F017D", "C5C22A1D"],
++"080800480000000000000001": ["2C624B5F", "B422A67A", "EC3B7B47", "FE8132BF"],
++"080810080000000000000001": ["20353E63"],
++"08081008000000000000002a": ["529B621F", "60E63537", "7C988C1E"],
++"080810780000000002000001": ["06406EB9"],
++"080840080000000000000001": ["0652445D", "263AC8A0", "3B341B9C", "3CCB5D57", "52B58732", "565AB57E", "64FDE029", "775D14CC", "7D6B3BA2", "A0C31A57", "B4C81ADB", "E421E2B3", "F00E0ADB", "F181C021", "F66EC512"],
++"080840080000000000000002": ["476E022B"],
++"080840080000000001000001": ["E37A39AB"],
++"080840080000000002000001": ["99417580"],
++"080840d80000000000000008": ["7C4EBDAC"],
++"080840d8000000000000002a": ["2E5F5401", "460ED566", "EFF175FB"],
++"080841f80000000000000001": ["46B5751B"],
++"080848080000000000000001": ["EC968C51"],
++"080861580000000000000001": ["30BF2DBA", "5D2444D7", "90F3F161", "91575F18", "C739E88E", "DDC40A48", "F1E6B576"],
++"0808a0180000000000000001": ["9790E8DD"],
++"0808a0180000000001000001": ["B76E3B87"],
++"0808a0180000070002000001": ["2AB2FFDD"],
++"0808a0380000000000000001": ["6093A981", "967F7B91"],
++"0808a0380000000003000001": ["200A6BD5", "27A22F46", "A783967B"],
++"0808a038000000000300002a": ["03F3A27D", "07BF2B15", "1F4A536D", "3E114EE7", "5F961BD0", "6FEE1999", "B1373B0B"],
++"0808a2080000700000000001": ["9B547E05", "B6F4E666"],
++"0808b0380000000000000001": ["44DCF659", "450CD86E", "4BC00DA7"],
++"0808b038000000000000002a": ["306F1DCB", "3B605C54", "5F9E83C9", "6B75639D", "ADB6A687"],
++"0808b1580000000000000001": ["577A5C6A"],
++"0808b1680000000000000001": ["98BAA4A2"],
++"0808d0880000000000000001": ["2F1686E5"],
++"0808d0880000000002000001": ["A20B4983"],
++"0808e0c80000000000000001": ["029594A1", "10D17B9B", "139EB5B5", "1EA7AF9A", "267E592F", "276237B3", "3D905B75", "491D8CDB", "548A2C3C", "5800BE2D", "6B041CFB", "6DA8642E", "8CF20757", "9659FD77", "C372399B", "C6557E02", "D0A30237", "DD29FD59", "F41ADD60", "F5CEEF8F"],
++"0808e1c80000000000000001": ["22D1427A", "22D6D5BD", "2A01F9D1", "4F2F1846", "5397E80B", "65C9AA8D", "6CB8C4C0", "7FA65186", "96DFC776", "9D21FE96", "A5E6BAF9", "AD66557F", "AE321339", "C72DD5B4", "D7AA0B6D", "D97C31B0", "E1526228", "FD63E7AC"],
++"0808e8c80000000000000001": ["4D9277A4", "6FA8BC42", "CD50A092", "F0874482"],
++"081000184000000000000001": ["2C4421B2", "33B899C9", "7B5206AF", "9C04C8D5"],
++"081000185000000000000001": ["DB05106E"],
++"081000280000000000000001": ["6F5D9B2A", "B979CAD5", "FE387FE5"],
++"081000280000070000000001": ["D2038FC5"],
++"081000281000000000000001": ["243A8735"],
++"081000380000000000000001": ["6CDC0CD9", "99C395F9"],
++"081000480000000000000001": ["38C9E0F8", "EB0BDA7E", "F92BE3EC"],
++"081000580000000000000001": ["111CF192"],
++"081002580000700000000001": ["79E99375"],
++"081002f80000700000000001": ["3CC530F2", "565F6EC4", "DDDC56B8"],
++"081002f80000700002000001": ["4606D946", "B477BF41"],
++"081010080000000000000001": ["008E2D30", "00EBEB79", "02B9E7C2", "02EF8C45", "0374E0B6", "039B4A9C", "04C37212", "05378607", "059E0CDF", "063E5653", "06D825C4", "0725F095", "074EC424", "07977186", "08529D4A", "085DE7C9", "09663DC5", "098207D9", "099B8CAA", "09C083B7", "0A0926BD", "0B13658B", "0C462638", "0D72A76F", "0E0060C8", "0F1CC048", "0F5F1F86", "10180072", "103E7E7F", "12B57E82", "139B15BA", "139F953E", "14374128", "14CD576E", "162CCBD0", "16E93F39", "16F25F17", "18B249E5", "19691477", "1973AEA8", "1A40024C", "1AABBCF7", "1B7BD879", "1C9EA55C", "1CB7CE42", "1D0B18B9", "1D8BF724", "1DAC6208", "1DBAFE5D", "1FA8C4A4", "1FF251AE", "209F3587", "20C795EB", "21606A38", "21E28F50", "23BF0507", "240C6DE8", "24BA90CA", "24C5EF30", "24EECC15", "2538D860", "25EDAF5C", "264F26B1", "268E39D0", "2790ED68", "27DB76BC", "28C2DFCE", "2AE97660", "2B44F9D7", "2BC25D5A", "2D2F91B8", "2D75C7A9", "2DB7C31E", "2DDC2DC3", "2DFF7FDC", "2EA84217", "2FC1ABAE", "2FE4B645", "3022BB84", "336B2B61", "341F10BB", "360AA8B4", "36C180B0", "37BA3261", "38B590E4", "38FA9933", "396F0D59", "398B8182", "3A8723B9", "3CF749DE", "3D16979B", "3F0C8136", "3F0FD764", "3FEA656A", "3FFA5762", "40737635", "40DAFCBA", "41462D21", "415A66F2", "415E5109", "41CC30A7", "41F5D38D", "4232C609", "43BD3D6E", "4676CED3", "4681691A", "46F90895", "4751A751", "481519B1", "489D19AB", "48E904D0", "4989D551", "4B0DACCE", "4D147D1C", "4D1AC58C", "4D7C44B7", "4DCD15EE", "4E5257D7", "4ED3C6F1", "4FBBE319", "50893B58", "50D141FC", "5248CAF3", "52AB2D17", "538CD2EA", "5430B499", "567E1620", "588A31FE", "588E7492", "5931BE01", "5A2460D3", "5A4F156D", "5AB54795", "5ABBF861", "5B6CA654", "5B837E8D", "5CF6A82E", "5DBD6099", "5DCE2EEA", "5DEC84F8", "5EB8E707", "605C011A", "63C4E122", "63FCC0DD", "6439F53A", "64A02715", "65518EAE", "67B16C7B", "689971F9", "695515A2", "696D7839", "6A6FC14C", "6A9343BB", "6DCE4B23", "6DECD886", "6E85D8DD", "6EB336F9", "6EEA1B10", "6F10097D", "6F244F69", "7077B075", "709B54B2", "70A95284", "7309A4AA", "73F56760", "74189E12", "74386F15", "74663267", "75255F88", "752743EC", "76EA46B1", "78C72C75", "798EEB98", "7B72FBA4", "7C108923", "7C20F2CD", "7C4A72D8", "7C6F615F", "7C7A0A73", "7DCB4C18", "7F6D08A8", "7FA191E7", "7FBFD559", "7FF76219", "80EA076E", "81B76AE6", "822F17EB", "82AFA828", "8308FED7", "83B03D42", "8528E509", "8531C166", "856E7600", "859C65E1", "85A6C0D5", "85C5953F", "88E1A5F4", "8A36D2B7", "8ACE03E0", "8ADA3497", "8BF29CB6", "8C97E96B", "8D3C33B3", "8DA4E539", "8DB43824", "8DD92725", "8E0D9179", "90B17835", "92197173", "92DD67EA", "934DB14A", "93B49582", "952A9E77", "9561798D", "95645C3E", "96087988", "9768AE75", "97BC4585", "990985C0", "99686DAD", "9B66F2CD", "9D9A89C4", "9E777EA5", "9E8A45B7", "9EFF96D2", "9F5138CB", "9F6C119C", "9FB32923", "9FDFD639", "9FF3089B", "A0006B26", "A166548F", "A1FF4E1D", "A3759CB3", "A4404A2F", "A485ABED", "A5E8D2CD", "A639FF5B", "A69F29FA", "A7DE65E4", "A8923256", "A8B0DA56", "A97ECE5B", "AA4318AE", "AAE9E72F", "AAF49344", "ADA40FB2", "B134D713", "B14EA4D2", "B1612FE6", "B16C9190", "B365D145", "B3769A51", "B4CDF95F", "B4E44ADB", "B683A856", "B6BF5137", "B918580C", "BB41D9FA", "BC5DFDE8", "BD4431D0", "BDE93999", "BEBB4E01", "BF93112A", "C22FF1D8", "C3A8B1ED", "C42E648A", "C471E42D", "C4B6ED3C", "C56084D7", "C6DD7E69", "C7642467", "C7D827F8", "C9FD9AA9", "CB0A3AF4", "CC3544B0", "CC6CA4DC", "CE00022D", "CE77B4BE", "CF5F8AF0", "CF78BA06", "D09B74DC", "D152FB02", "D175B0CB", "D17B76DA", "D1EA84C3", "D31EB7BB", "D5941AA9", "D73AA04C", "D7CB398F", "D8230D0E", "D8EE7669", "D923EB5B", "DA8F65AE", "DAD34EE6", "DB479677", "DC02F095", "DC4DB09A", "DD6AF0C9", "DE84354A", "E02133AC", "E15C973D", "E2281986", "E2C4EDCE", "E429F0D3", "E59C4A99", "E5EA0EBE", "E651C16B", "E66BDDCF", "E6B30BB3", "E6C9029E", "E74A91BB", "E943EC4D", "E95E51E0", "E97D5E01", "E9A6C211", "EAB93CFB", "EB15169E", "EB1CE4C0", "ECC7E644", "EDC7E8C6", "EE921D8E", "EF8B2822", "EFD65D4C", "F17486DF", "F1C76AED", "F3A5C178", "F3F1269D", "F4615036", "F471827D", "F4DD5BA5", "F532F09A", "F651398D", "F6AB12A2", "F6CC7A99", "F7D20181", "F8C1A690", "F96D07C8", "FB20A47D", "FB8A9B80", "FC5783A7", "FCB13110", "FD2AC302"],
++"081010080000000000000002": ["2E6EE98D", "9747AC09", "CF4487A2", "F99E37EB"],
++"081010080000000000000003": ["62C67984", "AED38D5A"],
++"081010080000000000000008": ["1BFE42AB", "3E58A87E", "67751094", "73CCDAE0", "8373021E", "DF3E45D2", "EDC3662B"],
++"08101008000000000000000c": ["61D86167"],
++"081010080000000000000013": ["44F92026", "C22C23AB"],
++"081010080000000000000021": ["21DD2174", "B9AB06AA"],
++"081010080000000001000001": ["00AD1189", "03B8DEFA", "06689AA4", "073A0EBE", "0DA0E723", "11623827", "14255C57", "1677D21D", "17389E3D", "1F6152C7", "23BEFF5E", "34C1E893", "358E29DD", "37397194", "39BB6616", "3AC0830A", "3DBD6DAF", "443FC6CD", "46480432", "4C7162BC", "53A9B53A", "607BD020", "60925D08", "622E054A", "66F6A39E", "68CF9B78", "6B761858", "6F27300B", "709C9399", "7B55D481", "7F801368", "80107F84", "8106E694", "84F7FC31", "89821E2B", "8B2694BD", "8B4D2443", "8ECBC577", "924CDE0B", "9630A7E5", "9632C470", "978E19FC", "99C88648", "9B568CC4", "9F119033", "A1A0C13F", "A31142FF", "A6153536", "A66D5150", "A8D93537", "A9660690", "AAA985D7", "AAC73BD8", "AB2AC325", "AB671224", "AC3E5677", "B1C937C8", "BE0E93C3", "BF700470", "BF888B75", "C076D66F", "C3481CED", "C53CF1D0", "C8F203F9", "CF849F72", "CFE02ADA", "D364F816", "D5C588DF", "D630EE8F", "D6F7383E", "D9323EE6", "DE7E4629", "DF6D0CE8", "E043C6A5", "E5A8401B", "E71D034E", "F0C198FF", "F83E0D2D", "FD7E9A7E", "FE08D602"],
++"081010080000000001000002": ["48B8EE58"],
++"081010080000000001000008": ["5529431F", "BC9BFFCB"],
++"081010080000000002000001": ["6F7649BD", "9CA5FBDD", "E7882A07"],
++"081010080000000002000008": ["5984B67E"],
++"081010080000070000000001": ["2C5FAC1C", "32CF4307", "3E785DC3", "6866A989", "68EC97CB", "828F8F1F", "8D5B77C0", "8E373118", "A6648353", "C973699D", "D6FE9826"],
++"081010080000070000000021": ["149C0EC3"],
++"081010280000000000000001": ["3CD4B420", "AEB7FCE9", "D920F9DF", "F80BDC50"],
++"081010280000000000000008": ["2A6559A1"],
++"081010480000000000000001": ["6F6686B0", "9E898385"],
++"081010780000000000000001": ["60A59624"],
++"081010780000000001000001": ["00A53242"],
++"081010d80000000000000001": ["695910EA"],
++"081011c80000000000000001": ["638DBC52"],
++"081012080000700000000001": ["04766130", "078CED30", "0902C8F0", "1E472E7A", "1F6EA423", "23C3FB2D", "262F31AC", "29C7B074", "2BFB1186", "3057B904", "3D0996B2", "40D159B6", "459D0C2A", "45F03D2E", "4C0E8BBB", "5A8B4DA8", "5BC9D7A1", "607FD2AE", "70F67AB7", "821F2F9F", "83CB743F", "850090BC", "9273F18E", "93468390", "972D08C5", "9CFA55E7", "9D45D8EC", "9F2712DF", "A058219D", "A4DCDF28", "AE5C3D94", "B17574F3", "B5F7E661", "BA322865", "C22F3E9F", "D0A9F4E1", "D25FC226", "D9BB572C", "DC1E07D2", "E24483B1", "E53F7A55", "E616FF0A", "E8BAA782", "F19A11AF", "F2CB901D", "F7E07B83", "F885D931"],
++"081012080000700000000021": ["498187B6", "83EAF3B1", "8C4D59D6", "A1A33B85", "CA503F32"],
++"081012080000700000000022": ["61A852EA"],
++"081012080000700001000001": ["40AA120B", "441DE6D8", "47B6A39F", "47FD88CF", "4D1DF589", "574E5F8B", "97D52C06"],
++"081012080000700002000001": ["15DBF7C8"],
++"081020180000000000000001": ["06F9C714", "0DB4B382", "1AFB5AED", "49DA2F76", "5B7AC91F", "6479E76A", "652F3324", "750FE106", "75B3EB37", "8BF5E3C6", "91D52E9A", "965834BD", "D0EB749F", "D8748E0A"],
++"081020780000000002000001": ["4E7729FF"],
++"081021d81000000000000001": ["0C47946D", "808606F0", "81B7F1A8"],
++"081021d82000000000000001": ["1595B7D5", "2447E03B", "429103C9", "46FD7843", "6EC51DE5", "ADFFD64F"],
++"081022180000700000000001": ["0F1BABE7"],
++"081030182000000000000001": ["2A7D3ADF", "2AE535CA", "CA69751B"],
++"081030183000000000000001": ["5746A461"],
++"081030184000000000000001": ["6DACA23A", "9EDBE2E2"],
++"081030185000000000000001": ["002C8BF8", "35D8C961", "87E00045", "C811DC7A", "EB190367", "EF7996BF"],
++"081030480000000000000001": ["0C5A6297", "CA24A1A2"],
++"081030780000000000000001": ["2BD49E68", "76F2A709", "77DA06CF", "F163D69B"],
++"081031980000000000000001": ["53BB242B"],
++"081032183000700000000001": ["7D39449C", "FF5FB7D2"],
++"081032185000700000000001": ["35E2518A", "369DA42D", "E64B8975"],
++"081040080000000000000001": ["01934171", "020FB1BB", "0212CA04", "026E41C5", "030B8EDA", "03272E9B", "03F899CD", "03FB57B6", "042107A8", "045E8CD8", "051CD5F2", "054CB4EB", "06E018C7", "07AC930F", "08C8B40E", "08D9DDAB", "091ED5A9", "0B404915", "0BF5F232", "0EF4DCBB", "0EF730E7", "11386543", "11B55D1C", "12078AFD", "13C6617E", "13C774DD", "13DEF8D9", "14D71ACB", "15141401", "15922BB7", "15A1CBB0", "15F9138F", "161D717B", "1685F57F", "16D340C0", "175EDA0B", "186B3234", "187618C4", "187821EA", "18A885B0", "190E52FF", "192D546F", "1A788A4F", "1ADD955A", "1C2A58FF", "1CB9A019", "1D20A5C6", "1D6FC99E", "1DAB6162", "1ED7D6BE", "2055971A", "20A5219B", "20AF7E1A", "20C5D187", "22400DC6", "227CF577", "23C95C41", "24E18E99", "24F4F397", "250DC104", "26796758", "26BC41BC", "26BFED27", "26D3082C", "26E82008", "27D34A57", "27F8D0D2", "28C4E1F8", "29A12BEA", "29F81288", "2B160BF0", "2B4D80AE", "2B78556A", "2B9BC5C6", "2BCF2132", "2D7C69A5", "2DC331A2", "2E0741B6", "2E1E7FD8", "2F24B4EE", "2F2E30F7", "305B4E62", "326AB3B6", "333C48A0", "34C4F1C6", "34EAB034", "35476E87", "35C6F574", "394DF2DF", "39D74458", "3B1A7EEF", "3B34D264", "3BE91A23", "3C1BD539", "3D509027", "3F6CE529", "3F78037C", "3FD8D756", "401521F7", "41D88B6C", "41ED1F4D", "435AEEC6", "45878D7F", "45A41784", "465E5483", "46EA4F53", "47F7F860", "49547637", "4AEA40F7", "4B8C1140", "4C91050C", "4CB012AC", "4E36538F", "4E77733A", "4E99CEA4", "4F16C504", "4F68A62D", "50FD0CC6", "5104833E", "5135EAE2", "516B2412", "51BF6955", "527939B5", "530BCCB4", "55671C05", "5580641D", "55DB7E2A", "563C2CC0", "56E0E8E6", "57C2AE4E", "58C7DDAF", "59280BEC", "592854A1", "59949CA4", "5B4B6056", "5CF536F4", "5DD6ECB9", "5E24EEDA", "5E2F16C4", "5EA7D410", "61179BFA", "619BEA12", "6258C2AA", "626ABD49", "62E2E7FC", "63D3AFF4", "6463537F", "64FD3BA6", "661B73C2", "664E9906", "66ED9C00", "6772CA86", "6800C5B3", "68C683B9", "6944A01A", "69565F13", "69603DB7", "6AE69227", "6B063FF9", "6C21FFBD", "6CA0B45C", "6D27CBAF", "6F12645A", "6F8AF3E8", "6FB349E2", "6FD5A271", "701B1ADF", "705BD7C3", "70667F85", "737CAD2B", "744A0721", "7474AC92", "753768A6", "757D49A9", "75CE6EE2", "768A1B6A", "771C8855", "78211EBF", "7840B18D", "78C8E949", "7926F3B0", "79644224", "7980C4F7", "7AC3E8A1", "7BF23B82", "7BF8A890", "7D5F149B", "7DD55D2F", "7E146C3E", "7E3A050A", "7E90F5B1", "7EC6F75B", "7FFCB186", "7FFF16F6", "816AD178", "81A5EB65", "831E6E0E", "833C98CB", "843FA4D8", "84461D48", "848DC2A4", "852F0833", "8550ADE9", "856BA0F9", "858184F8", "8593E5AD", "85E0090B", "86964EDD", "88338ED5", "8927FD4C", "8A043CD6", "8A640AEF", "8BD7FDF3", "8CACCA85", "8DA651D4", "8F61E976", "8F628D51", "902E3168", "93991433", "93A7D26C", "942B1210", "945020B7", "948E0BD6", "94C8C39C", "96177142", "96A0215F", "974D0745", "98977591", "98C1AE3F", "99DDDB04", "9B2C5B6F", "9BB8F450", "9C4C2B9C", "9DE74C64", "9EEFB4B4", "9F36947E", "9F6CE171", "A0DA7750", "A16128B8", "A1E67BEC", "A21BA648", "A39311CA", "A3952B0E", "A42B731C", "A46D7F02", "A55F66D7", "A66596D9", "A725B2D3", "A94591B0", "A9CCA936", "AA20F73D", "AA4997C1", "AAC75B3A", "AB1231BA", "AB2DC186", "AB41445E", "ACA93154", "B0CD000F", "B1250D0C", "B19CBC98", "B2E9B97B", "B4801882", "B4912D58", "B4FFEFA0", "B56DA862", "B629D555", "B70129F4", "B7020430", "B77E7B27", "B780521C", "B7962AF6", "B976219A", "B9D47C07", "BC5F9C88", "BC7FEDB9", "BD50F230", "BE1DB5AA", "BEE30C5F", "BEFB4FA8", "BF4F4BA6", "BFBFD25D", "BFF1D847", "C09227A0", "C0E62823", "C19FA97E", "C4040765", "C48DDB52", "C5DFAB68", "C6B1A4C4", "C6E1FF1D", "C769BB34", "C787AF70", "C7F0C457", "C7F3616E", "C7F56088", "C8EDC97E", "C98158E6", "CA96AD0E", "CB8F9AB7", "CBFB6DE5", "CC7A4DCA", "CD10DCE2", "D17B2EC7", "D19DCB2B", "D1E6EAB9", "D273B409", "D27B9D50", "D294972E", "D3D5E6B8", "D534C98E", "D568563F", "D63B30F5", "D6EFAB8D", "D7E29C03", "D8578BFD", "D9084936", "DB0F299A", "DBE70058", "DBECE74F", "DCD8D6F4", "DDD90C39", "DEDFB3DF", "DF3776C6", "DF39E73D", "DF64963B", "DFB3BF01", "E0425171", "E095C3F2", "E0B73FC2", "E1505698", "E19EE99C", "E2313813", "E305202E", "E353969F", "E3C5BB3D", "E46AEE21", "E4E7C62D", "E542E3CF", "E56AA5E8", "E58CEC25", "E58D46F1", "E78A394C", "E7C981A2", "E7DA8A04", "E87092B9", "E949EF8A", "E95454FC", "E98AB943", "E9C387EC", "EA2511A4", "EAB002AE", "EB803610", "EC106744", "EE21F263", "F009DDD2", "F03E6D72", "F08E8EF0", "F0E9971B", "F2594374", "F2B44332", "F31DCC15", "F32748A1", "F3623561", "F37BEFD5", "F4E5DF0E", "F56135C0", "F561F601", "F5694B34", "F6898A59", "F749909F", "F7A499B4", "F8D53171", "F927FA43", "F9B0C04D", "FB3B5339", "FC9AE117", "FD2AC59F", "FDF63E2D", "FE4ED42B", "FE84FCAC", "FE99BBED", "FEA6D442"],
++"081040080000000000000002": ["A22657FA", "A8A46F35", "E840FD21", "FF8203D5"],
++"081040080000000000000003": ["05A8434E", "0C9383B3", "213CB3FB", "2BBE2D4F", "349678D7", "37E24797", "3E470FE0", "4B5177E9", "4F032933", "88062D9A", "9BB66333", "D7077D96"],
++"081040080000000000000010": ["99D38676"],
++"08104008000000000000001c": ["6EE94D32"],
++"081040080000000000000021": ["2A3CA509", "39A18397"],
++"081040080000000001000001": ["015D4555", "02E0ADA4", "04142764", "0430DB08", "0BF2B8B1", "0E945FA1", "1353A134", "18A04825", "1EEEB556", "34629104", "348D3FF1", "37A5EB52", "3BB31E38", "3CEEFAD6", "4BB9B840", "4EC0FECC", "4ECD4624", "4F089E8A", "54BCF00C", "56F05853", "5A62F17F", "5D0D3047", "66066326", "666BE5EC", "6720ABAC", "67439761", "67CBC0A0", "68C62E50", "6DCBAAFD", "7653103A", "7AE5C002", "7DA77F11", "7E4BA78F", "80250D64", "86C495C6", "8A65E57C", "8C252AC4", "8D901FAD", "967011AD", "9B05B278", "9C304DEC", "9C924719", "A038AFF2", "A0A5A0B9", "AEB2D754", "AF65AA84", "B2781C19", "B68F9814", "BBFE23F4", "BC25A18B", "BCCFEF1C", "BED47813", "C115A022", "C32E9672", "C528ED56", "C92B814B", "CAA76927", "D0DF525E", "D0F70E36", "DDC6D9C9", "E0FFFBD2", "E1C59D94", "E5901A99", "E681B300", "E9D352EB", "F184EB2D", "F5A1B8FB", "F919795D"],
++"081040080000000001000002": ["7C16F819", "7F08D0D9", "8DA6667D", "8FA6E92C", "C05A63B2"],
++"08104008000000000100001c": ["0B8F8128"],
++"081040080000000002000001": ["6272C549", "B5A3461A", "BE167C73", "DE74145D"],
++"081040080000000003000001": ["0D9BF742", "140C6A3D", "37B6D70D", "43DB0D06", "4E4EA7C8", "EE5618C0"],
++"081040080000070000000001": ["00BECBFE", "056F3063", "058F23A2", "0FC8E9B7", "114E055F", "126EBF66", "2746B39E", "2CAAE01C", "3B7F5B3B", "42728718", "4FCD04C6", "52C2C3BD", "57AC67AF", "57D162F1", "77A93D2F", "80FB7E6B", "81241DEC", "899213DC", "8E5E86E7", "8EE7C43E", "9C537919", "9E36080E", "9E6092A4", "AE7DF77F", "AE9F33D0", "B0EBF3DB", "B30599A1", "B47569E2", "BAD36C17", "BBA545BB", "BE00A68D", "C13EACBA", "C1C3636B", "C3463A3D", "C3D4178F", "C55045C9", "CA594ACE", "CA5EDBFC", "CE06F2D4", "DF43E073", "DFA111F1", "E106FE8C", "F31D36A3", "FD9CED98"],
++"081040080000070000000002": ["1B71CCDB", "6E4DCFD2"],
++"081040080000070001000001": ["037CB1B4", "083E4FC1", "256392F1", "5D2B1962", "6328B44D", "635A7C12", "6C1AB645", "7BA3F8AE", "81B2A3CD", "8650BE49", "89A45446", "9237B447", "9BD3F3C2", "C8EBD977", "E94E883D", "E9E1C6CC", "FBD48274", "FC2F9B2D", "FCD772EB"],
++"081040080000070001000002": ["79F688BC", "AD0394F0"],
++"081040080000070002000001": ["16C90BFB", "85FF6E8E", "88C30FDA", "8E397832", "90C9401F", "A23D7C0B"],
++"081040082000000000000001": ["8761D5C8"],
++"081040083000000000000001": ["2370C0A9", "7E57FBEC", "982DFB38", "A4BE2F9B", "C527C297", "EA27B477"],
++"081040782000000000000001": ["2C4C9356"],
++"081040c80000000000000001": ["A959473C"],
++"081040c82000000000000001": ["087211F9", "166C31BB", "835DCBAE", "987F98BA", "AAA4CF56", "F1C48D61", "F3DED0E9"],
++"081040c83000000000000001": ["A6A4A0B9"],
++"081041280000000002000008": ["143DF524"],
++"081042080000700000000001": ["028374F2", "040ABC34", "0546BD12", "0AE3CC5E", "1066B66D", "1248326D", "140BB18D", "1411005B", "1C9529F2", "2197DE7A", "24BCAA5C", "25A946FE", "2628E6D4", "2A1919FE", "2D1FEE70", "30A225A8", "31C7AD13", "38B0B7F1", "3CCEBFE1", "3D4B64F1", "3F6B2FC6", "4B4AF73C", "553AD67C", "592D2276", "63538AF9", "6A1F628A", "6BC33D2F", "6C940A59", "79EC0375", "8D26FDEA", "8F011713", "91E2E863", "9BAC73EF", "9D9A4A26", "A2F713C0", "B7D69A6D", "BE250388", "C9187B43", "C9EDF585", "CA6EFFB3", "CB5ACB49", "CF40B1C5", "D3EC98AA", "DC45A886", "EEE6314E", "F00584B6", "FA2A8A8B", "FEA7770B"],
++"081042080000700000000021": ["55397DB3", "5C123EF7"],
++"081042080000700000000022": ["803B9979", "C22BC87B"],
++"081042080000700001000001": ["13E01649", "1590CF62", "2B1497DC", "9F01687D", "B64078F3"],
++"081042080000700003000001": ["343611E3", "F061BB4C"],
++"081042480000700000000001": ["98CCC9AB"],
++"081042481000700000000001": ["A2623BC1", "D754F500"],
++"081050080000000000000001": ["BB7F829A"],
++"081050080000000000000008": ["0AFB395E", "B0480AE9"],
++"081050480000000000000001": ["37A0C0E5", "4339865C", "4D7859A9", "72928698"],
++"081050580000000000000001": ["B3FA69A9"],
++"081050581000000000000001": ["E4362167"],
++"081050780000000000000001": ["40E631AA"],
++"081052080000770000000001": ["FDC7C50B"],
++"081060180000000000000001": ["90F6FA33", "D7FABAC1"],
++"081060780000000000000001": ["41F9E0AA", "90C773C1", "CFE7AD66"],
++"081060780000000000000002": ["81094BAC", "B9B4D9E0"],
++"081060780000000001000001": ["D20BB617"],
++"081060780000070000000001": ["7C758976"],
++"081061480000000000000001": ["DD8ED0F7"],
++"08106148000000000000000e": ["370CEB65", "BBA58BE5"],
++"081070181000050000000001": ["F6036ED8"],
++"081070182000000000000001": ["8281C50F", "91328C1D", "C1FBF659"],
++"081070182000050000000001": ["D467C0CC", "FCBF28B1"],
++"081070183000000000000001": ["06145246", "0CC9FFEC", "11732CD9", "203583D5", "255063BD", "49123146", "599B6378", "8A96E00D", "8DCC1194", "8FACE947", "AC9895CC", "B27B8CF4", "CB35FA90", "E6C94541"],
++"081070183000000000000008": ["AA9F9765"],
++"081072182000700000000001": ["64AFD592"],
++"081080480000000000000001": ["475CDBFE"],
++"081080580000000000000001": ["6C9AD468", "91AC514E", "D2699893"],
++"081080980000000000000001": ["026C5FCA", "B1A94B82", "BDA8F8E4"],
++"081081480000000000000001": ["6C61B622", "9EE83916"],
++"081081580000000000000001": ["13DA2122", "3CA4BFA8"],
++"081090080000000000000001": ["2C818014", "390109AE", "84382231", "92A2185C", "B4AE7192", "B7BDA5FA", "B95E9E7F"],
++"081090080000000001000001": ["25551F3F", "3A4D4D10", "D229FD5C", "DCCAC6D9"],
++"081090181000000000000001": ["6DC28B5A", "F6271A51", "F880E010"],
++"081090181000050000000001": ["5ADBF660", "7F7AB2E2"],
++"081090182000000000000001": ["2EA914FA", "7075BF5E"],
++"081090380000000000000001": ["834E98A2", "95139373"],
++"08109038000000000000002a": ["D178B898"],
++"081090580000000000000001": ["21F8C4AB"],
++"0810a0580000000000000001": ["2D856FA1", "5DAAE69A"],
++"0810a0880000000002000001": ["9ACE456E"],
++"0810a0980000000000000001": ["D1691028"],
++"0810a0f80000000000000001": ["1C9FB8F7", "75B0E995"],
++"0810a1280000000000000001": ["090C0C17", "4DF84825"],
++"0810b0480000000000000001": ["12F048DF", "175C4A3C", "4FC2F673", "794CAAB6", "B06C0674", "CADE43FC", "CE0B667A", "ECEC80B4"],
++"0810b0480000000000000014": ["AC4BF9DC"],
++"0810b0580000000000000001": ["A4AF5B7B"],
++"0810b0980000070000000001": ["C1719664"],
++"0810b0d80000000002000001": ["AB4083BB"],
++"0810b1080000000000000001": ["0AB26DB6", "14105C13", "1948810E", "2AAF0804", "51C70247", "560BF5A6", "5B16A3C8", "5F5BFA54", "7EABDA5C", "86974CCC", "99083B3A", "A55701DD", "B786C2AC", "CFD5AC62"],
++"0810b1080000000002000001": ["106A8992"],
++"0810c0980000070000000001": ["CCC03440"],
++"0810c1480000000000000001": ["0FC21FE5", "1F694871", "5393D949"],
++"0810c1880000000000000001": ["EC40E71B"],
++"0810c1980000070000000001": ["86B206B1"],
++"0810d0b80000000000000001": ["1C83B0D0", "3EEA372E", "63E2844E", "6A6D0236", "96CE586E", "A3AC0095"],
++"0810d0b80000000002000001": ["1570A0C8", "3873F4D9", "79D7624A"],
++"0810e0481000000000000001": ["3D1C3137"],
++"0810e0483000000000000001": ["BA51AC6F"],
++"0810e0980000000000000001": ["CBF4366F"],
++"0810e0d81000000000000001": ["CFB224E6"],
++"0810e0f80000070000000001": ["5EAE26ED"],
++"0810f0780000000000000001": ["9B5DE305"],
++"082000184000000000000001": ["0F01419A", "6E68E31A", "A851CAE9", "BFC7A2E9"],
++"082000380000000000000001": ["40C0AD47", "A7B0536C", "E2C94BC2"],
++"082000381000000000000001": ["1500E835"],
++"082000480000000000000001": ["39AB0FC7"],
++"082000780000070000000001": ["049325D9", "1011394F", "58E63E82", "FB2F949F"],
++"082000d80000000000000001": ["07EB2C12"],
++"082000d81000000000000001": ["193F3412"],
++"082010280000000000000001": ["7A497AE3", "8A7D0ABE", "BACA10A9", "BC7B1D0F"],
++"082010d80000000000000001": ["063B1151", "DD8CED31"],
++"082011c80000000000000001": ["5EA0C09B", "637134E8", "A4CA9DB1"],
++"082020180000000000000001": ["EA3E78DD"],
++"082030580000000000000001": ["08CF510F", "29356FB0", "390373DA", "6B18DFBA", "A9E70766", "C197B914", "CDB8C6A5"],
++"082030780000000000000001": ["2B77C870", "4E800048"],
++"082040080000000000000001": ["0118D870", "050BCFDF", "05CE560C", "06130A0E", "08F3544B", "0ED96F42", "116C367E", "12748678", "163A5EDA", "178A61DB", "181D8CDF", "1CD627F2", "1D2D93FF", "2715F6FD", "27F3A202", "2BF61C53", "2D69B08A", "2FE20D79", "3704C1B9", "3C927D34", "3F0EB040", "3F20B2B5", "51CEAC29", "53FFA0D5", "59DB4E42", "67E2DA7A", "6C98E873", "6FB28AF7", "718B3BC6", "73C33CBB", "7C459689", "7FB74A43", "84EC5707", "872FA320", "8889C564", "8C8DEDB6", "8CD7BB21", "90226E40", "903AA8AA", "94347727", "9ADFC8F0", "9DDF9017", "A1E99DB4", "A438C05B", "A5BDF9E7", "B4FDE978", "BCACBBF4", "BE25460F", "C247A23D", "CB662466", "CCAF543A", "DAB84A9C", "DB7F07BE", "DCEC4A59", "E271190E", "E52225C8", "E6857563", "EDB662C5", "EDE708B9", "EE881BE6", "EFB0D32F", "F44EB5E5", "FDB8AA9A", "FF29E7EB", "FFB3E74A"],
++"08204008000000000000001d": ["DC75732F"],
++"082040080000000001000001": ["071D4C2D", "21F2A1A6", "2B20B022", "4B750880", "65D1AB64", "78CC796B", "79D48F34", "8BDD3D93", "8C88536F", "AC609320", "C4E81924", "C8228B54", "ED3FA60E", "FA73D3A2"],
++"082040080000000002000001": ["A7EF8F80"],
++"082040080000000003000001": ["4B83D1D3", "503AB11F", "8E4F38D9", "B7116595"],
++"082040080000070000000001": ["08260B36", "1D89610E", "5FD2AAB1", "847D672D", "917770D8", "BEE1C0D9", "E5C0841D"],
++"082040083000000000000001": ["018A8699", "394D6E2F", "7B4ED0BB", "A80A0F01", "AF05F37E", "D4611B79", "D679627A"],
++"082040085000000003000001": ["0396B1A1"],
++"082040480000000000000001": ["F2CE3641", "F699EE7E"],
++"082040780000000000000001": ["A25131FF", "ED6C4D46"],
++"082040c81000000000000001": ["5178B97B", "E0C0B5A3", "FDEC419F"],
++"082042080000700000000001": ["0AA1D73D", "2651F227", "43D01C10", "50DA4867", "5318CDB9", "70A5485F", "956E3D90", "A54D8A54", "A58A8DA1", "B54BAEBE", "B6789586", "BC571CA7", "CA92D458", "CF9751A6", "DA8E4AF4", "EB48BE0D", "EE119B9F", "F053AC5F", "FFE8507E"],
++"082042080000700001000001": ["39D43261"],
++"082042080000700003000001": ["12B1C8F3", "73590AE4", "A50124FF", "B1ADA9CA"],
++"082050480000000000000001": ["0897021B", "4C049CFE"],
++"082050480000070000000001": ["03EC46AF", "0FF6A3B5", "29DD37F4", "B06ADBC8"],
++"082050480000070001000001": ["BA327FD9"],
++"082050581000000000000001": ["A608DE02"],
++"082052480000700000000018": ["48CA0EE1"],
++"082060780000000000000002": ["23F33D22"],
++"082070183000000000000001": ["39B68AA3"],
++"082070d80000000000000001": ["9F2A1354", "CB7F5393"],
++"082090182000070000000001": ["5E153659"],
++"082090780000000000000001": ["BC33839E", "D00A1747", "D84F71A4", "DF43D8EA", "ECED5899"],
++"0820a0580000000000000001": ["60BFEB0C"],
++"0820b0780000000000000001": ["29FD2C68"],
++"0820b0b80000000000000001": ["ADB09FF2"],
++"0820b1580000000000000001": ["5ECDBA7E", "673F88AD", "E2F19DE7", "F3150E02"],
++"0820d0880000000000000001": ["FB3439FC"],
++"0820e0d82000000000000001": ["C27DA417", "EA4197B9"],
++"0820e0e80000000000000001": ["BDBE3C96"],
++"084010d80000000000000001": ["DD4D9A62"],
++"084030780000000000000001": ["9424074C"],
++"084040780000000000000001": ["BFDE180C"],
++"084050c80000000000000001": ["19F1B3BF", "36ECDE11"],
++"084050c81000000000000001": ["5950D296"],
++"084050c82000000000000001": ["9151D311", "FE3E03A1"],
++"084070181000000000000001": ["E4A291CE"],
++"084070181000000002000001": ["0E263D47"],
++"0840a0580000000000000001": ["71BA3BDB", "93C9D6E8", "AF9278CC", "FC78ACAF", "FFF15FC3"],
++"0840b1580000000000000001": ["204C225C", "A09AA82C", "E124BC56"],
++"0840b1581000000000000001": ["082778E6"],
++"0840c0980000070000000001": ["2A689AAF", "D1464464"],
++"100002b82000900703000001": ["3C9DF646"],
++"100010080000000700000001": ["0021ED29", "016C93D8", "02EE3706", "09C1FC7D", "0A73A792", "0DC53188", "0FCFC04D", "11C9AC37", "153BA1BC", "1A7E97ED", "1D6DECCC", "2220E14A", "27C16011", "284980C5", "28FB71AE", "291BCD7D", "2C2DDFB4", "367566CE", "3877E22A", "3F56A392", "4F467410", "50CCDA33", "50D296B3", "557FE1BA", "56756615", "57DD23D1", "5EC886A4", "6150517C", "644E312B", "663476B9", "67F77118", "71C9ED1E", "73E41AC7", "8192D2E7", "834FD572", "86759C0F", "86B0D1CF", "8BCA5146", "8C3022E4", "992AF039", "A80FA181", "A9415562", "B5576820", "BA58ED29", "C3CCC493", "CC37094C", "CF5DE2BC", "D2574720", "D2BC86F3", "E2287991", "E71DB268", "E7432994", "EDFED052", "F568A7A4", "FBCF0690"],
++"100010080000000700000016": ["1545BD13"],
++"100010080000000701000001": ["0150E2EF", "2FD2E632", "68F9B5F5", "76C161E3", "A6638CBA", "B67D16F6", "D49DCA84", "FA7EE642", "FD21F54D"],
++"100010080000070700000001": ["008567D8", "01F63D1A", "10C06E27", "16A0A3A3", "2E2ACAE9", "6AFB52C2", "EB894034"],
++"100010080000070700000015": ["7B44FB2A"],
++"100010680000000700000001": ["D1397940"],
++"100010f80000000703000001": ["2537B3E6", "75BF197E"],
++"100010f80000070703000001": ["FCE4F585"],
++"100012080000700700000001": ["0973F714", "09FFDF45", "0D9F5BD1", "0E997CF6", "1208E754", "18D44BBA", "1AC701B5", "1F53E946", "23E9C736", "250F7913", "252FFD12", "26CEC726", "2856111F", "2858933B", "2C33161D", "2C72FCB0", "3552BE7B", "391AA1B8", "3A896547", "42631237", "4640EBE0", "466EFDC2", "46F30F2D", "4823EEFE", "54FB2AE9", "552A971B", "565A4681", "57E9B21C", "58507BC9", "58FCBAA2", "5DE61639", "63469396", "637A7ACB", "6417E28E", "66DD04E1", "7172F3D4", "71D8C6E9", "73F7E5D8", "771CE357", "78C4460D", "7D6C2065", "7EE02CA2", "85359519", "85F12D37", "869501CA", "89E085FE", "8C5A784E", "9202A8AF", "92547F1C", "93A2EEFB", "988C290E", "9953D34A", "9C3A67D4", "9D976153", "9EBDC94E", "A25A750F", "A4062017", "A49B48B8", "A558FB52", "A6F7EDB3", "ABAA6F78", "AF6B5B85", "B2D8A27D", "BA0023AC", "BA766EC6", "BAEBA201", "BB435255", "BE3BF3B3", "C30C9EC9", "C42D6424", "C4E1886F", "C6224026", "C9484BB3", "CB0A76B1", "CEBD2A31", "D0CC5EC8", "D29DB3C7", "D7215873", "DA690D17", "DB564628", "DD2EFEA8", "DDE1B78C", "DE0C29A9", "DFC0CE21", "E94D5181", "ED749E50", "F6B9799C", "F71E7EDD", "F9E25602", "FB1C0551", "FE364BE5"],
++"100012080000700700000021": ["974E8840", "C2EF3422"],
++"100012080000700701000001": ["2D020965", "3F2BDA65", "401B6AD0", "60EA98A0", "DC529482", "F4B70BFE", "F59CFC3D", "F5B2AFCA"],
++"100012080000770700000001": ["2225C20F", "2B11E0B0", "3F7AD415", "4642DDA6", "ABBF7217", "C6182024", "CCF35C02", "FB69743A"],
++"100012080000900700000001": ["56CB076E", "B1AF38AA", "D28FB58F", "FB5F3C36"],
++"100012080000900700000021": ["B8747ABF", "C3DE7C69"],
++"100020082000000700000001": ["18E4BCFD", "3A0965B1", "48BB5A71", "90CF4CEC", "A0AE2A2D", "AAEA1D27", "AEF464CE"],
++"100020082000000701000001": ["509E6032"],
++"100020082000000702000001": ["2CDC974C"],
++"100020f80000000703000001": ["3EEE9AD8"],
++"100021081000000700000001": ["86BE4746"],
++"100021082000000700000001": ["02BD6F6C", "07C1AFD4", "1027C432", "1C826126", "28AE7ADD", "3DA2085E", "58D7946D", "64403DA6", "7B0A41B9", "8AA87BAF", "8DDCD4BC", "A6A725B8", "CDF1845F", "D01B597F", "D8F651E2", "F9207BE4"],
++"10002108200000070000001c": ["937FD3F4"],
++"100021082000000701000001": ["BD339E75"],
++"100021082000000702000001": ["9D9D911D"],
++"100021282000000700000001": ["F407377E"],
++"10002128200000070200002a": ["F0970F16"],
++"100040080000000700000001": ["23F4B48F", "CD372F96"],
++"100040080000070700000001": ["5A6860F1", "8D77E5E6", "AE280E20"],
++"100042080000700700000001": ["BDC124E5"],
++"100042080000700700000016": ["C1BA8BB9"],
++"100042080000700703000001": ["29EB8331", "6D01DFA2", "6D6B3FD3", "77EFB5D9", "D3A269DC", "DFAD3F66"],
++"100070081000000700000001": ["2328046E", "2B378D11"],
++"100070081000000701000001": ["694C801F"],
++"100070082000000700000001": ["147504BB", "279710DC", "3DDC2C20", "5622823A", "59AABAB6", "7125A68B", "7C22AABA", "8111BA08", "9806CB84", "A3C42D88", "C0A650F8", "CEB65B06", "D2562072"],
++"100070082000000700000002": ["9EDD2159"],
++"100070082000000701000001": ["23D7D48F", "41D32FD7", "524A5A32", "806DE21E", "8904149E", "89984244"],
++"100070082000000701000002": ["308DA987"],
++"100070082000000702000001": ["3AF644B6"],
++"100071480000000700000001": ["102596F5", "9235B57B", "F62B0327"],
++"100071480000000701000001": ["2C7440EF", "4F74E236"],
++"100071480000000702000001": ["1220CA50", "24BA12DD", "2EAFD5A9", "38FBCC85", "5B2B72CB", "70F31D2C", "767F468C", "892434DD", "9429B2F6", "9E379698", "BD154C3E", "CCDCBFC6", "DB1FD64E", "F732C8FD"],
++"100081e80000000700000001": ["9CA8EEC5"],
++"100081e80000000702000001": ["366ABA02", "4F171CDF", "7FF58EB8", "B830ABAB"],
++"100081e80000000702000002": ["EC94D07B"],
++"100081e81000000702000001": ["4B40CBD9", "6A7BF037", "6C040686", "8F054C13"],
++"100081e81000000702000002": ["1A47EE9F", "62EF6C79", "A045FE1D"],
++"100090680000070700000001": ["0B0E128F"],
++"1000c0b80000000700000001": ["4B6EF399", "50F3E338"],
++"1000d0280000000700000001": ["55CF4969"],
++"1000d028000000070000002a": ["7A0985A7"],
++"1000d0880000000702000001": ["282745C5"],
++"1000d0980000000700000001": ["0BE0A328", "19E81461", "5B457641", "894EFDBC", "BE06853F", "F51A7F46"],
++"1000e0181000000700000001": ["891C14BC"],
++"1000e1180000000700000001": ["20E7A49E", "78A81C0B"],
++"1000e1182000000900000001": ["675BD9CB"],
++"1000f9680000000900000001": ["3EF1E27E"],
++"100110080000000000000001": ["63EE59F8", "D73F6974"],
++"100110080000000001000001": ["860D29DF"],
++"100210080000000002000001": ["33F84EB9", "B583526A", "C1EEA751"],
++"100810080000000000000001": ["5B59FEE4", "6ABAD366", "DAEE19F2"],
++"100810080000070000000019": ["92C138E4"],
++"100810080000070001000019": ["9DF58E80", "B3974D6C", "B94DBDA8"],
++"1008b0880000000002000001": ["47EA8047"],
++"101000184000000000000001": ["B42E60C2", "D343C66A"],
++"101000280000000000000001": ["283AD224", "CA094848"],
++"101000b80000000000000001": ["3A2BBEEC"],
++"101000b80000000001000001": ["92ED1283"],
++"101000b81000000000000001": ["E650EC91"],
++"101000b8100000000000002a": ["5CC862E2", "6614D4C0"],
++"101010080000000000000001": ["06961BE4", "0DA00298", "114C0CFF", "61CF9418", "84148F73", "B9CF171F", "C060ED0A", "D4B7B25C", "ECCD4089", "FDE1C7ED"],
++"101010080000000000000008": ["39521578", "E145B441"],
++"101010080000000001000001": ["C0103592", "D72560E1"],
++"101010080000070000000001": ["4100E664"],
++"101010280000000000000001": ["0A7B1E58", "ADF606F6"],
++"101010780000000000000001": ["27175640", "7B43DE0F"],
++"101010780000000002000001": ["5E36D3BE"],
++"101010e8000000000000002a": ["8ABA5383"],
++"101012080000700000000001": ["03BD1F92", "108221D7", "166DB4CF", "1E1CD624", "9E7616DE", "E0CBC2BA"],
++"101020180000000000000001": ["3F8D6889", "4AE58F5D", "9DC96EC7"],
++"101021d82000000000000001": ["162B85B6", "1DC0F740"],
++"101022180000700000000001": ["3691C120", "74FC5A77"],
++"101040080000000000000001": ["06F70455", "0C2E7863", "0D3482D7", "11C87C02", "12481CC0", "16B06537", "18A2DDB1", "28F9B41F", "29EC0FD1", "31B44C65", "36584C96", "3ECA3DDA", "4E44FF44", "59114E78", "599629D5", "5F14DC48", "603AAA57", "77F0F71D", "7BD8F902", "9F6E0B6C", "A0DF4B8F", "AADA620C", "B5E392E2", "D9F1E47C", "ED09FAF0", "F3B1300E"],
++"101040080000000000000008": ["23D17F5E"],
++"101040080000000001000001": ["001388B3", "585BA83D", "5B5AB1F8", "837A3D8A", "8A88AE79", "95CE3B58", "E9F8EF15"],
++"101040080000000002000001": ["BC7364BB"],
++"101040080000070000000001": ["1B574012", "2E6301ED", "44220B53", "44DE04CC", "509DB2C8", "52E2B5E0", "65F65CC6", "6BD0717A", "8E59F07F", "95FD650C", "9F3F1D3B", "A0B0B742", "AB7AD9FB", "CA3CBFAC", "D2E7D1CB", "E39ECF54", "E7DDFEE3", "EE7614E8", "F12997EA", "F4DFA033"],
++"101040080000070001000001": ["1ED5C801", "C46969DF"],
++"101040080000070002000001": ["6B9759FB"],
++"101040083000000000000001": ["5991B9D0", "7416903F"],
++"101040e80000000000000001": ["9AB274AE"],
++"101042080000700000000001": ["022589B9", "1335CB05", "13E09D7A", "179A0D57", "18A9F0D9", "20CC079D", "325C3E52", "332C47E0", "340713DD", "3B95C155", "3EFF62E4", "3F9524EC", "4582F22E", "4942BDA8", "5337F73C", "59449E3B", "5A0454F3", "5D105C10", "79698B98", "87CE3F34", "8BCB0993", "923F915B", "AFE03802", "B3736AE3", "BBE393DB", "BF7F54B4", "D6190C63", "DB2D4F9D", "EBCF8419", "ECBF33CE"],
++"101042080000700000000013": ["9B3C5124"],
++"101048080000000002000001": ["491CD95E"],
++"101050080000000000000001": ["3095A71C", "CD4E7430", "E7015A29", "ED2465BE"],
++"101050080000000001000001": ["04C2DC72", "671F23A8"],
++"101050181000000000000001": ["4B9ECFB2", "8B03F74D"],
++"101050480000000000000001": ["0D65E7C7", "52E5985B", "67FC2E40", "85962681", "E661918C"],
++"101050480000000001000001": ["A713DD30"],
++"101052080000700000000001": ["D532E98F"],
++"101052080000770000000001": ["15FE6D0F", "1CED086F", "39F2CE4B", "6396B988", "8CE478DB", "9C18762B", "EEE9A682", "F9B4240F"],
++"101060780000000000000022": ["78B657AC", "C4F9251A"],
++"101062780000700000000001": ["07D92C31", "37B62D04"],
++"101070b80000000000000001": ["E6BDBB0C"],
++"101080180000000000000001": ["1ED3CAA3", "22D48F9C", "5137BC52", "E349AF38", "F27D873B"],
++"101080380000070000000001": ["0C7E94C3"],
++"101090280000000000000001": ["4686C5DD"],
++"1010a0180000000000000001": ["8A612135"],
++"1010a0680000070000000001": ["776BB844"],
++"1010a2080000700000000001": ["97CAD370", "A98046B8", "B76DEEBD"],
++"1010a2180000700000000001": ["209B4BED"],
++"1010b2480000700000000001": ["54C6FE75"],
++"1010c1580000000000000001": ["7F45CFF5", "B297B5E7"],
++"1010d0880000000000000001": ["517611FE", "DC320617", "F7A9822E"],
++"1010e1b80000070000000001": ["0E76E4C1"],
++"1010f0a80000000000000001": ["D138A1CB"],
++"102000380000000000000001": ["AEBD6549"],
++"102002b82000900000000001": ["8FFC1864"],
++"102002b82000900003000001": ["027FD794", "33443508", "34AC5AE9", "351DD533", "3532A114", "38EFFD3E", "52A5F554", "7D9C7206", "7DCE29CB", "8264EA52", "852CE16B", "A46353D1", "AD223177", "B16D4268", "BA29435A", "C04D330D", "CC6E548C", "D6EA31C0", "DA7D586D", "E0DD8D77"],
++"102002e80000700003000001": ["2CE0A1C5", "3BBEED83", "BCD17C1D"],
++"102010480000000000000001": ["93B2CEC4"],
++"102020780000000000000001": ["0B827E60", "6A03D3F3", "BE0A5EBE"],
++"102020780000000002000001": ["0D98DB53"],
++"102020781000000000000001": ["80EB1839"],
++"102020d81000000000000001": ["BD523011"],
++"102021d82000000000000001": ["D323B806"],
++"102023d81000700000000001": ["FA645D66"],
++"102030182000000000000001": ["4C5836BD"],
++"102030183000000000000001": ["684B292F", "CB88D71D"],
++"102030780000000000000001": ["C5E5C5B2"],
++"102030d80000000000000001": ["062DCB6D", "1BA42CE0", "C66C429B"],
++"102032182000700000000001": ["716DAEA5", "CF23290F"],
++"102032183000700000000001": ["098C672A", "10C9A789", "96773F32"],
++"102040080000000000000001": ["005C7569", "0754544F", "0A7E62D4", "0B6443D4", "0BCAA4D7", "0FD6BFC8", "10CB935F", "16EBA50A", "1BC3F53B", "240DE736", "26E39935", "2C5908A7", "3932FA15", "3A6577CD", "3EDCF7E8", "41BE3C1B", "44D1E134", "5D36577D", "6512605B", "6717F186", "68B85928", "6C6565A2", "7638BDB3", "78872BD7", "7914B6E2", "7C27AB86", "7CF90D81", "868799A8", "8A16158C", "91D39B22", "9CD7D385", "9CFE2F84", "A60CA3D6", "A81C485B", "A88C6388", "A9217EA2", "A9F89B29", "AFD55D7E", "BB6D7949", "BBBDC57E", "BD79514D", "BDA183BB", "C3B2E39E", "C6AAF001", "C8A65B82", "C919F31D", "CFD29C93", "D18E6BE3", "D91B71B8", "D9261FEE", "DC5959D2", "E387C77F", "E972CFD6", "E9A151CB", "F85E264D", "F8850052", "FDDF2135"],
++"102040080000000001000001": ["3DCA964A", "54E43C57", "690AFE9F", "7BCCAFBB", "872DE7A2", "989C1019", "A4DCF72E", "BBB710D9", "C0F251EA", "C5657C12", "CC553FC4", "D353D351", "FA74F656"],
++"102040080000000002000001": ["31D9AB02", "6912DE82", "B7456A6A", "DDED013E", "E6402758"],
++"102040080000000003000001": ["02ED9012", "0AA49929", "1F3A31DC", "2A3B1913", "497FF14A", "513EB779", "574F4812", "64F19E5C", "8B837EFF", "9C596EC8", "A031C422", "A273590F", "A410290B", "A462B119", "A4762B7A", "A6E4F246", "A9C07FF3", "AF257EE3", "BA433EBB", "BF4E9925", "C46EDA12", "CF3CB261", "D96D9924", "FD2387D0"],
++"102040080000070000000001": ["00837960", "0121FF31", "260C46AD", "2C2FD400", "35D7D4D6", "40046D12", "4411EBA5", "4D2FFF85", "6FFACEE5", "70DA2B91", "8D245A32", "91E81CFB", "A03ECADC", "B88866EC", "C0EC0398", "E4E44981", "EBF01E65"],
++"102040084000000000000001": ["97B6CB19"],
++"102040085000000003000001": ["3A9D43C3"],
++"102040780000000000000001": ["C9371EBB", "E40DFB7E"],
++"102042080000700000000001": ["03E2898F", "26049798", "325273F7", "3823BDD1", "4F6FBA72", "532A27E6", "53A9E2BA", "67555417", "708EA2BE", "7414DFD8", "7FEAE646", "900E3A23", "9509F703", "9BDCD892", "9D640813", "AA017B8C", "C48363B4", "CE2CBD09", "F79A75D7"],
++"102042080000700001000001": ["668D1715"],
++"102042080000700003000001": ["08AB020E", "09740409", "0C87BBF5", "0DF38D2B", "1104A5B9", "116E74DB", "20D5BA91", "21444EDA", "22A5D663", "37A32D3E", "426BD504", "48EDE7F6", "4E55149D", "58B57FFD", "5B613ED0", "5DC85420", "655859DA", "79CF3C0E", "7E0F312D", "82605520", "991E2B2B", "A58D7260", "B9AF1DA3", "C2AD71EA", "CE6F0CAE", "D82AE4A7", "E1879278", "E905A251", "E9B3E837"],
++"102042081000400000000001": ["33751782", "889129CB", "D054FFB0", "E7B34C02"],
++"102042081000400001000001": ["998422FC", "F6A64735"],
++"102042085000700003000001": ["507982E1", "87EA86FD", "BE5852B6"],
++"102048080000000002000001": ["36CA3102", "9F7BF36F"],
++"10204a080000700000000001": ["64A6CDF0"],
++"102050280000000001000002": ["73298C87", "F46EF39A"],
++"102050581000000000000001": ["4933E97F"],
++"102050780000000000000001": ["FCED9648"],
++"102052080000700000000001": ["0EC6C023", "BC80FB52"],
++"102052080000900000000001": ["184C2124", "EE8E6553", "F011E490"],
++"102052182000700000000001": ["286FCD20"],
++"102052480000700000000001": ["A4E935DF"],
++"102070d80000000000000001": ["069D1215", "9119963F", "99748230", "D6ACEDD9", "DFEBFA1B", "F299771C"],
++"102070d80000000002000001": ["6AE52574"],
++"102090182000000000000001": ["490E8A4C", "4A601A2C", "7875E689", "A977F274"],
++"102090780000000000000001": ["1F1326D4", "318E5502", "BC241871", "CD7B002B"],
++"102090f80000000003000001": ["02F051A0"],
++"102092183000700000000001": ["089B6CCE", "36D22AD5", "EB92B32A"],
++"102092f80000700003000001": ["1A18E40D", "7287EEEE"],
++"1020a0580000000000000001": ["1306EE62", "28520C23", "550B6BB3", "804CFBC7", "FE254D5D"],
++"1020a0580000000002000001": ["ABAEC976", "EEACA027"],
++"1020a2180000700000000001": ["E1383DEB"],
++"1020b0780000000000000001": ["CC22378A"],
++"1020c0980000070000000001": ["EC6D910E"],
++"1020d0880000000000000001": ["0D15687D", "0D203DE5", "4BF80AF8", "DBC5ECD9"],
++"1020d0b80000000000000001": ["50273E6F", "F33409AC"],
++"1020f0280000000000000002": ["407D6FFD"],
++"104000780000070000000001": ["FD55DD33"],
++"104030581000000000000001": ["0C8331C5", "23386B90", "48F3E25A"],
++"104090780000000000000001": ["DDCFB058"],
++"1040a0580000000000000001": ["362000F0"],
++"1040b0b80000000000000001": ["4C13B5D0"],
++"1040c0080000000000000001": ["669EC739"],
++"1040e0080000000000000001": ["CD373BAA"],
++"200002b80000700703000001": ["02C41438"],
++"200002b82000900703000001": ["27DBC407", "3F6124C3", "5077CAC1", "5EE2EF97", "69A3CA5C", "7696573A", "8F6AB5AC", "8F8FC9A7", "94782FBD", "97F3D7C1", "99051CB5", "A2DC64FF", "BFF7C60C", "EABBB630", "F1D40F5B", "F29C8186"],
++"200010080000000700000001": ["391E87D3", "9AFBCE31"],
++"200010f80000000703000001": ["B018EC9C"],
++"200010f8000000070300002a": ["C267E473"],
++"200010f80000070703000028": ["5E8AAE70"],
++"200011f80000000700000002": ["1A1D5535"],
++"200011f80000070703000026": ["18E6429F", "C5872DB4"],
++"200011f80000070703000028": ["1CC71435"],
++"200012080000700700000001": ["0794F2A5", "2DD71ACB", "506E259D", "A86A5318"],
++"200012080000700700000021": ["CEE5857B"],
++"200012080000700800000001": ["6867AB65", "A91681D3", "BB53FDFC"],
++"200012080000900700000001": ["C9556B36"],
++"200012b80000700703000001": ["7D8447EA", "B5E83C9A"],
++"200013f80000700703000001": ["2928AC4C", "3FAF3932", "50D535B8"],
++"200020081000000702000001": ["1434A7DF", "94B63AF5", "A62E5C90", "BED25A23"],
++"200020082000000702000001": ["20BF6650", "9A64706B", "E11AE1F1"],
++"200020b80000000703000001": ["558C0DC3"],
++"200020b80000070703000028": ["047CB81C", "305D75B1", "AA044941"],
++"200020b81000000700000001": ["2BFD7ACC", "61BC1EE8", "D065B311"],
++"200020b81000000703000001": ["4439589D"],
++"200020b82000070703000028": ["2C8E3B7B"],
++"200020e8000000070000002a": ["2FFC4B9F", "D01373CF"],
++"200020f81000000700000001": ["80301EE1"],
++"200020f8100000070000002a": ["53B615F8"],
++"200021081000000700000001": ["387D3408", "4525B058", "4ECE262B", "BFE1C9D3"],
++"200021082000000700000001": ["8AD66F97", "9C225143", "F159A796"],
++"200021282000000702000001": ["4FE78041", "B47C2356", "FFE4FC59"],
++"200021b82000000703000026": ["1DA09875"],
++"200021b82000000703000028": ["2DFEEDD0", "DE22EAA9"],
++"200022b80000700703000001": ["044E0BAA", "0799EE91", "1043058E", "1A2A7EF7", "1DCC4A14", "1DE558A1", "30C20B8A", "3CD15707", "43CAD876", "4D0AE59B", "53A1F436", "81D79B80", "8A8F51A5", "90558B45", "92CFE2F7", "97B945F6", "D9BF395B", "EFA80C05", "F7F40324", "F814EC57"],
++"200022f80000700703000001": ["30F9BB46", "4B33AA32", "9CD33066", "A63C6793", "A892D51F", "A9010193", "DE41C747", "F8C664B5"],
++"200030e80000000700000001": ["F404FD92"],
++"200033a80000700703000001": ["BBAB3A61"],
++"200040080000000700000001": ["0FAA8F73", "111B2B1D", "18A2E74F", "2BC67AA8", "2D664D99", "3256114C", "50802E15", "659266E8", "8650FF33", "988798A8", "98A97A59", "A111BE6E", "B7773A07", "C7ED0348", "DCC74EF2", "E0FFECCD", "F161A5D8"],
++"200040080000000700000016": ["9FD718FD"],
++"200040080000000701000001": ["1B932BEA", "66A3AA4D"],
++"200040080000000900000001": ["CC72DE6E"],
++"200040080000070800000001": ["1CEE91F1", "206E445C", "C738B7CD", "D5DE5031"],
++"200042080000700700000001": ["00890F1E", "57E220D0", "6313EBC7", "83EA7B04", "85BC0777", "8EEF8B76", "9C58F4A6", "A60FBA51", "ACAEEE0A", "B84A73CC", "CB32E243"],
++"200042080000700700000013": ["E08C8A60"],
++"200042080000700703000001": ["0F8900E4", "40E9255A", "663F3912", "69E13748", "6C935F22", "7355F8E3", "A39543FB", "B5E9E394", "DA07391E", "EF5C2A94", "F2072ABE", "F4445037"],
++"200042a80000300703000001": ["0878A7EE", "8209BA79"],
++"200052582000700700000001": ["743387FF"],
++"200052f80000700703000001": ["57514C6C"],
++"200072c80000900703000001": ["2389335F", "2CA9BF7F", "31010CB5", "92A14846", "935F2119"],
++"200083684000300801000024": ["664B81E5"],
++"200083685000300801000024": ["0D7856B4"],
++"200092980000700700000001": ["3F15D20D"],
++"2000a3d85000300803000024": ["372F9405"],
++"2000c0180000000900000001": ["302A7D64", "38CB8EB2", "4EFC7EE5", "B3A98009", "CCC75B8C", "CD2180E9", "F5DC36D1"],
++"2000c0180000000900000002": ["38735F2E", "5CECE033", "6E61971F", "F0D58EEC"],
++"2000c018000000090000002a": ["6441E8F6", "D665D531"],
++"2000d038000000070000003a": ["11944BF2"],
++"2000d0d8000000070000002a": ["DC731669"],
++"2000e0180000000700000001": ["A31F629D", "ADC462C5", "D3563933", "D52B40B4", "E509FABB"],
++"2000e0181000000900000001": ["AC20A48C", "FF2D4D3A"],
++"2000e1180000000700000001": ["071F2A6C"],
++"2000e1180000000900000001": ["02F215CB", "39331EF9", "441BDC88", "7B864C2F", "95DFC71C", "9D53B3A2", "BCBDFA94", "DB790571", "F577340A", "F9B72298"],
++"2000e1181000000700000001": ["DDBCEF84"],
++"2000e1181000000900000001": ["06F4778C", "06F67271", "0A6CE0FE", "0D205DFD", "1AA40D40", "1C77D162", "1E50FD44", "21ED2A78", "23BB0BF3", "2538910D", "26D442EF", "2FDB1B24", "302D95D2", "30751638", "318599E7", "387D4D14", "3A8823EC", "4238C53A", "46B16C8C", "56BF2D5E", "59C4468A", "5F20463E", "61F18170", "6ED7135A", "74B823A1", "753BE859", "7946AFEB", "7F37F7FA", "7F9C6CBB", "869832D2", "8ADD402D", "99C7458D", "9CC3B386", "9CC3DA78", "9F34E851", "9F576331", "A837CD05", "A9DD53FA", "AD60F9F3", "B1F57B28", "B2B006BA", "B9980E26", "BBE3BCB6", "C0B33BF0", "C416AFB5", "C66F42DD", "CBEC776C", "CC8F0C8B", "CC9D56AF", "CF6FD1A4", "D5EC56D1", "D7CD5177", "EB0C76F2", "F5E765B8", "F682B3F3", "F936F793", "FCE4C1ED"],
++"2000e1181000000900000008": ["06D0F704", "DE96CC4F", "E355FCA1"],
++"2000e1181000000902000001": ["54166737", "624E54E6", "7C982E51"],
++"2000e1182000000900000001": ["222B13A0", "49E98857", "554EB19B", "D753B234", "FA5D5A4D"],
++"2000e3180000700902000001": ["628D1057"],
++"2000e3181000700900000001": ["5CEFF21B", "7F72F4F7", "85EA8F72", "9DE2AC81"],
++"2000e3181000700900000008": ["61E845D8", "6430D1A8"],
++"2000e3181000700902000001": ["AB684242"],
++"2000e8180000000902000001": ["D74E0721"],
++"2000f0180000000702000001": ["0EB47D80", "BC439619"],
++"2000f8680000000900000001": ["60795F4D"],
++"2000f868000000090200000b": ["C1FE596B"],
++"2000f9680000000902000001": ["F3ACD8FF"],
++"200142080000700000000001": ["8B827450", "A2955203"],
++"201023d81000500000000001": ["C247CC80"],
++"201042080000700000000001": ["25952141", "9A25CEF2", "CA730971"],
++"201052080000770000000001": ["ACA15643", "FE3488D1"],
++"2010b0080000000000000001": ["5CCED4EC"],
++"202010e8000000000000002a": ["27E64A3B"],
++"202032280000700000000001": ["91E56EEB"],
++"202040080000000000000001": ["2452F91C", "EBAA368C"],
++"202040080000000001000001": ["F6E20244"],
++"202040080000070000000001": ["02952F47", "0A374FD2", "0B351087", "1153D517", "16A43BB1", "18DED070", "1B3B4C80", "1D5E595D", "24C9400D", "2586594E", "27D41700", "2AD41C76", "3F76701B", "4CB967D2", "5014AE6E", "59C23545", "5B41F6DE", "636B8952", "6E9258DD", "72920741", "74C85A75", "78FB6530", "7DDA3A60", "7E8C5B88", "87940779", "8FC1840B", "B3EB365D", "BF4E0A21", "C85F7CE8", "DF724379", "E72A5805", "E78DE138", "F3ECEBE8", "F5289833", "F66571B7"],
++"202042080000700000000001": ["02F8654B", "37088EFF", "560FBFF6", "564F03A3", "5ED6F221", "7768B0BC", "7A9CF89A", "82BFDF0E", "A203DAE2", "D7794AFC", "DF002F4C", "E4A7D436", "F5B2B099", "F97E85B8"],
++"202042080000700001000001": ["127D76F4", "2C088DC5", "B2EF7F4B"],
++"20204a080000700000000001": ["9BB9226E"],
++"20204a080000700002000001": ["0903A54E", "2DA22948", "86CC347A", "8BA9003D", "A83DA8F0", "EE55AE33", "F466DB17", "F5F5DE3F"],
++"202050080000070000000001": ["8B95A820", "E2A90562"],
++"202050e8000000000000002a": ["78A97FCE"],
++"202052080000700000000001": ["9CBADC25"],
++"202052080000900000000001": ["6F4E4312", "A1617DFA", "F540677B"],
++"2020a0580000000000000001": ["303F6799", "395D1793"],
++"204000b80000000000000001": ["5D2129AC"],
++"20403078000000000000002a": ["1A204800"],
++"204040380000000000000001": ["899F7482"],
++"204050080000000000000001": ["51D4B441", "B4735FAC"],
++"204060880000000000000001": ["789748C5"],
++"20406088000000000000002a": ["4276C31E", "77B692ED"],
++"204062f80000500000000001": ["9DF8757C", "B05C558B"],
++"204070d80000000000000001": ["0B336F43", "E75107EB"],
++"2040a0e80000000000000001": ["2705EAEB", "7EAE9A13"],
++"2040a0e80000000002000001": ["93484CC9"],
++"2040b0b80000000002000001": ["712A02C0"],
++"2040d0280000000000000001": ["3E6320D2", "936E521C", "BC20E1C7", "C1452E08", "D64C9F24"],
++"2040d028000000000000002a": ["3E8895F4", "82BFEE4A"],
++"2040d0c80000000000000001": ["B7DCE5B1"],
++"208050080000000002000001": ["C6EDA944"],
++"400002b81000700703000001": ["4CFF326E"],
++"400002b82000900703000001": ["065447EA", "095D8678", "0F73D488", "2C3D4EF0", "377FDB36", "3FF36623", "416C07A1", "49F22159", "5A88B5B0", "6B4CAC80", "8CAAFF73", "C768098B", "D5F7AAEF", "F354D847", "F9863ADF"],
++"400002e80000700703000001": ["0473ECE4", "05A2D92B", "16143319", "24750E5D", "3439D140", "36DE88E7", "48210324", "48D1F54A", "4D2811C7", "4D735CB1", "4F427110", "5464D7F8", "5D04547C", "5F362198", "61FC4D20", "76BBE916", "91396B3F", "92EBAD5B", "9A0A531A", "9B518D54", "9E9B5884", "A46D6F4C", "A4C39535", "AA621FA0", "AA666C19", "B0D011D3", "B5FDB3CB", "C658B6A8", "CB1BAB3D", "CB524B42", "CC6ABF20", "DDC122ED", "E001DE16", "E05FC21F", "E87299D3", "EA831217", "F8B58B59", "F8E9C9CF"],
++"400010b80000070703000028": ["F58761D0"],
++"400012b80000700703000001": ["0789BDF9", "33007B67", "55AAD650", "750DBC48", "78B96033", "90150FAC", "92B3E5A0", "BEFE5480", "D97B804A", "DCB9D7C1", "F24D4F03"],
++"400012f80000700703000001": ["38DC5970", "3A55B5F1", "AEB16C8D", "FB2B6B10"],
++"400013f80000700703000001": ["211D11E9"],
++"400020081000000700000001": ["AC7B0742"],
++"400020b80000070703000028": ["AED960EA"],
++"400020b82000070703000028": ["D52032A3"],
++"400020b8300000070000002a": ["E37CC379"],
++"400020e8000000070000002a": ["C9F92BD9", "DA488F8C"],
++"400022a80000700700000001": ["B2045E9C", "CF4ADAAD"],
++"400022a80000700703000001": ["08FBF3F0", "1C098942", "EE3A1CA8"],
++"400022b80000700703000001": ["1D4511CC", "4D7168E7", "5F03249F", "7A19A540", "7C3161F0", "EC08CC36"],
++"400023a80000700703000001": ["4303CE52"],
++"400032e80000700703000001": ["07B7EDA9", "1D6C6879", "20397E66", "28D580AE", "2E27E0AF", "60B892CC", "A76B8D4F", "D176696B", "F41F61D9"],
++"400033a80000700703000001": ["15E50ECD", "222A136A", "2802E40F", "3A613060", "466E4A60", "4752BD5E", "4E3EDF88", "4FB02A43", "695A7A70", "6F94C5E5", "80A18CDC", "9237C200", "B35BE92F", "C2432C5B", "D0807FD2", "D7A4CBA5", "DA47B05A", "DF27B96C", "E08AB52E"],
++"400042080000700703000001": ["301864A9", "5F4F0B07", "6FDC2A7A", "80CA9FAF", "8980D0E8", "A78F5F44", "B0A706D9", "C326A098", "ED4B9F95"],
++"400042a80000300703000001": ["BC7562A6"],
++"400052f80000700703000001": ["345EE51A"],
++"400072c80000900703000001": ["19B9E732"],
++"4000b0e8000000070000002a": ["80CBCACB"],
++"4000c0180000000900000001": ["660F8E82", "728E1028", "B353F981"],
++"4000f008000000070000002a": ["1B219E01", "9BBF3E5D"],
++"4000f0180000000702000001": ["5BAEE143"],
++"404010e8000000000000002a": ["542BED56", "926F07AF"],
++"4040a0e80000000002000001": ["D6BC96EF"],
++"408000b81000000000000001": ["87308F9D"],
++"408070d80000000000000001": ["37876AC7", "3EB2AA45", "9960E165"],
++"4080d0280000000000000001": ["B40795AB"],
++"4080d028000000000000002a": ["04A22528"],
++"4080e1280000000000000008": ["93216279"],
++"800020082000000702000001": ["2E86704D"],
++"800020e8000000070000002a": ["9AAC6754", "9BCD7911"],
++"800022a80000700703000001": ["F5D34C8E"],
++"800023a80000700703000001": ["82F204AE", "8589652D", "99FE9AB5"],
++"800033a80000700703000001": ["04166E96", "049DA14E", "04DFE0D4", "056F2B8E", "1121C0D1", "143B4D30", "191F7D5E", "1B74A022", "1E92C0C9", "1FE67BB3", "20E1CF44", "2121DAB2", "2C01DE06", "33DB45BA", "3CC55A44", "44AC9C8E", "4973B16B", "5108AB7F", "524AF6E8", "52D7FE18", "65C63CC3", "6CB6D619", "723C6345", "74C1EDC7", "85FA53E1", "89F4ACD1", "8C60CECF", "8E4294A9", "8EB1B4CF", "9244E0BB", "9688AEEA", "98266D3A", "A01CA587", "A026AE52", "A3193C51", "A66756AD", "AC491507", "B17A0B7B", "B614AAA2", "B6F72A18", "C07CD2CE", "C25171FE", "C9ABA7F0", "D6CBB05D", "DF6A8221", "E3EF9739", "E40DA18F", "EBC6E2E2", "EF7BA485", "F52468E7"],
++"800083685000300801000024": ["9E8FD9A4"],
++"800083685000300a01000027": ["433DF1CA"],
++"8000b0e8000000070000002a": ["46A1AE7B", "6175B9A0"],
++"8000c0180000000900000001": ["DA0C8E94"],
++"8000d0280000000700000001": ["F34FE25D"],
++"8000e3585000300a0100000f": ["4944A8E8"],
++"808010e8000000000000002a": ["A34ABEBC"],
++"8080a0580000000000000001": ["D9698C5B"],
++"8080e038000000000000002a": ["702A12DF"]
++}
+diff --git a/static/datasets/NES/names.json b/static/datasets/NES/names.json
+new file mode 100644
+index 0000000..0238789
+--- /dev/null
++++ b/static/datasets/NES/names.json
+@@ -0,0 +1,121 @@
++[
++  ["Adventure Island", "Takahashi Meijin no Bouken-jima", "island"],
++  ["Adventure Island II", "Adventure Island Part II, The", "Takahashi Meijin no Bouken-jima II"],
++  ["Adventure Island 3", "Takahashi Meijin no Bouken-jima III"],
++  ["Takahashi Meijin no Bouken-jima IV", "Adventure Island 4"],
++  ["Adventures of Lolo", "Adventure of Lolo"],
++  ["Mario Bros.", "Mariobro", "afromaro"],
++  ["Super Mario Bros.", "BIZZARIO"],
++  ["Super Mario Bros. 2", "Super Mario USA"],
++  ["Legend of Zelda, The", "Zelda no Densetsu 1 - The Hyrule Fantasy"],
++  ["Zelda II - The Adventure of Link", "Zelda 2"],
++  ["Commando", "Senjou no Ookami", "Battle Field"],
++  ["Contra", "Probotector", "Gryzor"],
++  ["Super C", "Super Contra", "Probotector II - Return of the Evil Forces"],
++  ["Radia Senki - Reimei Hen", "Chronicle of the Radia War"],
++  ["Chuuka Taisen", "Chuka Taisen"],
++  ["Deep Dungeon IV - Kuro no Youjutsushi", "Deep Dungeon IV - The Black Sorcerer"],
++  ["Destiny of an Emperor", "Tenchi o Kurau"],
++  ["Tenchi o Kurau II - Shokatsu Koumei Den", "Destiny of an Emperor II: The Story of Zhuge Liang"],
++  ["Game Designer Yousei Soft - Dezaemon", "Dezaemon"],
++  ["Doraemon - Giga Zombie no Gyakushuu", "Doraemon: The Revenge of Giga Zombie"],
++  ["Dragon Power", "Dragon Ball - Shen Long no Nazo", "Dragon Ball - Le Secret du Dragon", "Dragon Ball: Dragon Mystery"],
++  ["EarthBound Beginnings", "Mother", "Earth Bound Zero"],
++  ["Ganbare Goemon! - Karakuri Douchuu", "Ganbare Goemon: Legend of the Mystical Ninja"],
++  ["Getsu Fuuma Den", "Getsufuuma Densetsu"],
++  ["Heracles no Eikou II - Titan no Metsubou", "The Glory of Heracles 2: Titans' Downfall"],
++  ["Hello Kitty no Ohanabatake", "Hello Kitty's Flower Shop"],
++  ["Hottarman no Chitei Tanken", "Hotman"],
++  ["Kero Kero Keroppi no Daibouken", "Kero Kero Keroppi's Big Adventure"],
++  ["Kero Kero Keroppi no Daibouken 2 - Donuts Ike wa Oosawagi!!", "Kero Kero Keroppi's Great Big Adventure 2: Trouble in Donut Pond"],
++  ["Keroppi to Keroriinu no Splash Bomb!", "Keroppi & Keroleen's Splash Bomb!"],
++  ["Kung Fu", "Spartan X", "KoRn Fu"],
++  ["Kunio-kun no Nekketsu Soccer League", "Kunio Kun no Nekketsu Soccer League Traducido Castellano"],
++  ["M.U.S.C.L.E. - Tag Team Match", "Kinnikuman - Muscle Tag Match", "MUSCLE FIGHTERS", "Muscle"],
++  ["Fushigi no Umi no Nadia", "Nadia: Secret of the Blue Water"],
++  ["Panic Restaurant", "Wanpaku Kokkun no Gourmet World", "Naughty Kokkun's Gourmet World"],
++  ["Super Chinese 2 - Dragon Kid", "Ninja Boy 2"],
++  ["Kung-Fu Heroes", "Super Chinese"],
++  ["Little Ninja Brothers", "Super Chinese 2"],
++  ["Fox's Peter Pan & the Pirates - The Revenge of Captain Hook", "Peter Pan & the Pirates"],
++  ["River City Ransom", "Street Gangs", "Downtown - Nekketsu Monogatari", "Pussy City Pimps"],
++  ["Rescue - The Embassy Mission", "Hostages - The Embassy Mission", "Rescue"],
++  ["Adventures of Rocky and Bullwinkle and Friends, The", "Rocky & Bullwinkle"],
++  ["Splatterhouse - Wanpaku Graffiti", "SD Splatter House"],
++  ["Skate or Die 2 - The Search for Double Trouble", "Skate or Die II"],
++  ["Dusty Diamond's All-Star Softball", "Softball Tengoku", "Softball Heaven"],
++  ["Shatterhand", "Tokkyuu Shirei Solbrain", "Solbrain"],
++  ["Spider-Man - Return of the Sinister Six", "Spiderman"],
++  ["STED - Iseki Wakusei no Yabou", "Sted: Starfield of Memorable Relics"],
++  ["Super Spike V'Ball + Nintendo World Cup", "Super Spike V-Ball World Cup"],
++  ["Ike Ike! Nekketsu Hockey-bu - Subette Koronde Dairantou", "Technos Ice Hockey"],
++  ["Downtown Special - Kunio-kun no Jidaigeki Da yo Zenin Shuugou!", "Technos Samurai"],
++  ["Terminator 2 - Judgment Day", "Terminator 2: Judgement Day"],
++  ["Urusei Yatsura - Lum no Wedding Bell", "Urusei"],
++  ["Venus Senki - Back the City", "The Venus Wars: Back to the City \"IO\""],
++  ["Ys II - Ancient Ys Vanished - The Final Chapter", "Ys-II: Ancient Ys Banished - The Final Chapter"],
++  ["Mega Man", "Rockman"],
++  ["Mega Man 2", "Rockman 2 - Dr. Wily no Nazo", "Rockman 2"],
++  ["Mega Man 3", "Rockman 3 - Dr. Wily no Saigo!"],
++  ["Mega Man 4", "Rockman 4 - Aratanaru Yabou!!"],
++  ["Mega Man 5", "Rockman 5 - Blues no Wana!"],
++  ["Mega Man 6", "Rockman 6 - Shijou Saidai no Tatakai!!"],
++  ["Castlevania", "Akumajou Dracula"],
++  ["Castlevania II - Simon's Quest", "Dracula II - Noroi no Fuuin"],
++  ["Castlevania III - Dracula's Curse", "Akumajou Densetsu"],
++  ["Ninja Gaiden", "Ninja Ryuuken Den", "Shadow Warriors"],
++  ["Ninja Gaiden II - The Dark Sword of Chaos", "Shadow Warriors II", "Shadow Warriors II - The Dark Sword of Chaos", "Ninja Ryuuken Den II - Ankoku no Jashinken"],
++  ["Ninja Gaiden III - The Ancient Ship of Doom", "Ninja Ryuuken Den III - Yomi no Hakobune"],
++  ["Dragon Warrior", "Dragon Quest"],
++  ["Dragon Warrior II", "Dragon Quest II - Akuryou no Kamigami"],
++  ["Dragon Warrior III", "Dragon Quest III - Soshite Densetsu e..."],
++  ["Dragon Warrior IV", "Dragon Quest IV - Michibikareshi Monotachi"],
++  ["Teenage Mutant Ninja Turtles", "Teenage Mutant Hero Turtles"],
++  ["Teenage Mutant Ninja Turtles II - The Arcade Game", "Teenage Mutant Hero Turtles II - The Arcade Game"],
++  ["Teenage Mutant Ninja Turtles - Tournament Fighters", "Teenage Mutant Hero Turtles - Tournament Fighters"],
++  ["Track & Field", "Hyper Olympic"],
++  ["Solomon's Key", "Solomon no Kagi"],
++  ["Fire 'n Ice", "Solomon's Key 2", "Solomon no Kagi 2 - Coolmintou Kyuushutsu Sakusen"],
++  ["Stinger", "Moero TwinBee - Cinnamon Hakase o Sukue!"],
++  ["Goonies II, The", "Goonies II, The - Fratelli Saigo no Chousen", "Goonies 2 - Fratelli Saigo no Chousen"],
++  ["Kirby's Adventure", "Hoshi no Kirby - Yume no Izumi no Monogatari"],
++  ["Gargoyle's Quest II", "Red Arremer II", "Gargoyle's Quest II - The Demon Darkness"],
++  ["Crystalis", "God Slayer - Haruka Tenkuu no Sonata"],
++  ["Bionic Commando", "Hitler no Fukkatsu - Top Secret"],
++  ["Punch-Out!!", "Mike Tyson's Punch-Out!!"],
++  ["Yoshi", "Mario & Yoshi", "Yoshi no Tamago"],
++  ["Super Dodge Ball", "Nekketsu Koukou Dodgeball-bu"],
++  ["Nintendo World Cup", "Nekketsu Koukou Dodgeball-bu - Soccer Hen"],
++  ["Renegade", "Nekketsu Kouha Kunio-kun"],
++  ["Metal Storm", "Juuryoku Soukou Metal Storm"],
++  ["Shadow of the Ninja", "Blue Shadow", "Yami no Shigotonin Kage"],
++  ["S.C.A.T. - Special Cybernetic Attack Team", "Action in New York", "Final Mission"],
++  ["Journey to Silius", "Rough World"],
++  ["Power Blade", "Power Blazer"],
++  ["Power Blade 2", "Captain Saver"],
++  ["Life Force", "Salamander", "Life Force - Salamander"],
++  ["Rush'n Attack", "Green Beret"],
++  ["Jackal", "Final Command - Akai Yousai"],
++  ["Blaster Master", "Chou-Wakusei Senki - MetaFight"],
++  ["Guardian Legend, The", "Guardic Gaiden"],
++  ["Little Nemo - The Dream Master", "Pajama Hero Nemo"],
++  ["Kickle Cubicle", "Meikyuu-jima"],
++  ["Kid Niki - Radical Ninja", "Kakkin!! Ninja-kun"],
++  ["Clash at Demonhead", "Dengeki Big Bang!"],
++  ["Fist of the North Star", "Hokuto no Ken 2 - Seikimatsu Kyuuseishu Densetsu"],
++  ["Milon's Secret Castle", "Meikyuu Kumikyoku - Milon no Daibouken"],
++  ["Whomp 'Em", "Saiyuuki World 2 - Tenjoukai no Majin"],
++  ["Shingen the Ruler", "Takeda Shingen 2"],
++  ["Zombie Nation", "Abarenbou Tengu", "Samurai Zombie Nation"],
++  ["Krion Conquest, The", "Magical Kids Doropie"],
++  ["Yo! Noid", "Kamen no Ninja Hanamaru"],
++  ["Low G Man - The Low Gravity Man", "Juuryoku Otoko"],
++  ["Wizards & Warriors", "Densetsu no Kishi Elrond"],
++  ["Bomberman II", "Dynablaster"],
++  ["Desert Commander", "Sensha Senryaku - Sabaku no Kitsune"],
++  ["Robo Warrior", "Bomber King"],
++  ["King Neptune's Adventure", "King Neptunes Adventure"],
++  ["Chiller", "CHIlLERS"],
++  ["Quattro Sports", "Quattro Sprots"],
++  ["Mach Rider", "Machride"]
 +]
 diff --git a/static/datasets/SNES/names.json b/static/datasets/SNES/names.json
 new file mode 100644

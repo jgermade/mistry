@@ -9,6 +9,7 @@ mod font;
 mod install;
 mod library;
 mod link;
+mod nes;
 mod remote;
 mod scene;
 mod shelf;

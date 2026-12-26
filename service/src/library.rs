@@ -410,14 +410,17 @@ struct ZipIndex {
 }
 
 /// The first line of an index. In older ones the games are without what they say of themselves.
-const INDEX: &str = "# 5";
+const INDEX: &str = "# 6";
 
 impl ZipIndex {
     fn open(root: &Path, system: &System) -> ZipIndex {
         let file = root.join("mistry/index").join(system.id);
         let mut text = fs::read_to_string(&file).unwrap_or_default();
-        // Mega Drive and Super Nintendo.
-        if ["a.smd", "a.sfc"].iter().any(|name| system.entry(name).is_some()) && !text.starts_with(INDEX) {
+        // Only NES games say more than in the one before.
+        let right = |name: &str, first: &[&str]| {
+            system.entry(name).is_none() || first.iter().any(|first| text.starts_with(first))
+        };
+        if !(right("a.nes", &[INDEX]) && ["a.smd", "a.sfc"].iter().all(|name| right(name, &[INDEX, "# 5"]))) {
             text.clear();
         }
         let known = text

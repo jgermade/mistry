@@ -8,6 +8,7 @@ use std::io::{self, Read};
 use std::path::{Component, Path};
 
 use crate::library::{self, System};
+use crate::nes;
 use crate::zip::{may_be_swapped, Member, Packed, Writer, Zip, HEAD, MOST};
 
 /// Where the games of its time go, and later ones: a zip, or a folder with zips.
@@ -25,8 +26,10 @@ const SPARE: u64 = 64 << 20;
 
 /// A file that has to be in the zip.
 pub struct Wanted {
-    /// Of what will be in the zip: the file as it is, or with its bytes put in place.
+    /// Of what will be in the zip: the file as it is, with its bytes put in place, or with the header below.
     pub crc: u32,
+    /// The right one of a NES game.
+    pub header: Option<nes::Header>,
     /// From the folder of the system; may point inside a zip.
     pub from: String,
     pub to: String,
@@ -43,13 +46,17 @@ fn plain(path: &str) -> bool {
     Path::new(path).components().all(|c| matches!(c, Component::Normal(_))) && !path.is_empty() && !path.contains('\\')
 }
 
-/// Reads the list that the page sends: in each line a zip, a CRC32, where the file is and its name in
-/// the zip. None if any of it is not something that can be made.
+/// Reads the list that the page sends: in each line a zip, a CRC32, where the file is, its name in
+/// the zip and, if it needs another, its header. None if any of it is not something that can be made.
 pub fn orders(list: &str, system: &System) -> Option<Vec<Order>> {
     let mut orders: Vec<Order> = Vec::new();
     let mut known = HashSet::new();
     for line in list.lines() {
-        let [path, crc, from, to] = line.split('\t').collect::<Vec<_>>()[..] else { return None };
+        let (path, crc, from, to, header) = match line.split('\t').collect::<Vec<_>>()[..] {
+            [path, crc, from, to] => (path, crc, from, to, None),
+            [path, crc, from, to, header] if nes::is_nes(from) => (path, crc, from, to, Some(nes::header(header)?)),
+            _ => return None,
+        };
         let stem = path.strip_suffix(".zip")?;
         let one = PLACES.contains(&stem);
         let each = stem.split_once('/').is_some_and(|(place, name)| PLACES.contains(&place) && !name.contains('/'));
@@ -66,7 +73,7 @@ pub fn orders(list: &str, system: &System) -> Option<Vec<Order>> {
         if !system.zips(from) || !system.zips(to) || !known.insert(format!("{path}/{to}").to_lowercase()) {
             return None;
         }
-        let file = Wanted { crc: u32::from_str_radix(crc, 16).ok()?, from: from.into(), to: to.into() };
+        let file = Wanted { crc: u32::from_str_radix(crc, 16).ok()?, header, from: from.into(), to: to.into() };
         match orders.iter_mut().find(|order| order.path == path) {
             Some(order) => order.files.push(file),
             None => orders.push(Order { path: path.into(), files: vec![file] }),
@@ -99,7 +106,8 @@ impl Sources<'_> {
         let zip = self.zips.entry(path.to_string()).or_insert_with(|| Zip::open(&place)).as_mut();
         let zip = zip.ok_or_else(|| refused(&file.from, "its zip cannot be read"))?;
         let find = |right: &dyn Fn(&Member) -> bool| zip.members.iter().position(|m| m.name == name && right(m));
-        let index = find(&|m| m.crc == file.crc).or_else(|| find(&|m| may_be_swapped(name, m.size)));
+        let index =
+            find(&|m| m.crc == file.crc).or_else(|| find(&|m| file.header.is_some() || may_be_swapped(name, m.size)));
         let index = index.ok_or_else(|| refused(&file.from, "it is not in its zip any more"))?;
         Ok(Some((zip, index)))
     }
@@ -133,6 +141,9 @@ impl Sources<'_> {
             return Ok(packed);
         }
         let changed = || refused(&file.from, "it is not what it was");
+        if let Some(header) = &file.header {
+            return packed.with_header(header, file.crc).ok_or_else(changed);
+        }
         packed.in_place().filter(|game| game.crc == file.crc).ok_or_else(changed)
     }
 }
@@ -143,17 +154,19 @@ fn has_all(zip: &Zip, wanted: &[Wanted]) -> bool {
 }
 
 /// What tells a game from another, whatever its name.
-fn contents(zip: &Zip) -> impl Iterator<Item = (u32, u64)> + '_ {
-    zip.members.iter().map(|m| (m.crc, m.size))
+fn contents(zip: &mut Zip) -> Vec<(u32, u64)> {
+    (0..zip.members.len()).flat_map(|i| zip.contents(i, false)).collect()
 }
 
-/// Whether every game of a zip is among these, even if there it has its bytes in place and here not.
+/// Whether every game of a zip is among these, even if there it has its bytes in place, or the right header, and here not.
 fn all_in(zip: &mut Zip, games: &HashSet<(u32, u64)>) -> bool {
     (0..zip.members.len()).all(|i| {
         let Member { crc, size, ref name, .. } = zip.members[i];
         let swapped = may_be_swapped(name, size);
         let bare = |zip: &mut Zip| zip.sums(i).bare.is_some_and(|bare| games.contains(&(bare, size - HEAD as u64)));
-        games.contains(&(crc, size)) || swapped && bare(zip)
+        games.contains(&(crc, size))
+            || swapped && bare(zip)
+            || zip.contents(i, true).iter().any(|game| games.contains(game))
     })
 }
 
@@ -162,7 +175,7 @@ fn in_others(folder: &Path, path: &str) -> HashSet<(u32, u64)> {
     let each = PLACES.iter().flat_map(|place| fs::read_dir(folder.join(place)).into_iter().flatten().flatten());
     let all = each.map(|entry| entry.path()).chain(PLACES.map(|place| folder.join(format!("{place}.zip"))));
     let zips = all.filter(|zip| *zip != folder.join(path)).filter_map(|zip| Zip::open(&zip));
-    zips.filter(|zip| zip.comment == MARK).flat_map(|zip| contents(&zip).collect::<Vec<_>>()).collect()
+    zips.filter(|zip| zip.comment == MARK).flat_map(|mut zip| contents(&mut zip)).collect()
 }
 
 /// The next reading comes from the card, not from memory.
@@ -233,7 +246,7 @@ fn gather(sources: &mut Sources, order: &Order, step: &mut dyn FnMut()) -> io::R
         }
         match &mut before {
             Some(old) => {
-                let mut games: HashSet<_> = contents(&zip).collect();
+                let mut games: HashSet<_> = contents(&mut zip).into_iter().collect();
                 let all = all_in(old, &games) || {
                     games.extend(in_others(sources.folder, path));
                     all_in(old, &games)
@@ -259,7 +272,7 @@ fn gather(sources: &mut Sources, order: &Order, step: &mut dyn FnMut()) -> io::R
 /// Deletes the zips made here that the new ones make useless: the other way of keeping the games.
 fn retire(folder: &Path, orders: &[Order]) -> io::Result<()> {
     let new = orders.iter().filter_map(|order| Zip::open(&folder.join(&order.path)));
-    let games: HashSet<_> = new.flat_map(|zip| contents(&zip).collect::<Vec<_>>()).collect();
+    let games: HashSet<_> = new.flat_map(|mut zip| contents(&mut zip)).collect();
     for place in PLACES {
         let one = format!("{place}.zip");
         let inside = fs::read_dir(folder.join(place)).into_iter().flatten().flatten();
@@ -529,6 +542,42 @@ mod tests {
         assert_eq!(make(good, "a.smd", "A.md"), (0, 0));
         let read = Command::new("unzip").arg("-p").arg(folder.join("Originals.zip")).output().unwrap().stdout;
         assert!(read == game && fs::read(folder.join("a.smd")).unwrap() == swapped);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn gives_nes_games_the_right_header() {
+        let root = std::env::temp_dir().join(format!("mistry-arrange-header-{}", std::process::id()));
+        let folder = root.join("games/NES");
+        fs::create_dir_all(&folder).unwrap();
+        let game = nes::tests::game(77);
+        let (bad, good) = ([2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [2, 1, 0x12, 8, 0, 0, 0x70, 0, 0, 0, 0, 1]);
+        let file = [nes::with_header(&bad, &game), vec![b'x'; 128]].concat();
+        fs::write(folder.join("a.nes"), &file).unwrap();
+        fs::write(folder.join("b.nes"), nes::with_header(&bad, &nes::tests::game(55))).unwrap();
+        let system = library::system("NES").unwrap();
+        let make = |lines: &[String]| {
+            let progress = RefCell::new(Progress::default());
+            run(&root, system, &orders(&lines.concat(), system).unwrap(), &|change| change(&mut progress.borrow_mut()));
+            let Progress { made, refused, failed, .. } = progress.into_inner();
+            assert_eq!(failed, None);
+            (made, refused.len())
+        };
+        let right = nes::with_header(&good, &game);
+        let crc = |data: &[u8]| format!("{:08X}", Packed::plain(data.to_vec()).crc);
+        let line = |crc: &str, from: &str, to: &str| format!("Originals.zip\t{crc}\t{from}\t{to}\n");
+        let told = |crc: &str, from: &str| line(crc, from, "A.nes").replace("A.nes", "A.nes\t020112080000700000000001");
+        assert_eq!(make(&[line(&crc(&file), "a.nes", "a.nes")]), (1, 0), "as it is");
+        assert_eq!(make(&[line(&crc(&right), "a.nes", "A.nes")]), (0, 1), "not without its header");
+        assert_eq!(make(&[told(&crc(&file[1..]), "a.nes")]), (0, 1));
+        let other = fs::read(folder.join("b.nes")).unwrap();
+        assert_eq!(make(&[line(&crc(&other), "b.nes", "B.nes")]), (0, 1), "it would lose one");
+        // The one that was there as it was is the same game.
+        assert_eq!(make(&[told(&crc(&right), "Originals.zip/a.nes")]), (1, 0));
+        assert_eq!(make(&[told(&crc(&right), "a.nes")]), (0, 0));
+        let read = Command::new("unzip").arg("-p").arg(folder.join("Originals.zip")).output().unwrap().stdout;
+        assert!(read == right && fs::read(folder.join("a.nes")).unwrap() == file);
+        assert!(orders("Originals.zip\t1\ta.nes\ta.nes\t0201", system).is_none());
         fs::remove_dir_all(&root).unwrap();
     }
 

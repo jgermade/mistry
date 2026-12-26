@@ -5,6 +5,8 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use crate::nes;
+
 /// A CRC32 being worked out.
 pub struct Crc {
     table: [u32; 256],
@@ -190,6 +192,15 @@ fn in_place(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 impl Sums {
+    /// Of a NES game, for which it has to be whole. `code` has the CRC32 without what is repeated.
+    fn of_nes(crc: u32, data: &[u8]) -> Option<Sums> {
+        let bodies = nes::bodies(data)?;
+        let code = bodies.get(1).map_or(String::new(), |short| format!("={:08X}", crc_of(short)));
+        let title = nes::title(data).unwrap_or_default();
+        let inner = Some(Inner { code, title }).filter(|inner| !inner.code.is_empty() || !inner.title.is_empty());
+        Some(Sums { crc, bare: Some(crc_of(&bodies[0])), inner })
+    }
+
     pub fn of(name: &str, crc: u32, size: u64, head: &[u8]) -> Sums {
         let length = header_length(name, size);
         let marked = match length {
@@ -307,10 +318,37 @@ impl Zip {
             }
         }
         let Member { size, ref name, .. } = self.members[index];
+        if nes::is_nes(name) && size <= MOST {
+            let sums = self.packed(index).and_then(|packed| Sums::of_nes(crc, &packed.unpacked()?));
+            if let Some(sums) = sums {
+                return sums;
+            }
+        }
+        let Member { size, ref name, .. } = self.members[index];
         let length = head_length(name, size);
         let head = if length > 0 { self.head(index, length).unwrap_or_default() } else { Vec::new() };
         let member = &self.members[index];
         Sums::of(&member.name, member.crc, member.size, &head)
+    }
+
+    /// What tells a file inside from others, whatever its name: its CRC32 and size. Of a NES game, also the ones without
+    /// its header; `whole` tells whether to look for what else it may have that is not the game.
+    pub fn contents(&mut self, index: usize, whole: bool) -> Vec<(u32, u64)> {
+        let Member { crc, size, ref name, .. } = self.members[index];
+        let mut all = vec![(crc, size)];
+        if !nes::is_nes(name) || !(nes::HEAD as u64..=MOST).contains(&size) {
+            return all;
+        }
+        if whole {
+            let packed = self.packed(index);
+            let data = packed.as_ref().and_then(Packed::unpacked);
+            let bodies = data.as_ref().and_then(|data| nes::bodies(data)).unwrap_or_default();
+            all.extend(bodies.iter().map(|body| (crc_of(body), body.len() as u64)));
+        } else if let Some(head) = self.head(index, nes::HEAD) {
+            let rest = size - nes::HEAD as u64;
+            all.push((crc_after(crc, &head, rest), rest));
+        }
+        all
     }
 }
 
@@ -343,6 +381,13 @@ impl Packed {
     /// Whether it unpacks to what its CRC32 says.
     pub fn is_whole(&self) -> bool {
         self.unpacked().is_some()
+    }
+
+    /// The NES game with another header, if that is the one with this CRC32.
+    pub fn with_header(&self, header: &nes::Header, crc: u32) -> Option<Packed> {
+        let data = self.unpacked()?;
+        let bodies = nes::bodies(&data)?;
+        bodies.iter().map(|body| Packed::plain(nes::with_header(header, body))).find(|game| game.crc == crc)
     }
 
     /// The same game with its bytes in place, when they are not.
@@ -408,6 +453,14 @@ pub fn sums_of(path: &Path) -> io::Result<Sums> {
         let game = in_place(&data);
         let inner = Inner::mega_drive(game.as_deref().unwrap_or(&data));
         return Ok(Sums { crc: crc_of(&data), bare: game.map(|game| crc_of(&game)), inner });
+    }
+    if nes::is_nes(&path.to_string_lossy()) {
+        let mut data = Vec::new();
+        Read::by_ref(&mut file).take(MOST).read_to_end(&mut data)?;
+        if let Some(sums) = Sums::of_nes(crc_of(&data), &data).filter(|_| data.len() < MOST as usize) {
+            return Ok(sums);
+        }
+        file.seek(SeekFrom::Start(0))?;
     }
     let length = head_length(&path.to_string_lossy(), file.metadata()?.len());
     let (mut crc, mut size, mut head) = (Crc::new(), 0, Vec::new());
@@ -563,6 +616,30 @@ fn inflate(data: &[u8], limit: usize) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn sums_of_nes_games_without_what_is_not_the_game() {
+        let folder = std::env::temp_dir().join(format!("mistry-zip-nes-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let game = crate::nes::tests::game(77);
+        let (program, pictures) = game.split_at(32 << 10);
+        let twice = [b"NES\x1A\x04\x01", &[0; 10][..], program, program, pictures, b"Lolo 2\0\0"].concat();
+        fs::write(folder.join("a.nes"), &twice).unwrap();
+        fs::write(folder.join("cut.nes"), &twice[..70_000]).unwrap();
+        let pack = Command::new("zip").args(["-q", "a.zip", "a.nes", "cut.nes"]).current_dir(&folder).status();
+        assert!(pack.unwrap().success());
+        let mut zip = Zip::open(&folder.join("a.zip")).unwrap();
+        for sums in [sums_of(&folder.join("a.nes")).unwrap(), zip.sums(0)] {
+            assert_eq!((sums.crc, sums.bare), (crc_of(&twice), Some(crc_of(&twice[16..twice.len() - 8]))));
+            let inner = sums.inner.unwrap();
+            assert_eq!((inner.code, inner.title.as_str()), (format!("={:08X}", crc_of(&game)), "Lolo 2"));
+        }
+        // One that is cut short is still known by its header.
+        for sums in [sums_of(&folder.join("cut.nes")).unwrap(), zip.sums(1)] {
+            assert_eq!((sums.bare, sums.inner.is_none()), (Some(crc_of(&twice[16..70_000])), true));
+        }
+        fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn sums_without_the_header() {
