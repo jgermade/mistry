@@ -254,10 +254,10 @@ index 0000000..3073721
 +}
 diff --git a/src/helpers/mister-plan.test.ts b/src/helpers/mister-plan.test.ts
 new file mode 100644
-index 0000000..8d2df41
+index 0000000..3a13c95
 --- /dev/null
 +++ b/src/helpers/mister-plan.test.ts
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,175 @@
 +import { describe, expect, it } from 'vitest';
 +import type { MisterGame } from './mister-library';
 +import { DEFAULT_LAYOUT, parseLayout, planOf, planText, zipsOf, zipsToMake, type Known, type Layout, type Plan } from './mister-plan';
@@ -411,6 +411,12 @@ index 0000000..8d2df41
 +    expect(plan.originals[0].files.map((file) => names.indexOf(file.to))).toEqual([5, 7, 4, 3, 6, 2, 1, 0, 8]);
 +  });
 +
++  it('prefers the one of a whole region to the one of a country', () => {
++    const known = (it: MisterGame) => ({ game: it.path.split(' (')[0], official: it.path, same: 'Blue' });
++    const plan = planOf(['Blaue Edition (Germany).gb', 'Blue Version (USA, Europe).gb', 'Ao (Japan).gb'].map((one, i) => game(one, `X${i}`)), known);
++    expect(plan.originals.map((zip) => [zip.name, ...zip.files.map((one) => one.to)])).toEqual([['Blue Version.zip', 'Blue Version (USA, Europe).gb', 'Blaue Edition (Germany).gb', 'Ao (Japan).gb']]);
++  });
++
 +  it('leaves what the MiSTer would refuse', () => {
 +    const plan = planOf([game('p.zip/../mario.nes', '1'), game('p.zip/a\\mario.nes', '2'), game('p.zip/.mario.nes', '3')], () => ({ game: '.Mario' }));
 +    expect([plan.left.length, plan.originals[0].name, plan.originals[0].files[0].to]).toEqual([2, 'Mario.zip', 'mario.nes']);
@@ -429,10 +435,10 @@ index 0000000..8d2df41
 +});
 diff --git a/src/helpers/mister-plan.ts b/src/helpers/mister-plan.ts
 new file mode 100644
-index 0000000..f843e7e
+index 0000000..1ad8e23
 --- /dev/null
 +++ b/src/helpers/mister-plan.ts
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,289 @@
 +/**
 + * How the games of a system would be put in order: one zip per game with all its versions, the
 + * ones of its time in a folder and the ones made later in another. It only says so: nothing here
@@ -536,15 +542,22 @@ index 0000000..f843e7e
 +const LANGUAGES = /^[A-Z][a-z](?:-[A-Z][a-z]+)?(?:[,+]\s*[A-Z][a-z](?:-[A-Z][a-z]+)?)*$/;
 +const REVISION = /^(?:Rev|v)\s?([\w.]+)$/i;
 +
-+/** The lower, the better to play: a finished release, of the preferred region, as sold, and its last revision. */
++/** Sold in a single country, and so likely to be only in its language. */
++const COUNTRY = /^(?:Austria|Belgium|Denmark|Finland|France|Germany|Greece|Italy|Netherlands|Norway|Poland|Portugal|Russia|Spain|Sweden|Switzerland)$/;
++
++/**
++ * The lower, the better to play: a finished release, of the preferred region, as sold, its last revision, and rather
++ * for the whole region than for one country.
++ */
 +function rankOf(file: PlanFile, regions: readonly Region[]): number[] {
 +  const tags = [...file.to.matchAll(/\(([^)]*)\)/g)].map((tag) => tag[1]);
 +  const placed = tags.map((tag) => regionsOf(tag.split(', '))).find((found) => found.length > 0) ?? [];
 +  const region = Math.min(regions.length, ...placed.map((one) => regions.indexOf(one)));
++  const single = tags.some((tag) => tag.split(', ').every((one) => COUNTRY.test(one)));
 +  const revision = tags.map((tag) => REVISION.exec(tag)?.[1]).find(Boolean) ?? '0';
 +  const order = /^\d/.test(revision) ? parseFloat(revision) : revision.toUpperCase().charCodeAt(0) - 64;
 +  const others = tags.filter((tag) => regionsOf(tag.split(', ')).length === 0 && !LANGUAGES.test(tag) && !REVISION.test(tag));
-+  return [Number(!file.sure), Number(BEFORE_RELEASE.test(file.to)), region, others.length, -order];
++  return [Number(!file.sure), Number(BEFORE_RELEASE.test(file.to)), region, others.length, -order, Number(single)];
 +}
 +
 +/** Gives each file a name that no other has, although the card does not tell capitals apart. */
@@ -1045,10 +1058,10 @@ index 0000000..bdfaa67
 +}
 diff --git a/src/lib/MisterCovers.test.ts b/src/lib/MisterCovers.test.ts
 new file mode 100644
-index 0000000..2b1880d
+index 0000000..f5691d9
 --- /dev/null
 +++ b/src/lib/MisterCovers.test.ts
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,130 @@
 +import { describe, expect, it } from 'vitest';
 +import type { MisterGame } from '../helpers/mister-library';
 +import { groupDatGames } from '../helpers/rom-grouping';
@@ -1145,6 +1158,12 @@ index 0000000..2b1880d
 +    expect(same(game('Another', 'FF'))).toBeUndefined();
 +  });
 +
++  it('are not the ones that were left without a title', () => {
++    const find = gameFinder(groupDatGames([dat('Gen Poker (World)', 'CCCC0001')]));
++    const made = (title: string, crc: string): MisterGame => ({ title, group: title, path: `${title}.bin`, crc, inner: ['GM 00000000-00', 'SAMPLE PROGRAM'], cover: null, facts: ['', '', '', ''] });
++    expect(namesakes([made('Gen Poker', 'CCCC0001'), made('Some demo', 'EE')], find)(made('Some demo', 'EE'))).toBeUndefined();
++  });
++
 +  it('are also known by the title inside', () => {
 +    const find = gameFinder(groupDatGames([dat('Super Mario World (USA)', 'A1'), dat('Super Mario World - Super Mario Bros. 4 (Japan)', 'A2'), dat('Soul & Sword (Japan)', 'A3'), dat('Super Famista (Japan)', 'A4'), dat('King Arthur & The Knights of Justice (USA)', 'A5')]));
 +    const game = (title: string, crc: string, inner: string): MisterGame => ({ title, crc, group: '', path: title, cover: null, facts: ['', '', '', ''], inner: ['', inner] });
@@ -1175,10 +1194,10 @@ index 0000000..2b1880d
 +});
 diff --git a/src/lib/MisterCovers.ts b/src/lib/MisterCovers.ts
 new file mode 100644
-index 0000000..b52ff7e
+index 0000000..33732ad
 --- /dev/null
 +++ b/src/lib/MisterCovers.ts
-@@ -0,0 +1,328 @@
+@@ -0,0 +1,331 @@
 +import { coverFileNameOf, coverKeyOf, coversOf, pickCover, storableCoversOf, type PublishedCover } from '../helpers/rom-covers';
 +import { normalizeRomanNumerals, parseGameName, type DatGame, type GameGroup, type GameVariant } from '../helpers/rom-grouping';
 +import { regionsOf, type Region } from '../helpers/rom-regions';
@@ -1253,7 +1272,7 @@ index 0000000..b52ff7e
 +
 +/** The games sold with another name in some countries, which their checksums and codes do not always tell. */
 +export async function namesFor(system: string): Promise<readonly (readonly string[])[]> {
-+  if (!['MegaDrive', 'NES', 'SNES'].includes(system)) return [];
++  if (!['GAMEBOY', 'MegaDrive', 'NES', 'SNES'].includes(system)) return [];
 +  const response = await fetch(`${import.meta.env.BASE_URL}datasets/${system}/names.json`).catch(() => undefined);
 +  return response?.ok ? ((await response.json()) as string[][]) : [];
 +}
@@ -1268,6 +1287,9 @@ index 0000000..b52ff7e
 +
 +/** What those who dumped NES games signed after the title. */
 +const signed = (title: string) => title.replace(/\s*(?:\(Vimm's|-=-|(?:- )?released by\b|from mindrape\b|fo?e?r iNES\b).*$/i, '').replace(/ - E$/, '');
++
++/** What the usual kit for Mega Drive writes when nobody says a title. */
++const UNTITLED = /^SAMPLE PROGRAM\b/i;
 +
 +/** Music put in a ROM with a tool, which is named after the game it is from. */
 +const isMusic = (game: Pick<MisterGame, 'inner'>) => /^VGM PLAYER/i.test(game.inner?.[1] ?? '');
@@ -1358,7 +1380,7 @@ index 0000000..b52ff7e
 +    else if (other && idOf(other.group) !== idOf(match.group)) known.set(title, undefined);
 +  };
 +  // A code says more than this title.
-+  const stated = (game: MisterGame) => (game.inner && !codeKey(game.inner[0]) ? tightTitle(signed(game.inner[1])) : '');
++  const stated = (game: MisterGame) => (game.inner && !codeKey(game.inner[0]) && !UNTITLED.test(game.inner[1]) ? tightTitle(signed(game.inner[1])) : '');
 +  for (const game of games) {
 +    const match = find(game);
 +    if (!match?.file) continue;
@@ -3969,6 +3991,202 @@ index 762a002..b369071 100644
    <div class="system-description-box">
      <h4>{{ t('system.about') }}</h4>
      <p class="system-description">{{ info.description }}</p>
+diff --git a/static/datasets/GAMEBOY/names.json b/static/datasets/GAMEBOY/names.json
+new file mode 100644
+index 0000000..891a41c
+--- /dev/null
++++ b/static/datasets/GAMEBOY/names.json
+@@ -0,0 +1,190 @@
++[
++  ["Adventure Island", "Takahashi Meijin no Bouken-jima II"],
++  ["Adventure Island II - Aliens in Paradise", "Takahashi Meijin no Bouken-jima III"],
++  ["Adventures of Lolo", "Lolo no Daibouken"],
++  ["Adventures of Star Saver, The", "Rubble Saver"],
++  ["Max", "Rubble Saver II"],
++  ["Alien vs Predator - The Last of His Clan", "Alien vs Predator"],
++  ["Amazing Penguin", "Osawagase! Penguin Boy"],
++  ["A-mazing Tater", "Puzzle Boy II"],
++  ["Atomic Punk", "Dynablaster", "Bomber Boy"],
++  ["Avenging Spirit", "Phantasm"],
++  ["Bart Simpson's Escape from Camp Deadly", "Bart no Survival Camp"],
++  ["Bases Loaded", "Baseball Kids"],
++  ["Battle Arena Toshinden", "Nettou Toushinden"],
++  ["Battle Unit Zeoth", "Jet Pack"],
++  ["Battleship", "Kaisen Game - Navyblue"],
++  ["Best of the Best - Championship Karate", "Kick Boxing, The"],
++  ["Bionic Battler", "VS Battler"],
++  ["Black Bass - Lure Fishing", "Hyper Black Bass"],
++  ["Blades of Steel", "Konamic Ice Hockey"],
++  ["Blaster Master Boy", "Blaster Master Jr.", "Bomber King - Scenario 2"],
++  ["Bonk's Adventure", "B.C. Kid", "GB Genjin"],
++  ["Bonk's Revenge", "B.C. Kid 2", "GB Genjin 2"],
++  ["Booby Boys", "Honmei Boy"],
++  ["Boomer's Adventure in ASMIK World", "Teke Teke! Asmik-kun World"],
++  ["Boxxle", "Soukoban"],
++  ["Boxxle II", "Soukoban 2"],
++  ["Bubble Bobble Part 2", "Bubble Bobble Junior"],
++  ["Burai Fighter Deluxe", "Burai Senshi Deluxe"],
++  ["Bust-A-Move 2 - Arcade Edition", "Puzzle Bobble GB"],
++  ["Buster Bros.", "Pang"],
++  ["Castlevania - The Adventure", "Dracula Densetsu"],
++  ["Castlevania II - Belmont's Revenge", "Dracula Densetsu II"],
++  ["Castlevania Legends", "Akumajou Dracula - Shikkoku Taru Zensoukyoku - Dark Night Prelude"],
++  ["Catrap", "Pitman"],
++  ["Chase H.Q.", "Taito Chase H.Q."],
++  ["Chessmaster, The", "New Chessmaster, The"],
++  ["Choplifter II - Rescue & Survive", "Choplifter II"],
++  ["Contra - The Alien Wars", "Contra Spirits", "Probotector 2"],
++  ["Operation C", "Probotector", "Contra"],
++  ["Cyraid", "Bakuretsu Senshi Warrior"],
++  ["Daedalian Opus", "Bouken! Puzzle Road"],
++  ["Daffy Duck", "Looney Tunes Series - Daffy Duck"],
++  ["Dennis the Menace", "Dennis"],
++  ["Dexterity", "Funny Field"],
++  ["Donkey Kong Land", "Super Donkey Kong GB"],
++  ["Double Dribble - 5 on 5", "Hyper Dunk", "Konamic Basket"],
++  ["Dragon's Lair - The Legend", "Dragon's Lair"],
++  ["Elite Soccer", "World Cup Striker"],
++  ["Extra Bases", "Famista"],
++  ["F1 Pole Position", "Nakajima Satoru Kanshuu - F-1 Hero GB '92 - The Graded Driver"],
++  ["Ferrari Grand Prix Challenge", "Ferrari"],
++  ["Fighting Simulator 2 in 1 - Flying Warriors", "Hiryuu no Ken Gaiden"],
++  ["Final Fantasy Adventure", "Mystic Quest", "Seiken Densetsu - Final Fantasy Gaiden"],
++  ["Final Fantasy Legend, The", "Makai Toushi Sa-Ga"],
++  ["Final Fantasy Legend II", "Sa-Ga 2 - Hihou Densetsu"],
++  ["Final Fantasy Legend III", "Sa-Ga 3 - Jikuu no Hasha"],
++  ["Fish Dude", "Uoozu"],
++  ["Fist of the North Star", "Hokuto no Ken - Seizetsu Juuban Shoubu"],
++  ["Flipull - An Exciting Cube Game", "Flipull"],
++  ["Fortified Zone", "Ikari no Yousai"],
++  ["Game & Watch Gallery", "Game Boy Gallery 2"],
++  ["Game Boy Camera", "Pocket Camera", "Game Boy Camera Gold"],
++  ["Game Boy Wars Turbo", "Game Boy Wars Turbo - Famitsu Version"],
++  ["Gargoyle's Quest", "Red Arremer - Makaimura Gaiden"],
++  ["Goal!", "Takeda Nobuhiro no Ace Striker"],
++  ["God Medicine - Fantasy Sekai no Tanjou", "God Medicine - Fukkokuban"],
++  ["Godzilla", "Gojira-kun - Kaijuu Daikoushin"],
++  ["Golf Classic", "Sports Illustrated - Golf Classic"],
++  ["Gradius - The Interstellar Assault", "Nemesis II", "Nemesis II - The Return of the Hero"],
++  ["Great Greed", "Vitamina Oukoku Monogatari"],
++  ["HAL Wrestling", "Pro Wrestling"],
++  ["Hammerin' Harry", "Daiku no Gen-san - Ghost Building Company"],
++  ["Harvest Moon GB", "Bokujou Monogatari GB"],
++  ["Heiankyo Alien", "Heiankyou Alien"],
++  ["Hunt for Red October, The", "Red October o Oe!"],
++  ["Indiana Jones and the Last Crusade", "Indiana Jones - Saigo no Seisen"],
++  ["InfoGenius Productivity Pak - Personal Organizer and Phone Book", "InfoGenius Systems - Personal Organizer with Phone Book"],
++  ["Jimmy Connors Tennis", "Jimmy Connors no Pro Tennis Tour", "Yannick Noah Tennis"],
++  ["Joe & Mac", "Joe & Mac - Caveman Ninja"],
++  ["Kid Dracula", "Akumajou Special - Boku Dracula-kun"],
++  ["King of Fighters '95, The", "Nettou The King of Fighters '95"],
++  ["King of Fighters, The - Heat of Battle", "Nettou The King of Fighters '96"],
++  ["Kingdom Crusade", "Legend of Prince Valiant, The"],
++  ["Kirby's Block Ball", "Kirby no Block Ball"],
++  ["Kirby's Dream Land", "Hoshi no Kirby"],
++  ["Kirby's Dream Land 2", "Hoshi no Kirby 2"],
++  ["Kirby's Pinball Land", "Kirby no Pinball"],
++  ["Kirby's Star Stacker", "Kirby no Kirakira Kids"],
++  ["Konami Golf", "Konamic Golf", "Ultra Golf"],
++  ["Krusty's Fun House", "Krusty World"],
++  ["Kung-Fu Master", "Spartan X"],
++  ["Kwirk - He's A-maze-ing!", "Puzzle Boy"],
++  ["Lawnmower Man, The", "Virtual Wars"],
++  ["Legend of the River King GB", "Kawa no Nushi Tsuri 3"],
++  ["Legend of Zelda, The - Link's Awakening", "Zelda no Densetsu - Yume o Miru Shima"],
++  ["Looney Tunes", "Looney Tunes - Bugs Bunny to Yukai na Nakama-tachi"],
++  ["Lost World, The - Jurassic Park", "Monde Perdu, Le - Jurassic Park"],
++  ["Mario's Picross", "Mario no Picross"],
++  ["Maru's Mission", "Oira Jajamaru! Sekai Daibouken"],
++  ["Mega Man - Dr. Wily's Revenge", "Rockman World"],
++  ["Mega Man II", "Rockman World 2"],
++  ["Mega Man III", "Rockman World 3"],
++  ["Mega Man IV", "Rockman World 4"],
++  ["Mega Man V", "Rockman World 5"],
++  ["Mercenary Force", "Tenjin Kaisen"],
++  ["Mickey Mouse - Magic Wands!", "Mickey Mouse V"],
++  ["Mickey's Dangerous Chase", "Mickey's Chase"],
++  ["Milon's Secret Castle", "Milon no Meikyuu Kumikyoku"],
++  ["Mole Mania", "Moguranya"],
++  ["Mortal Kombat", "Mortal Kombat - Shinken Kourin Densetsu"],
++  ["Mortal Kombat II", "Mortal Kombat II - Kyuukyoku Shinken"],
++  ["Mystical Ninja Starring Goemon", "Ganbare Goemon - Kurofunetou no Nazo"],
++  ["Nail 'n Scale", "Dragon Tail"],
++  ["NFL Quarterback Club II", "NFL Quarterback Club '95"],
++  ["Nigel Mansell's World Championship Racing", "Nigel Mansell's World Championship"],
++  ["Ninja Boy", "Super Chinese Land"],
++  ["Ninja Boy 2", "Super Chinese Land 2"],
++  ["Ninja Gaiden Shadow", "Shadow Warriors", "Ninja Ryuuken Den - Matenrou Kessen"],
++  ["Ninja Taro", "Sengoku Ninja-kun"],
++  ["Nintendo World Cup", "Nekketsu Koukou Soccer-bu - World Cup Hen"],
++  ["Nobunaga's Ambition", "Nobunaga no Yabou - Game Boy Ban"],
++  ["Pac-Attack", "Pac-Panic"],
++  ["Parodius", "Parodius Da!"],
++  ["Penguin Wars", "King of the Zoo", "Penguin-kun Wars VS."],
++  ["Pinball - Revenge of the 'Gator", "Pinball - 66hiki no Wani Daikoushin!"],
++  ["Pokemon - Red Version", "Pokemon - Edicion Roja", "Pokemon - Rote Edition", "Pokemon - Version Rouge", "Pokemon - Versione Rossa", "Pocket Monsters - Aka"],
++  ["Pokemon - Blue Version", "Pokemon - Edicion Azul", "Pokemon - Blaue Edition", "Pokemon - Version Bleue", "Pokemon - Versione Blu", "Pocket Monsters - Ao"],
++  ["Pokemon - Yellow Version - Special Pikachu Edition", "Pokemon - Edicion Amarilla - Edicion Especial Pikachu", "Pokemon - Gelbe Edition - Special Pikachu Edition", "Pokemon - Version Jaune - Edition Speciale Pikachu", "Pokemon - Versione Gialla - Speciale Edizione Pikachu", "Pocket Monsters - Pikachu"],
++  ["Pop'n TwinBee", "TwinBee da!!"],
++  ["Power Racer", "Head On"],
++  ["Prehistorik Man", "P-Man GB"],
++  ["Radar Mission", "Kaisen Game - Radarmission"],
++  ["Raging Fighter", "Outburst"],
++  ["Rodland", "Yousei Monogatari - Rod Land"],
++  ["Roger Clemens' MVP Baseball", "MVP Baseball"],
++  ["Rolan's Curse", "Velious - Roland no Majuu"],
++  ["Rolan's Curse II", "Velious II - Fukushuu no Jashin"],
++  ["Samurai Shodown", "Nettou Samurai Spirits"],
++  ["Sea Battle", "Bataille Navale", "Schiffe Versenken"],
++  ["Serpent", "Kakomunja"],
++  ["Simpsons, The - Bart & the Beanstalk", "Simpsons, The - Bart no Jack to Mame no Ki"],
++  ["Snoopy's Magic Show", "Snoopy - Magic Show"],
++  ["Snow Bros. Jr.", "Snow Brothers"],
++  ["Soccer Mania", "Soccer Boy"],
++  ["Spanky's Quest", "Lucky Monkey"],
++  ["Speedy Gonzales", "Soreyuke! Speedy Gonzales"],
++  ["Spirit of F-1, The", "World Circuit Series", "F-1 Spirit"],
++  ["Splitz", "Splitz - Nigaoe 15 Game"],
++  ["Spot - The Cool Adventure", "Spot - Cool Adventure"],
++  ["Spot - The Video Game", "Spot"],
++  ["Spy vs Spy - Operation Boobytrap", "Trappers Tengoku - Spy vs Spy"],
++  ["Square Deal - The Game of Two-Dimensional Poker", "Cadillac II"],
++  ["Stop That Roach!", "Hoi Hoi - Game Boy Ban"],
++  ["Sumo Fighter", "Sumou Fighter - Toukaidou Basho"],
++  ["Sunsoft Grand Prix", "F1 Boy"],
++  ["Super Kick Off", "Pro Soccer"],
++  ["Super Mario Land 2 - 6 Golden Coins", "Super Mario Land 2 - 6-tsu no Kinka"],
++  ["Sword of Hope, The", "Selection - Erabareshi Mono"],
++  ["Sword of Hope II, The", "Selection II - Ankoku no Fuuin"],
++  ["Tail 'Gator", "Shippo de Bun"],
++  ["Tamagotchi", "Game de Hakken!! Tamagotchi"],
++  ["Tasmania Story", "Tasmania Monogatari"],
++  ["Tecmo Bowl", "Tecmo Bowl GB"],
++  ["Teenage Mutant Ninja Turtles - Fall of the Foot Clan", "Teenage Mutant Hero Turtles - Fall of the Foot Clan", "Teenage Mutant Ninja Turtles"],
++  ["Teenage Mutant Ninja Turtles II - Back from the Sewers", "Teenage Mutant Hero Turtles II - Back from the Sewers", "Teenage Mutant Ninja Turtles 2"],
++  ["Teenage Mutant Ninja Turtles III - Radical Rescue", "Teenage Mutant Hero Turtles III - Radical Rescue", "Teenage Mutant Ninja Turtles 3 - Turtles Kikiippatsu"],
++  ["Tetris 2", "Tetris Flash"],
++  ["Tetris Attack", "Yoshi no Panepon"],
++  ["Tetris Blast", "Super Bombliss"],
++  ["Tiny Toon Adventures - Babs' Big Break", "Tiny Toon Adventures"],
++  ["Tiny Toon Adventures 2 - Montana's Movie Madness", "Tiny Toon Adventures 2 - Buster Bunny no Kattobi Daibouken"],
++  ["Tiny Toon Adventures - Wacky Sports", "Tiny Toon Adventures 3 - Dokidoki Sport Festival"],
++  ["Tip Off", "GB Basketball"],
++  ["Tom & Jerry", "Tom to Jerry"],
++  ["Tom and Jerry - Frantic Antics!", "Tom to Jerry Part 2"],
++  ["Top Rank Tennis", "Top Ranking Tennis"],
++  ["Track & Field", "Konamic Sports in Barcelona"],
++  ["Track Meet", "Track Meet - Mezase! Barcelona", "Litti's Summer Sports"],
++  ["Trax", "Totsugeki! Ponkotsu Tank"],
++  ["Turn and Burn - The F-14 Dogfight Simulator", "Phantom Air Mission"],
++  ["Ultima - Runes of Virtue", "Ultima - Ushinawareta Runes"],
++  ["Ultima - Runes of Virtue II", "Ultima - Ushinawareta Runes 2"],
++  ["Wheel of Fortune", "Gluecksrad"],
++  ["Wild Snake", "Super Snakey"],
++  ["World Heroes 2 Jet", "Nettou World Heroes 2 Jet"],
++  ["Xenon 2 - Megablast", "Xenon 2"],
++  ["Yoshi", "Mario & Yoshi", "Yoshi no Tamago"],
++  ["Yoshi's Cookie", "Yoshi no Cookie"]
++]
 diff --git a/static/datasets/MegaDrive/codes.json b/static/datasets/MegaDrive/codes.json
 new file mode 100644
 index 0000000..286f7fd
