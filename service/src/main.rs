@@ -2,6 +2,7 @@
 //! sends it the player's input and shows what it draws.
 
 mod app;
+mod arrange;
 mod canvas;
 mod device;
 mod font;

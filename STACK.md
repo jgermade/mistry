@@ -33,6 +33,7 @@ where `ROOT` is a folder laid out like the SD card.
 ## Boundaries
 
 - Never move, rename or delete anything in `games/`, `saves/` or `savestates/`.
-- The web server is off until the player turns it on, needs a PIN, and can only add files to `games/`.
+- The web server is off until the player turns it on, needs a PIN, and can only add files to `games/`. Putting a system
+  in order (`service/src/arrange.rs`) also only adds: it makes new zips and leaves the files they are made of.
 - Never replace `/media/fat/MiSTer`. Back up `MiSTer.ini` before editing it.
 - Never load a core unless the MiSTer is in the menu: somebody may be playing.

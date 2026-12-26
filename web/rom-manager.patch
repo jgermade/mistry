@@ -40,10 +40,10 @@ index 0000000..835a41c
 +</div>
 diff --git a/src/helpers/mister-library.test.ts b/src/helpers/mister-library.test.ts
 new file mode 100644
-index 0000000..1019233
+index 0000000..4fd5442
 --- /dev/null
 +++ b/src/helpers/mister-library.test.ts
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,65 @@
 +import { describe, expect, it } from 'vitest';
 +import { factsOf, fileOfGame, groupGames, groupWith, plainTitle, misterGameOf, type MisterGame, readShowAll, treeGameOf, writeShowAll } from './mister-library';
 +import type { WizardNode } from './wizard-tree';
@@ -96,6 +96,9 @@ index 0000000..1019233
 +    expect(tetris).toMatchObject({ files: [c], versions: 1, cover: null });
 +    expect(groupWith([a, b, c, d], a).files).toEqual([a, b, d]);
 +    expect(groupWith(undefined, a).files).toEqual([a]);
++    // The same inside is a copy, whatever its title.
++    const copies = [{ ...a, crc: 'A1' }, { ...b, crc: 'A1' }, { ...d, crc: 'B2' }];
++    expect(groupWith(copies, copies[0]).versions).toBe(1);
 +  });
 +
 +  it('remembers which systems to show', () => {
@@ -108,10 +111,10 @@ index 0000000..1019233
 +});
 diff --git a/src/helpers/mister-library.ts b/src/helpers/mister-library.ts
 new file mode 100644
-index 0000000..de897e1
+index 0000000..62e563c
 --- /dev/null
 +++ b/src/helpers/mister-library.ts
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,131 @@
 +import type { WizardGame, WizardNode } from './wizard-tree';
 +
 +/** A game as Mistry lists it. The path starts at the folder of its system and may go into a zip. */
@@ -185,6 +188,17 @@ index 0000000..de897e1
 +
 +const factCount = (game: MisterGame) => game.facts.filter(Boolean).length;
 +
++/** Copies share the title, or what they have inside. */
++function versionsIn(files: readonly MisterGame[]): number {
++  const seen = new Set<string>();
++  return files.filter((file) => {
++    const marks = [file.title.toLowerCase(), file.bare ?? file.crc].filter((mark) => mark !== null);
++    const copy = marks.some((mark) => seen.has(mark));
++    marks.forEach((mark) => seen.add(mark));
++    return !copy;
++  }).length;
++}
++
 +function groupOf(files: MisterGame[]): MisterGroup {
 +  const best = files.reduce((a, b) => (factCount(b) > factCount(a) || (factCount(b) === factCount(a) && b.cover && !a.cover) ? b : a));
 +  return {
@@ -193,7 +207,7 @@ index 0000000..de897e1
 +    cover: best.cover ?? files.find((file) => file.cover)?.cover ?? null,
 +    best,
 +    files,
-+    versions: new Set(files.map((file) => file.title.toLowerCase())).size,
++    versions: versionsIn(files),
 +  };
 +}
 +
@@ -234,13 +248,13 @@ index 0000000..de897e1
 +}
 diff --git a/src/helpers/mister-plan.test.ts b/src/helpers/mister-plan.test.ts
 new file mode 100644
-index 0000000..85d7259
+index 0000000..14f80b1
 --- /dev/null
 +++ b/src/helpers/mister-plan.test.ts
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,63 @@
 +import { describe, expect, it } from 'vitest';
 +import type { MisterGame } from './mister-library';
-+import { planOf, planText, type Known } from './mister-plan';
++import { planOf, planText, zipsToMake, type Known } from './mister-plan';
 +
 +const game = (path: string, crc: string | null, bare: string | null = null): MisterGame => ({
 +  title: path, group: path, path, crc, bare, cover: null, facts: ['', '', '', ''],
@@ -260,9 +274,9 @@ index 0000000..85d7259
 +      {
 +        name: 'Mario.zip',
 +        files: [
-+          { from: 'pack.zip/mario_e.nes', to: 'Mario (Europe).nes', sure: true },
-+          { from: 'm.bin', to: 'Mario (USA).nes', sure: true },
-+          { from: 'Mario Hack.nes', to: 'Mario Hack.nes', sure: false },
++          { from: 'pack.zip/mario_e.nes', to: 'Mario (Europe).nes', sure: true, crc: 'X2' },
++          { from: 'm.bin', to: 'Mario (USA).nes', sure: true, crc: 'A1' },
++          { from: 'Mario Hack.nes', to: 'Mario Hack.nes', sure: false, crc: 'H1' },
 +        ],
 +      },
 +    ]);
@@ -273,7 +287,7 @@ index 0000000..85d7259
 +
 +  it('keeps one of each, and leaves what it does not know', () => {
 +    const plan = planOf([game('p.zip/m.nes', 'A1'), game('Mario (USA).nes', 'X1', 'A1'), game('odd.nes', 'Z'), game('q.zip/odd2.nes', 'Z'), game('CD/Mario.cue', null), game('new.nes', null)], know);
-+    expect(plan.originals[0].files).toEqual([{ from: 'Mario (USA).nes', to: 'Mario (USA).nes', sure: true }]);
++    expect(plan.originals[0].files).toEqual([{ from: 'Mario (USA).nes', to: 'Mario (USA).nes', sure: true, crc: 'X1' }]);
 +    expect(plan.repeated).toEqual([{ path: 'p.zip/m.nes', same: 'Mario (USA).nes' }, { path: 'q.zip/odd2.nes', same: 'odd.nes' }]);
 +    expect(plan.left).toEqual(['CD/Mario.cue', 'new.nes', 'odd.nes']);
 +  });
@@ -281,6 +295,18 @@ index 0000000..85d7259
 +  it('never gives two files the same name', () => {
 +    const plan = planOf([game('a/Mario X.nes', '1'), game('b/mario x.nes', '2'), game('c/Mario X.nes', '3')], know);
 +    expect(plan.originals[0].files.map((file) => file.to.toLowerCase())).toEqual(['mario x.nes', 'mario x (2).nes', 'mario x (3).nes']);
++  });
++
++  it('is done once every game is in its zip', () => {
++    const before = [game('pack.zip/mario_e.nes', 'X2', 'A2'), game('Mario (USA).nes', 'A1'), game('micro.nes', 'C1')];
++    const plan = planOf(before, know);
++    expect(zipsToMake(plan).map((zip) => zip.path)).toEqual(['Originals/Mario.zip', `Modern/${plan.modern[0].name}`]);
++    const made = zipsToMake(plan).flatMap(({ path, files }) => files.map((file) => ({ ...before.find((it) => it.path === file.from)!, path: `${path}/${file.to}` })));
++    const after = planOf([...before, ...made], know);
++    expect(zipsToMake(after)).toEqual([]);
++    // What was there before is what could go.
++    expect(after.repeated.map((one) => one.path).sort()).toEqual(before.map((it) => it.path).sort());
++    expect(zipsToMake(planOf([...made, game('Mario New.nes', 'N1')], know)).map((zip) => zip.path)).toEqual(['Originals/Mario.zip']);
 +  });
 +
 +  it('accounts for every file, also as text', () => {
@@ -291,10 +317,10 @@ index 0000000..85d7259
 +});
 diff --git a/src/helpers/mister-plan.ts b/src/helpers/mister-plan.ts
 new file mode 100644
-index 0000000..175f65f
+index 0000000..a15b6c9
 --- /dev/null
 +++ b/src/helpers/mister-plan.ts
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,139 @@
 +/**
 + * How the games of a system would be put in order: one zip per game with all its versions, the
 + * ones of its time in a folder and the ones made later in another. It only says so: nothing here
@@ -318,6 +344,8 @@ index 0000000..175f65f
 +  to: string;
 +  /** False when only its name tells what it is, such as a hack or a translation. */
 +  sure: boolean;
++  /** Of the file as it is. Without it, it cannot be put anywhere. */
++  crc: string | null;
 +}
 +
 +export interface PlanZip {
@@ -334,6 +362,10 @@ index 0000000..175f65f
 +  left: string[];
 +}
 +
++/** Where the zips go, inside the folder of the system. */
++export const FOLDERS = { originals: 'Originals', modern: 'Modern' } as const;
++const IN_ORDER = /^(?:Originals|Modern)\/[^/]+\.zip\//i;
++
 +/** Made after its console was gone, or by its fans. */
 +const MODERN = /\((?:[^)]*, )?(?:Aftermarket|Homebrew)\b/i;
 +
@@ -344,9 +376,9 @@ index 0000000..175f65f
 +/** Discs jump around in their files, which cannot be done inside a zip. */
 +export const isDisc = (path: string) => /\.(?:cue|chd)$/i.test(path);
 +
-+/** The one to keep of several copies: named as in the catalogue, then not inside another zip. */
++/** The one to keep of several copies: in its place already, named as in the catalogue, not inside another zip. */
 +function betterFirst(official: string | undefined) {
-+  const rank = (game: MisterGame) => (official && stemOf(baseOf(game.path)) === stemOf(official) ? 0 : 2) + (/\.zip\//i.test(game.path) ? 1 : 0);
++  const rank = (game: MisterGame) => (IN_ORDER.test(game.path) ? 0 : 4) + (official && stemOf(baseOf(game.path)) === stemOf(official) ? 0 : 2) + (/\.zip\//i.test(game.path) ? 1 : 0);
 +  return (a: MisterGame, b: MisterGame) => rank(a) - rank(b);
 +}
 +
@@ -378,7 +410,7 @@ index 0000000..175f65f
 +    const kind = MODERN.test(official ?? own) ? 'modern' : 'originals';
 +    const name = `${sanitizeName(game)}.zip`;
 +    const zip = zips[kind].get(name.toLowerCase()) ?? { name, files: [] };
-+    zip.files.push({ from: kept.path, to, sure: Boolean(official) });
++    zip.files.push({ from: kept.path, to, sure: Boolean(official), crc: kept.crc });
 +    zips[kind].set(name.toLowerCase(), zip);
 +  }
 +
@@ -399,6 +431,15 @@ index 0000000..175f65f
 +  plan.left.sort(byName);
 +  plan.repeated.sort((a, b) => byName(a.path, b.path));
 +  return plan;
++}
++
++/** The zips that are still to be made, with the path each one gets. */
++export function zipsToMake(plan: Plan): { path: string; files: PlanFile[] }[] {
++  return (['originals', 'modern'] as const).flatMap((kind) =>
++    plan[kind]
++      .map(({ name, files }) => ({ path: `${FOLDERS[kind]}/${name}`, files }))
++      .filter(({ path, files }) => files.some((file) => !file.from.toLowerCase().startsWith(`${path.toLowerCase()}/`))),
++  );
 +}
 +
 +/** The plan as text, to read it calmly or to look for something. */
@@ -575,10 +616,10 @@ index 9e21ce5..3c7c83a 100644
  
 diff --git a/src/lib/MisterAdapter.ts b/src/lib/MisterAdapter.ts
 new file mode 100644
-index 0000000..82df45d
+index 0000000..c856749
 --- /dev/null
 +++ b/src/lib/MisterAdapter.ts
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,149 @@
 +import type { ByteRange, VFSAdapter, VFSListEntry, VFSStat } from '@cloudauthn/vfs-sync';
 +import type { MisterGame, MisterSystem } from '../helpers/mister-library';
 +
@@ -665,6 +706,12 @@ index 0000000..82df45d
 +
 +  games(system: string): Promise<MisterGame[]> {
 +    return this.json('GET', 'games', { path: system });
++  }
++
++  /** Makes a zip out of games that are on the card already, which stay where they are. */
++  async makeZip(path: string, files: readonly { crc: string | null; from: string; to: string }[]): Promise<{ made: boolean; refused?: string }> {
++    const body = files.map(({ crc, from, to }) => `${crc}\t${from}\t${to}`).join('\n');
++    return (await this.call('POST', 'arrange', { path }, { body })).json();
 +  }
 +
 +  remote(): Promise<RemoteAccess> {
@@ -973,11 +1020,11 @@ index 0000000..b84dcb4
 +}
 diff --git a/src/lib/MisterPlans.ts b/src/lib/MisterPlans.ts
 new file mode 100644
-index 0000000..204a7ab
+index 0000000..e6c1974
 --- /dev/null
 +++ b/src/lib/MisterPlans.ts
-@@ -0,0 +1,23 @@
-+import { isDisc, planOf, type Plan } from '../helpers/mister-plan';
+@@ -0,0 +1,46 @@
++import { isDisc, planOf, zipsToMake, type Plan } from '../helpers/mister-plan';
 +import { cataloguesFor, gameFinder } from './MisterCovers';
 +import type { StorageNode } from './StorageService';
 +
@@ -1000,8 +1047,31 @@ index 0000000..204a7ab
 +    return { game: match.group.title, official: match.file && (match.file.fileName ?? match.file.name) };
 +  });
 +}
++
++export interface Arranged {
++  made: number;
++  /** The zips that could not be made, with why. */
++  refused: string[];
++}
++
++/**
++ * Makes the zips of a plan, one by one. The files they are made of stay where they are, and a zip
++ * that is there already is never replaced, so it can be stopped and started again.
++ */
++export async function arrangeSystem(node: StorageNode, system: string, plan: Plan, onProgress: (done: number, total: number) => void): Promise<Arranged> {
++  const zips = zipsToMake(plan);
++  const result: Arranged = { made: 0, refused: [] };
++  for (const [i, { path, files }] of zips.entries()) {
++    onProgress(i, zips.length);
++    const answer = await node.makeZip(`${system}/${path}`, files);
++    if (answer.refused) result.refused.push(answer.refused);
++    else if (answer.made) result.made += 1;
++  }
++  onProgress(zips.length, zips.length);
++  return result;
++}
 diff --git a/src/lib/StorageService.ts b/src/lib/StorageService.ts
-index fc1bf41..3d78099 100644
+index fc1bf41..eb51255 100644
 --- a/src/lib/StorageService.ts
 +++ b/src/lib/StorageService.ts
 @@ -8,6 +8,10 @@ import {
@@ -1058,7 +1128,7 @@ index fc1bf41..3d78099 100644
        .sort((left, right) => {
          if (left.kind !== right.kind) return left.kind === 'directory' ? -1 : 1;
          return left.name.localeCompare(right.name);
-@@ -196,6 +204,26 @@ export class StorageNode {
+@@ -196,6 +204,32 @@ export class StorageNode {
      return this.requireNode().readStream(path);
    }
  
@@ -1070,6 +1140,12 @@ index fc1bf41..3d78099 100644
 +  /** The systems with games, when this library is on a MiSTer. */
 +  async misterSystems(): Promise<MisterSystem[]> {
 +    return this.adapter instanceof MisterAdapter ? this.adapter.systems() : [];
++  }
++
++  /** Puts games of a MiSTer together in a new zip, see `MisterPlans`. */
++  async makeZip(...zip: Parameters<MisterAdapter['makeZip']>): Promise<{ made: boolean; refused?: string }> {
++    if (!(this.adapter instanceof MisterAdapter)) throw new Error('Not on a MiSTer');
++    return this.adapter.makeZip(...zip);
 +  }
 +
 +  /** The CRC32 of a file when its storage can work it out by itself. */
@@ -1102,7 +1178,7 @@ index 7926a9f..d62d7cb 100644
  /** The launcher's root, same origin: rom-manager sits at `/roms/` under it. */
  export const LAUNCHER_BASE = '/';
 diff --git a/src/lib/messages/en.yaml b/src/lib/messages/en.yaml
-index 09a2005..bd2198e 100644
+index 09a2005..91ae7c1 100644
 --- a/src/lib/messages/en.yaml
 +++ b/src/lib/messages/en.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -1121,7 +1197,7 @@ index 09a2005..bd2198e 100644
    key: 'System key'
    medium:
      disc: 'Disc System'
-@@ -402,6 +404,65 @@ mobile:
+@@ -402,6 +404,73 @@ mobile:
    versions: '{count} files'
    oneVersion: '1 file'
  
@@ -1166,8 +1242,16 @@ index 09a2005..bd2198e 100644
 +plan:
 +  open: 'Put in order…'
 +  title: 'Order for {system}'
-+  nothingMoves: 'It is only a proposal: nothing is moved or renamed.'
++  nothingMoves: 'One zip per game. Your files are never moved, renamed or deleted.'
 +  save: 'Save as text'
++  make: 'Make the zips…'
++  makeSure: '{zips} new zips will be made. Your files stay where they are, so meanwhile the games take up twice the space and show up twice in the lists.'
++  makeYes: 'Make them'
++  makeNo: 'Not now'
++  making: 'Making the zips… {done} of {total}. Keep this page open.'
++  made: '{made} zips made and checked. The files they come from are still where they were.'
++  refused: 'These could not be made:'
++  inOrder: 'Already in its zip'
 +  reading: 'Finding out what each file is… {done} of {total}'
 +  originals: 'Originals'
 +  modern: 'Modern'
@@ -1187,7 +1271,7 @@ index 09a2005..bd2198e 100644
  errors:
    library: "Could not open this browser's library"
    sync: 'Could not sync with the library'
-@@ -437,6 +498,8 @@ progress:
+@@ -437,6 +506,8 @@ progress:
    copyingOf: 'Copying {file} ({done} of {total})…'
    adding: 'Adding {file}…'
    addingOf: 'Adding {file} ({done} of {total})…'
@@ -1197,7 +1281,7 @@ index 09a2005..bd2198e 100644
  modal:
    confirm: 'Confirm'
 diff --git a/src/lib/messages/es.yaml b/src/lib/messages/es.yaml
-index 9bce088..9be05c3 100644
+index 9bce088..970f5ab 100644
 --- a/src/lib/messages/es.yaml
 +++ b/src/lib/messages/es.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -1216,7 +1300,7 @@ index 9bce088..9be05c3 100644
    key: 'Clave del Sistema'
    medium:
      disc: 'Sistema de disco'
-@@ -401,6 +403,65 @@ mobile:
+@@ -401,6 +403,73 @@ mobile:
    versions: '{count} archivos'
    oneVersion: '1 archivo'
  
@@ -1261,8 +1345,16 @@ index 9bce088..9be05c3 100644
 +plan:
 +  open: 'Ordenar…'
 +  title: 'Orden para {system}'
-+  nothingMoves: 'Es solo una propuesta: no se mueve ni se renombra nada.'
++  nothingMoves: 'Un zip por juego. Tus archivos no se mueven, ni se renombran, ni se borran.'
 +  save: 'Guardar como texto'
++  make: 'Crear los zips…'
++  makeSure: 'Se crearán {zips} zips nuevos. Tus archivos se quedan donde están, así que mientras tanto los juegos ocupan el doble y salen repetidos en las listas.'
++  makeYes: 'Crearlos'
++  makeNo: 'Ahora no'
++  making: 'Creando los zips… {done} de {total}. No cierres esta página.'
++  made: '{made} zips creados y comprobados. Los archivos de los que salen siguen donde estaban.'
++  refused: 'Estos no se han podido crear:'
++  inOrder: 'Ya está en su zip'
 +  reading: 'Averiguando qué es cada archivo… {done} de {total}'
 +  originals: 'Originales'
 +  modern: 'Modernos'
@@ -1282,7 +1374,7 @@ index 9bce088..9be05c3 100644
  errors:
    openFolder: 'No se ha podido abrir la carpeta'
    library: 'No se ha podido abrir la biblioteca de este navegador'
-@@ -436,6 +497,8 @@ progress:
+@@ -436,6 +505,8 @@ progress:
    copyingOf: 'Copiando {file} ({done} de {total})…'
    adding: 'Añadiendo {file}…'
    addingOf: 'Añadiendo {file} ({done} de {total})…'
@@ -1292,7 +1384,7 @@ index 9bce088..9be05c3 100644
  modal:
    confirm: 'Confirmar'
 diff --git a/src/styles/index.css b/src/styles/index.css
-index c3e278e..184dfab 100644
+index c3e278e..770146e 100644
 --- a/src/styles/index.css
 +++ b/src/styles/index.css
 @@ -3342,6 +3342,11 @@ code {
@@ -1307,7 +1399,7 @@ index c3e278e..184dfab 100644
    .explorer-title {
      font-size: 1.1rem;
    }
-@@ -3393,3 +3398,668 @@ code {
+@@ -3393,3 +3398,676 @@ code {
      padding: 0.25rem 0.75rem;
    }
  }
@@ -1888,6 +1980,14 @@ index c3e278e..184dfab 100644
 +  font-size: 0.78rem;
 +}
 +
++.plan-make {
++  padding: 0.8rem 1.2rem 0.4rem;
++}
++
++.plan-make p {
++  margin: 0 0 0.6rem;
++}
++
 +.plan-body {
 +  display: grid;
 +  gap: 0.9rem;
@@ -2288,31 +2388,39 @@ index 0000000..036c259
 +</div>
 diff --git a/src/views/MisterPlan.html b/src/views/MisterPlan.html
 new file mode 100644
-index 0000000..1833349
+index 0000000..76c26c1
 --- /dev/null
 +++ b/src/views/MisterPlan.html
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,96 @@
 +<!--
-+  How the games of a system would be put in order. It is only shown: nothing is moved.
-+  Events: close.
-+  `plan` is undefined while it is worked out, and `progress` then says how far it is.
++  How the games of a system would be put in order, and the button that makes the zips.
++  Events: close, make.
++  `plan` is undefined while it is worked out, and `progress` then says how far it is. `making` is
++  the same for the zips, and `arranged` what came of it.
 +-->
-+<script :setup="{ system, plan = undefined, progress = undefined, failed = undefined }" lang="ts">
-+  const [Icon, { planText }, { t }] = await $importAll(['../components/Icon.html', '../helpers/mister-plan', '../lib/ui-state'])
++<script :setup="{ system, plan = undefined, progress = undefined, failed = undefined, making = undefined, arranged = undefined }" lang="ts">
++  const [Icon, { planText, zipsToMake }, { t }] = await $importAll(['../components/Icon.html', '../helpers/mister-plan', '../lib/ui-state'])
 +
 +  const PARTS = ['originals', 'modern', 'repeated', 'left']
 +  /** More rows than this make the page slow; the text has them all. */
 +  const SHOWN = 300
 +  let part = 'originals'
 +  let query = ''
++  let asking = false
 +
 +  const has = (text: string) => text.toLowerCase().includes(query.trim().toLowerCase())
 +  const filesIn = (zips: any[]) => zips.reduce((sum: number, zip: any) => sum + zip.files.length, 0)
++  $: toMake = plan ? zipsToMake(plan) : []
++  $: pending = new Set(toMake.flatMap((zip: any) => zip.files.map((file: any) => file.from)))
 +  $: isZips = part === 'originals' || part === 'modern'
 +  $: rows = !plan ? [] : isZips
 +    ? plan[part].filter((zip: any) => has(zip.name) || zip.files.some((file: any) => has(file.from) || has(file.to)))
 +    : part === 'repeated' ? plan.repeated.filter((one: any) => has(one.path) || has(one.same)) : plan.left.filter(has)
 +
++  const make = () => {
++    asking = false
++    $emit('make')
++  }
 +  const save = () => {
 +    const titles = { originals: t('plan.originals'), modern: t('plan.modern'), repeated: t('plan.repeated'), left: t('plan.left'), unsure: t('plan.unsure') }
 +    const url = URL.createObjectURL(new Blob([planText(plan, titles)], { type: 'text/plain' }))
@@ -2333,10 +2441,23 @@ index 0000000..1833349
 +  </header>
 +
 +  <p :if="failed" class="mister-empty" role="alert">{{ failed }}</p>
-+  <p :elseif="!plan" class="mister-empty" role="status">
++  <div :if="plan && (making || arranged || toMake.length > 0)" class="plan-make" role="status">
++    <p :if="making">{{ t('plan.making', { done: String(making.done), total: String(making.total) }) }}</p>
++    <div :elseif="asking">
++      <p>{{ t('plan.makeSure', { zips: String(toMake.length) }) }}</p>
++      <button class="mister-button" @click="make()">{{ t('plan.makeYes') }}</button>
++      <button class="mister-button" @click="asking = false">{{ t('plan.makeNo') }}</button>
++    </div>
++    <div :else>
++      <p :if="arranged">{{ t('plan.made', { made: String(arranged.made) }) }}</p>
++      <p :if="arranged?.refused.length">{{ t('plan.refused') }} {{ arranged.refused.slice(0, 5).join(' · ') }}</p>
++      <button :if="toMake.length > 0" class="mister-button" @click="asking = true">{{ t('plan.make') }}</button>
++    </div>
++  </div>
++  <p :if="!failed && !plan" class="mister-empty" role="status">
 +    {{ progress && progress.total > 0 ? t('plan.reading', { done: String(progress.done), total: String(progress.total) }) : t('mobile.reading') }}
 +  </p>
-+  <div :else class="plan-body">
++  <div :if="!failed && plan" class="plan-body">
 +    <div class="plan-parts" role="group" :aria-label="t('plan.title', { system: system.name })">
 +      <button :each="one in PARTS" :key="one" :class="part === one ? 'on' : ''" :aria-pressed="part === one ? 'true' : 'false'" @click="part = one">
 +        <strong>{{ plan[one].length }}</strong>
@@ -2351,7 +2472,7 @@ index 0000000..1833349
 +        <strong>{{ zip.name }}</strong>
 +        <div :each="file in zip.files" :key="file.from" class="plan-file">
 +          <span>{{ file.to }}<em :if="!file.sure">{{ t('plan.unsure') }}</em></span>
-+          <small>{{ file.from }}</small>
++          <small>{{ pending.has(file.from) ? file.from : t('plan.inOrder') }}</small>
 +        </div>
 +      </li>
 +    </ul>
@@ -2507,7 +2628,7 @@ index 0000000..ca67d82
 +  </ul>
 +</div>
 diff --git a/src/views/MobilePanels.html b/src/views/MobilePanels.html
-index 945a4cb..af6b159 100644
+index 945a4cb..29afd25 100644
 --- a/src/views/MobilePanels.html
 +++ b/src/views/MobilePanels.html
 @@ -8,18 +8,26 @@
@@ -2611,7 +2732,7 @@ index 945a4cb..af6b159 100644
        <p :elseif="systems.length === 0" class="mobile-empty">{{ t('mobile.noSystems') }}</p>
        <ul :else class="mobile-list">
          <li :each="system in systems" :key="system">
-@@ -182,6 +223,26 @@
+@@ -182,6 +223,29 @@
  
      <section class="mobile-panel" data-panel="games">
        <p :if="!state.system" class="mobile-empty">{{ t('mobile.pickSystem') }}</p>
@@ -2621,6 +2742,9 @@ index 945a4cb..af6b159 100644
 +        :plan="ordering.plan"
 +        :progress="ordering.progress"
 +        :failed="ordering.failed"
++        :making="ordering.making"
++        :arranged="ordering.arranged"
++        @make="$emit('make-zips')"
 +        @close="$emit('plan', undefined)"
 +      />
 +      <MisterSystem
@@ -2638,7 +2762,7 @@ index 945a4cb..af6b159 100644
        <p :elseif="!groupedRows.has(state.system)" class="mobile-empty">{{ t('mobile.reading') }}</p>
        <p :elseif="games.length === 0" class="mobile-empty">{{ t('mobile.noGames') }}</p>
        <ul :else class="mobile-list">
-@@ -202,6 +263,7 @@
+@@ -202,6 +266,7 @@
  
      <section class="mobile-panel" data-panel="game">
        <slot :if="game"></slot>
@@ -2680,7 +2804,7 @@ index f71f274..4a2576e 100644
        <div :if="storage?.usage != null && storage.quota != null" class="prefs-storage-meter" aria-hidden="true">
          <span :style="`width: ${Math.min(100, (storage.usage / storage.quota) * 100)}%`"></span>
 diff --git a/src/views/ROMExplorer.html b/src/views/ROMExplorer.html
-index 975da44..aa96b19 100644
+index 975da44..7051229 100644
 --- a/src/views/ROMExplorer.html
 +++ b/src/views/ROMExplorer.html
 @@ -14,13 +14,16 @@
@@ -2718,7 +2842,7 @@ index 975da44..aa96b19 100644
      /** Object URLs minted for local covers, revoked when they are replaced. */
      objectUrls: string[] = []
      /** Persisted handles restored from IndexedDB on startup. */
-@@ -215,6 +221,180 @@
+@@ -215,6 +221,204 @@
    }
    $: cacheCovers(activeNode, game, records)
  
@@ -2807,11 +2931,15 @@ index 975da44..aa96b19 100644
 +    }
 +  }
 +
-+  /** Putting a system in order: for now only how it would be. */
-+  let ordering: { system: string; plan?: Plan; progress?: { done: number; total: number }; failed?: string } | undefined = undefined
++  /** Putting a system in order: how it would be, and making it so. */
++  type Progress = { done: number; total: number }
++  let ordering: { system: string; plan?: Plan; progress?: Progress; failed?: string; making?: Progress; arranged?: { made: number; refused: string[] } } | undefined = undefined
++  /** The system whose zips are being made, also after leaving its page. */
++  let making: string | undefined = undefined
 +  const showPlan = async (system: string) => {
 +    const node = activeNode
 +    if (!node) return
++    if (making === system && ordering?.system === system) return
 +    ordering = { system }
 +    // Another one, or none, may be on screen by the time it is ready.
 +    const tell = (news: object) => { if (ordering?.system === system) ordering = { ...$toRaw(ordering), ...news } }
@@ -2821,6 +2949,26 @@ index 975da44..aa96b19 100644
 +      void loadGames(system, true)
 +    } catch (err) {
 +      tell({ failed: err instanceof Error ? err.message : String(err) })
++    }
++  }
++
++  const makeZips = async () => {
++    const [node, order] = [activeNode, $toRaw(ordering)]
++    if (!node || !order?.plan || making) return
++    const system = order.system
++    making = system
++    const tell = (news: object) => { if (ordering?.system === system) ordering = { ...$toRaw(ordering), ...news } }
++    try {
++      const { arrangeSystem, planSystem } = await import('../lib/MisterPlans')
++      const arranged = await arrangeSystem(node, system, order.plan, (done: number, total: number) => tell({ making: { done, total } }))
++      tell({ plan: await planSystem(node, system, () => {}), making: undefined, arranged })
++      // The systems and the lists on screen are asked for again.
++      mediaVersion += 1
++    } catch (err) {
++      tell({ making: undefined })
++      storeService.setError(err instanceof Error ? err.message : String(err))
++    } finally {
++      making = undefined
 +    }
 +  }
 +
@@ -2899,7 +3047,7 @@ index 975da44..aa96b19 100644
    const releaseCovers = () => {
      for (const url of book.objectUrls) URL.revokeObjectURL(url)
      book.objectUrls = []
-@@ -966,7 +1146,8 @@
+@@ -966,7 +1170,8 @@
        editing = false
        notice = undefined
        organize = undefined
@@ -2909,7 +3057,7 @@ index 975da44..aa96b19 100644
      })
  
    /** A game picked in the phone panels: loaded the way the tree loads one. */
-@@ -1022,8 +1203,13 @@
+@@ -1022,8 +1227,13 @@
        const node = storageService.createNodeInstance()
        await node.initializeLibrary()
        storageNodes = new Map(storageNodes).set(LIBRARY_ORIGIN_ID, node)
@@ -2924,7 +3072,7 @@ index 975da44..aa96b19 100644
      } catch (err) {
        storeService.setError(err instanceof Error ? err.message : t('errors.library'))
      }
-@@ -1095,6 +1281,18 @@
+@@ -1095,6 +1305,19 @@
        :known-systems="ui.knownSystems"
        :grouped-rows="groupedRows"
        :region-order="regionOrder"
@@ -2938,12 +3086,13 @@ index 975da44..aa96b19 100644
 +      :ordering="ordering"
 +      :unordered="DISCS"
 +      @plan="$event.detail ? showPlan($event.detail) : (ordering = undefined)"
++      @make-zips="makeZips()"
 +      @games-needed="loadGames($event.detail)"
 +      @fetch-covers="fetchCovers($event.detail)"
        @grouping-needed="groupingNeeded($event.detail)"
        @pick-game="panelGame($event.detail)"
      >
-@@ -1103,6 +1301,8 @@
+@@ -1103,6 +1326,8 @@
          :game="detailsGame"
          :folder="folder"
          :wizard-folder="wizardFolder"
@@ -2952,7 +3101,7 @@ index 975da44..aa96b19 100644
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1111,9 +1311,10 @@
+@@ -1111,9 +1336,10 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"
@@ -2965,7 +3114,7 @@ index 975da44..aa96b19 100644
          :mods="gameMods?.mods ?? []"
          :mod-actions="modActions"
          @edit="editing = true"
-@@ -1135,10 +1336,13 @@
+@@ -1135,10 +1361,13 @@
        :can-group="canGroup"
        :is-grouped="isGrouped"
        :grouped-rows="groupedRows"
@@ -2982,7 +3131,7 @@ index 975da44..aa96b19 100644
        @game-change="gameChange($event.detail)"
        @folder-change="folder = $event.detail ?? undefined"
        @visible-change="visibleChange($event.detail)"
-@@ -1150,12 +1354,48 @@
+@@ -1150,12 +1379,48 @@
      />
  
      <!-- The pane takes files from outside: an image for the game on screen, or anything for the folder picked. -->
@@ -3019,7 +3168,7 @@ index 975da44..aa96b19 100644
 +        @plan="showPlan(misterPlace.id)"
 +        @fetch-covers="fetchCovers(misterPlace.id)"
 +      />
-+      <MisterPlan :elseif="atSystem" :system="misterPlace" :plan="ordering.plan" :progress="ordering.progress" :failed="ordering.failed" @close="ordering = undefined" />
++      <MisterPlan :elseif="atSystem" :system="misterPlace" :plan="ordering.plan" :progress="ordering.progress" :failed="ordering.failed" :making="ordering.making" :arranged="ordering.arranged" @make="makeZips()" @close="ordering = undefined" />
 +      <MisterGameView :elseif="lone && misterPlace" :system="misterPlace" :game="lone" :group="loneGroup" :facts="gameFacts" :opens-file="true" @pick-version="openMisterGame(misterPlace.id, $event.detail)" @select-file="openLoneFile(misterPlace.id, $event.detail)" />
        <RomDetails
 +        :else
@@ -3032,7 +3181,7 @@ index 975da44..aa96b19 100644
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1164,9 +1404,10 @@
+@@ -1164,9 +1429,10 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"

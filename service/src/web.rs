@@ -2,7 +2,7 @@
 //!
 //! The page sees one tree. `.meta/` and `.vfs/`, its own notes, live in Mistry's folder;
 //! everything else is `games/`, where files can be added but never changed, moved or
-//! deleted. Every request needs the PIN once; it is in `mistry/web_pin`. The ones that come
+//! deleted, not even to put a system in order: that makes new zips, see `arrange`. Every request needs the PIN once; it is in `mistry/web_pin`. The ones that come
 //! through the tunnel of `remote` do not: signing in there is what lets them pass.
 
 use std::collections::{HashMap, HashSet};
@@ -15,10 +15,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::library::{self, Covers, Encyclopedia, System, SYSTEMS};
+use crate::arrange::{self, Wanted};
+use crate::library::{self, Covers, Encyclopedia, Game, System, SYSTEMS};
 use crate::remote::{Address, Remote};
 use crate::watch::{News, Watch};
-use crate::zip::{self, Zip};
+use crate::zip::{self, Sums, Zip};
 
 pub const PORT: u16 = 8779;
 const CONNECTIONS: usize = 24;
@@ -38,6 +39,8 @@ struct Site {
     uploads: AtomicU64,
     remote: Remote,
     index: Mutex<Index>,
+    /// One zip at a time: the card is slow, and the memory little.
+    arranging: Mutex<()>,
 }
 
 /// What is known of the systems, ready to send.
@@ -202,6 +205,7 @@ impl Site {
             uploads: AtomicU64::new(0),
             remote: Remote::new(root, random_hex(16)?),
             index: Mutex::new(Index { watch: Watch::new(root.join("games")), known: HashMap::new() }),
+            arranging: Mutex::new(()),
         })
     }
 
@@ -325,6 +329,7 @@ impl Site {
                 fs::create_dir_all(place)?;
                 Ok(Reply::json("true"))
             }
+            ("POST", "arrange") => self.arrange(path, body),
             ("POST", "rename") => {
                 let to = request.query.get("to").map_or("", String::as_str);
                 let ((from, own), (to, to_own)) = (self.place(path)?, self.place(to)?);
@@ -454,9 +459,10 @@ impl Site {
         let mut known = Encyclopedia::default();
         let mut groups = HashSet::new();
         let mut paths = Vec::with_capacity(games.len());
+        let mut names = same_games(&games).into_iter();
         let list = games.iter().map(|(game, sums)| {
             let sum = |crc: Option<u32>| crc.map_or("null".to_string(), |crc| format!("\"{crc:08X}\""));
-            let group = library::group(&game.title);
+            let group = names.next().unwrap_or_default();
             let cover = covers.find(game).map(|name| cover_path(system, name));
             let entry = format!(
                 "{{\"title\":{},\"group\":{},\"path\":{},\"crc\":{},\"bare\":{},\"cover\":{},\"facts\":[{}]}}",
@@ -606,6 +612,39 @@ impl Site {
         Ok(Reply::json("true"))
     }
 
+    /// Makes the zip of a game out of the files that the body lists: CRC32, path in the system and
+    /// name in the zip. They stay where they are.
+    fn arrange(&self, path: &str, body: &mut impl Read) -> Result<Reply, Reply> {
+        let (place, own) = self.place(path)?;
+        let parts: Vec<&str> = path.split('/').collect();
+        let [system, folder, name] = parts[..] else { return Err(Reply::error(400, "bad path")) };
+        let system = SYSTEMS.iter().find(|s| s.id == system && shown(s.id) && !own);
+        let system = system.ok_or_else(|| Reply::error(403, "not the folder of a system"))?;
+        if !arrange::FOLDERS.contains(&folder) || !name.ends_with(".zip") || name.starts_with('.') {
+            return Err(Reply::error(400, "bad path"));
+        }
+        let mut list = String::new();
+        body.take(1 << 20).read_to_string(&mut list)?;
+        let wanted: Option<Vec<Wanted>> = list.lines().map(Wanted::parse).collect();
+        let wanted = wanted.filter(|w| !w.is_empty()).ok_or_else(|| Reply::error(400, "bad list"))?;
+        for Wanted { from, to, .. } in &wanted {
+            self.place(from)?;
+            if to.contains(['/', '\\']) || to.starts_with('.') || !system.zips(from) || !system.zips(to) {
+                return Err(Reply::error(400, "not a game that can go in a zip"));
+            }
+        }
+        let _turn = self.arranging.lock().unwrap_or_else(|e| e.into_inner());
+        let part = place.with_file_name(format!(".{}{PART}", self.uploads.fetch_add(1, Ordering::Relaxed)));
+        match arrange::gather(&system.folder(&self.root), &wanted, &part, &place) {
+            Ok(made) => Ok(Reply::json(format!("{{\"made\":{made}}}"))),
+            // Only about these files, so the others can go on.
+            Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidData) => {
+                Ok(Reply::json(format!("{{\"made\":false,\"refused\":{}}}", quoted(&e.to_string()))))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// The files of the page itself.
     fn page(&self, path: &str) -> Result<Reply, Reply> {
         let path = path.trim_start_matches('/');
@@ -654,6 +693,30 @@ fn unless_known(text: String, headers: &HashMap<String, String>) -> Reply {
     let mut reply = Reply::json(if had { String::new() } else { text });
     reply.status = if had { 304 } else { 200 };
     reply.with("Cache-Control", "private, no-cache").with("ETag", tag)
+}
+
+/// The group of each game: by its title, and with the ones whose copy has another title, as the
+/// files a zip was made of may have.
+fn same_games(games: &[(Game, Option<Sums>)]) -> Vec<String> {
+    let groups: Vec<String> = games.iter().map(|(game, _)| library::group(&game.title)).collect();
+    // Each name leads to another one of the same games, until one that leads to none.
+    let mut leads: HashMap<&str, &str> = HashMap::new();
+    fn last<'a>(leads: &HashMap<&'a str, &'a str>, mut name: &'a str) -> &'a str {
+        while let Some(next) = leads.get(name) {
+            name = next;
+        }
+        name
+    }
+    let mut seen: HashMap<u32, &str> = HashMap::new();
+    for ((_, sums), group) in games.iter().zip(&groups) {
+        let Some(sums) = sums else { continue };
+        let other = seen.entry(sums.bare.unwrap_or(sums.crc)).or_insert(group);
+        let (one, other) = (last(&leads, group), last(&leads, other));
+        if one != other {
+            leads.insert(one, other);
+        }
+    }
+    groups.iter().map(|group| last(&leads, group).to_string()).collect()
 }
 
 /// A cover as the page asks for it.
@@ -897,6 +960,35 @@ mod tests {
         assert_eq!(client.ask("PUT", "/api/file?path=SNES/c.sfc", "", b"rom").0, 403, "no header");
         assert_eq!(fs::read(root.join("games/SNES/new.sfc")).unwrap(), b"rom");
 
+        // Putting in order makes a zip and leaves the rest as it was.
+        fs::write(root.join("games/SNES/Pack.zip"), b"").unwrap();
+        let list = "CBF43926\tF-Zero (USA).sfc\tF-Zero (USA).sfc\n";
+        let arrange = |path: &str, list: &str| {
+            let (status, _, body) =
+                client.ask("POST", &format!("/api/arrange?path={path}"), "X-Mistry: 1\r\n", list.as_bytes());
+            (status, String::from_utf8(body).unwrap())
+        };
+        assert_eq!(arrange("SNES/Originals/F-Zero.zip", list), (200, "{\"made\":true}".into()));
+        assert_eq!(arrange("SNES/Originals/F-Zero.zip", list), (200, "{\"made\":false}".into()));
+        assert!(root.join("games/SNES/F-Zero (USA).sfc").exists());
+        assert!(client.get("/api/games?path=SNES").1.contains("Originals/F-Zero.zip/F-Zero (USA).sfc"));
+        assert!(arrange("SNES/Originals/Other.zip", &list.replace("CB", "00")).1.contains("refused"));
+        for (path, list) in [
+            ("SNES/F-Zero.zip", list),
+            ("SNES/Other/F-Zero.zip", list),
+            ("SNES/Originals/F-Zero.sfc", list),
+            ("SNES/Originals/../../a.zip", list),
+            ("SNES/Originals/a.zip", ""),
+            ("SNES/Originals/a.zip", "CBF43926\t../../MiSTer.sfc\ta.sfc"),
+            ("SNES/Originals/a.zip", "CBF43926\tF-Zero (USA).sfc\tb/a.sfc"),
+            ("SNES/Originals/a.zip", "CBF43926\tF-Zero (USA).sfc\ta.exe"),
+        ] {
+            assert_eq!(arrange(path, list).0, 400, "{path} {list}");
+        }
+        assert_eq!(arrange("Windows/Originals/a.zip", list).0, 403);
+        assert_eq!(arrange("PSX/Originals/a.zip", "CBF43926\ta.cue\ta.cue").0, 400);
+        assert_eq!(fs::read_dir(root.join("games/SNES/Originals")).unwrap().count(), 1);
+
         // Its own notes, in Mistry's folder.
         assert_eq!(client.change("PUT", "/api/file?path=.meta/SNES/a.json", b"{"), 200);
         assert_eq!(client.change("PUT", "/api/file?path=.meta/SNES/a.json&append", b"}"), 200);
@@ -913,6 +1005,17 @@ mod tests {
         assert_eq!(client.change("DELETE", "/api/file?path=.", b""), 400);
         assert_eq!(client.change("DELETE", "/api/file?path=", b""), 403);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn copies_with_another_title_are_the_same_game() {
+        let game = |title: &str, crc: u32| {
+            let game = Game { system: &SYSTEMS[0], title: title.into(), path: String::new() };
+            (game, (crc > 0).then_some(Sums { crc, bare: None }))
+        };
+        let games = [("Bonk (USA)", 1), ("Bonk", 2), ("Bonk 1", 1), ("PC Genjin", 3), ("Kyukyoku", 2), ("Other", 0)];
+        let groups = same_games(&games.map(|(title, crc)| game(title, crc)));
+        assert_eq!(groups, ["bonk", "bonk", "bonk", "pc genjin", "bonk", "other"]);
     }
 
     #[test]

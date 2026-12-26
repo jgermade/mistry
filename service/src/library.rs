@@ -1,4 +1,4 @@
-//! The games on the MiSTer. Read only: nothing under `games/` is ever written.
+//! The games on the MiSTer. Read only: nothing under `games/` is written here.
 
 use std::collections::HashMap;
 use std::fs;
@@ -105,7 +105,7 @@ pub fn system(core: &str) -> Option<&'static System> {
 }
 
 impl System {
-    fn folder(&self, root: &Path) -> PathBuf {
+    pub fn folder(&self, root: &Path) -> PathBuf {
         if self.id == ARCADE {
             root.join(ARCADE)
         } else {
@@ -115,6 +115,11 @@ impl System {
 
     fn entry(&self, name: &str) -> Option<&'static Entry> {
         self.entries.iter().find(|e| has_extension(name, e.extensions))
+    }
+
+    /// Whether a file can go in a zip with others. The core reads discs in pieces, which it cannot do there.
+    pub fn zips(&self, name: &str) -> bool {
+        self.opens_zips() && self.entry(name).is_some_and(|entry| entry.kind == 'f')
     }
 
     /// Zips hold games, except where they are the game.
@@ -179,9 +184,14 @@ impl Game {
 
     fn exists(&self, root: &Path) -> bool {
         // The file, or the zip that holds it.
-        let zip = self.path.to_ascii_lowercase().find(".zip/").map(|i| &self.path[..i + 4]);
-        self.system.folder(root).join(zip.unwrap_or(&self.path)).exists()
+        self.system.folder(root).join(in_zip(&self.path).map_or(&*self.path, |(zip, _)| zip)).exists()
     }
+}
+
+/// The path of a zip and the one inside it, when a game is in one.
+pub fn in_zip(path: &str) -> Option<(&str, &str)> {
+    let end = path.to_ascii_lowercase().find(".zip/")? + 4;
+    Some((&path[..end], &path[end + 1..]))
 }
 
 fn xml_escape(s: &str) -> String {
@@ -278,7 +288,7 @@ pub fn catalogue(root: &Path, system: &'static System) -> Vec<(Game, Option<Sums
             let inside = zips.roms(path, entry, system);
             for (rom, sums) in inside {
                 // A zip with a single game is named after it, usually better than the file inside.
-                let title = if inside.len() == 1 { title } else { stem(rom) };
+                let title = if inside.len() == 1 && !stem(rom).starts_with(title) { title } else { stem(rom) };
                 games.push((Game { system, title: title.to_string(), path: format!("{path}/{rom}") }, Some(*sums)));
             }
         }

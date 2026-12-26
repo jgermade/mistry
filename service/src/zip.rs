@@ -1,7 +1,7 @@
-//! What is inside a zip, and the CRC32 that catalogues know a game by.
+//! What is inside a zip, the CRC32 that catalogues know a game by, and writing zips.
 
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// A CRC32 being worked out.
@@ -27,6 +27,12 @@ impl Crc {
     pub fn value(&self) -> u32 {
         !self.state
     }
+}
+
+fn crc_of(data: &[u8]) -> u32 {
+    let mut crc = Crc::new();
+    crc.add(data);
+    crc.value()
 }
 
 /// The CRC32 of what follows `head`, from the one of both together: `rest` is its length. The rest
@@ -130,7 +136,7 @@ impl Zip {
         }
         file.seek(SeekFrom::Start(start as u64)).ok()?;
         let mut directory = Vec::new();
-        file.by_ref().take(length as u64).read_to_end(&mut directory).ok()?;
+        Read::by_ref(&mut file).take(length as u64).read_to_end(&mut directory).ok()?;
         let mut members = Vec::new();
         let mut at = 0;
         while directory.get(at..at + 4) == Some(b"PK\x01\x02") {
@@ -151,18 +157,31 @@ impl Zip {
         Some(Zip { file, members })
     }
 
-    /// The first bytes of a file inside, up to `length`.
-    fn head(&mut self, index: usize, length: usize) -> Option<Vec<u8>> {
-        let Member { method, packed, at, .. } = self.members[index];
+    /// The bytes of a file inside as they are stored, up to `length`.
+    fn stored(&mut self, index: usize, length: u64) -> Option<Vec<u8>> {
+        let Member { packed, at, .. } = self.members[index];
         let mut header = [0; 30];
         self.file.seek(SeekFrom::Start(at)).ok()?;
         self.file.read_exact(&mut header).ok()?;
         let skip = u16_at(&header, 26)? as i64 + u16_at(&header, 28)? as i64;
         self.file.seek(SeekFrom::Current(skip)).ok()?;
-        // The tables of the packing come first; they and this little fit in far less.
         let mut data = Vec::new();
-        self.file.by_ref().take(packed.min(8192)).read_to_end(&mut data).ok()?;
-        match method {
+        Read::by_ref(&mut self.file).take(packed.min(length)).read_to_end(&mut data).ok()?;
+        Some(data)
+    }
+
+    /// A file inside, to put it in another zip without packing it again.
+    pub fn packed(&mut self, index: usize) -> Option<Packed> {
+        let data = self.stored(index, MOST)?;
+        let Member { crc, size, method, packed, .. } = self.members[index];
+        (data.len() as u64 == packed).then_some(Packed { crc, size, method, data })
+    }
+
+    /// The first bytes of a file inside, up to `length`.
+    fn head(&mut self, index: usize, length: usize) -> Option<Vec<u8>> {
+        // The tables of the packing come first; they and this little fit in far less.
+        let mut data = self.stored(index, 8192)?;
+        match self.members[index].method {
             0 => data.truncate(length),
             8 => data = inflate(&data, length)?,
             _ => return None,
@@ -175,6 +194,80 @@ impl Zip {
         let head = if length > 0 { self.head(index, length).unwrap_or_default() } else { Vec::new() };
         let member = &self.members[index];
         Sums::of(&member.name, member.crc, member.size, &head)
+    }
+}
+
+/// No cartridge is bigger. It is held in memory, of which a MiSTer has little.
+pub const MOST: u64 = 64 << 20;
+
+/// A file as it is kept in a zip.
+pub struct Packed {
+    pub crc: u32,
+    pub size: u64,
+    method: u16,
+    data: Vec<u8>,
+}
+
+impl Packed {
+    pub fn plain(data: Vec<u8>) -> Packed {
+        Packed { crc: crc_of(&data), size: data.len() as u64, method: 0, data }
+    }
+
+    /// Whether it unpacks to what its CRC32 says.
+    pub fn is_whole(&self) -> bool {
+        let right = |data: &[u8]| data.len() as u64 == self.size && crc_of(data) == self.crc;
+        match self.method {
+            0 => right(&self.data),
+            8 if self.size <= MOST => inflate(&self.data, self.size as usize).is_some_and(|data| right(&data)),
+            _ => false,
+        }
+    }
+}
+
+/// Writes a zip, one file after another.
+pub struct Writer<W> {
+    out: W,
+    at: u64,
+    directory: Vec<u8>,
+    count: u16,
+}
+
+impl<W: Write> Writer<W> {
+    pub fn new(out: W) -> Writer<W> {
+        Writer { out, at: 0, directory: Vec::new(), count: 0 }
+    }
+
+    pub fn add(&mut self, name: &str, file: &Packed) -> io::Result<()> {
+        let too_big = |_| io::Error::new(io::ErrorKind::InvalidData, "too big for a zip");
+        let mut about = Vec::new();
+        // Version 2.0, and that the name is UTF-8. The date is the first one there is, so that the
+        // same games always make the same zip.
+        [20, 0x800, file.method, 0, 0x21].iter().for_each(|n: &u16| about.extend(n.to_le_bytes()));
+        about.extend(file.crc.to_le_bytes());
+        for size in [file.data.len() as u64, file.size] {
+            about.extend(u32::try_from(size).map_err(too_big)?.to_le_bytes());
+        }
+        about.extend(u16::try_from(name.len()).map_err(too_big)?.to_le_bytes());
+        about.extend([0; 2]);
+        let header = [b"PK\x03\x04", &about[..], name.as_bytes()].concat();
+        self.out.write_all(&header)?;
+        self.out.write_all(&file.data)?;
+        self.directory.extend([b"PK\x01\x02\x14\0", &about[..], &[0; 10]].concat());
+        self.directory.extend(u32::try_from(self.at).map_err(too_big)?.to_le_bytes());
+        self.directory.extend(name.as_bytes());
+        self.at += (header.len() + file.data.len()) as u64;
+        self.count = self.count.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> io::Result<W> {
+        let start = u32::try_from(self.at).map_err(|_| io::ErrorKind::InvalidData)?;
+        let count = self.count.to_le_bytes();
+        let length = (self.directory.len() as u32).to_le_bytes();
+        self.out.write_all(&self.directory)?;
+        self.out
+            .write_all(&[b"PK\x05\x06\0\0\0\0", &count[..], &count, &length, &start.to_le_bytes(), &[0; 2]].concat())?;
+        Ok(self.out)
     }
 }
 
@@ -335,23 +428,17 @@ mod tests {
     use super::*;
     use std::process::Command;
 
-    fn crc(data: &[u8]) -> u32 {
-        let mut crc = Crc::new();
-        crc.add(data);
-        crc.value()
-    }
-
     #[test]
     fn sums_without_the_header() {
-        assert_eq!(crc(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc_of(b"123456789"), 0xCBF4_3926);
         let game: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(i) >> 7) as u8).collect();
         for length in [0, 1, 16, 512] {
             let whole = [&vec![0x5A; length][..], &game].concat();
-            assert_eq!(crc_after(crc(&whole), &whole[..length], game.len() as u64), crc(&game));
+            assert_eq!(crc_after(crc_of(&whole), &whole[..length], game.len() as u64), crc_of(&game));
         }
         let nes = [b"NES\x1A\x02\x01DiskDude!!".as_slice(), &game].concat();
-        let sums = Sums::of("a.NES", crc(&nes), nes.len() as u64, &nes[..HEAD]);
-        assert_eq!(sums, Sums { crc: crc(&nes), bare: Some(crc(&game)) });
+        let sums = Sums::of("a.NES", crc_of(&nes), nes.len() as u64, &nes[..HEAD]);
+        assert_eq!(sums, Sums { crc: crc_of(&nes), bare: Some(crc_of(&game)) });
         assert_eq!(Sums::of("a.nes", 1, 9, b"no header").bare, None);
         assert_eq!(Sums::of("a.sfc", 1, 1024, &[0; HEAD]).bare, None);
     }
@@ -376,11 +463,11 @@ mod tests {
                 assert_eq!((zip.members[i].name.as_str(), zip.members[i].size), (*name, data.len() as u64));
                 assert_eq!(zip.head(i, HEAD).unwrap(), data[..HEAD.min(data.len())], "{level} {name}");
             }
-            assert_eq!(zip.sums(0), Sums { crc: crc(&nes), bare: Some(crc(&game)) });
-            assert_eq!(zip.sums(1).bare, Some(crc(&[7; 32768])));
+            assert_eq!(zip.sums(0), Sums { crc: crc_of(&nes), bare: Some(crc_of(&game)) });
+            assert_eq!(zip.sums(1).bare, Some(crc_of(&[7; 32768])));
             assert_eq!(zip.sums(2).bare, None);
         }
-        assert_eq!(sums_of(&folder.join("nes.nes")).unwrap(), Sums { crc: crc(&nes), bare: Some(crc(&game)) });
+        assert_eq!(sums_of(&folder.join("nes.nes")).unwrap(), Sums { crc: crc_of(&nes), bare: Some(crc_of(&game)) });
         assert!(Zip::open(&folder.join("nes.nes")).is_none());
         fs::remove_dir_all(&folder).unwrap();
     }
