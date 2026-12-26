@@ -18,7 +18,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use crate::arrange::{self, Progress};
 use crate::library::{self, Covers, Encyclopedia, System, SYSTEMS};
 use crate::remote::{Address, Remote};
-use crate::shelf::same_games;
+use crate::shelf::{mains, same_games};
 use crate::watch::{News, Watch};
 use crate::zip::{self, Zip};
 
@@ -462,22 +462,27 @@ impl Site {
         let mut known = Encyclopedia::default();
         let mut groups = HashSet::new();
         let mut paths = Vec::with_capacity(games.len());
-        let mut names = same_games(&games).into_iter();
-        let list = games.iter().map(|(game, sums)| {
+        let names = same_games(&games);
+        let mains = mains(&games, &names);
+        let list = games.iter().zip(names.iter().zip(mains)).map(|((game, sums), (group, main))| {
             let sum = |crc: Option<u32>| crc.map_or("null".to_string(), |crc| format!("\"{crc:08X}\""));
-            let group = names.next().unwrap_or_default();
             let cover = covers.find(game).map(|name| cover_path(system, name));
+            let inner = sums.as_ref().and_then(|s| s.inner.as_ref()).map_or(String::new(), |inner| {
+                format!(",\"inner\":[{},{}]", quoted(&inner.code), quoted(&inner.title))
+            });
             let entry = format!(
-                "{{\"title\":{},\"group\":{},\"path\":{},\"crc\":{},\"bare\":{},\"cover\":{},\"facts\":[{}]}}",
+                "{{\"title\":{},\"group\":{},\"path\":{},\"crc\":{},\"bare\":{}{}{},\"cover\":{},\"facts\":[{}]}}",
                 quoted(&game.title),
-                quoted(&group),
+                quoted(group),
                 quoted(&game.path),
-                sum(sums.map(|s| s.crc)),
-                sum(sums.and_then(|s| s.bare)),
+                sum(sums.as_ref().map(|s| s.crc)),
+                sum(sums.as_ref().and_then(|s| s.bare)),
+                inner,
+                if main { ",\"main\":true" } else { "" },
                 cover.as_deref().unwrap_or("null"),
                 known.facts(&self.root, game).map(|fact| quoted(&fact)).join(",")
             );
-            groups.insert(group);
+            groups.insert(group.as_str());
             paths.push(cover);
             entry
         });
@@ -573,7 +578,7 @@ impl Site {
         if let Some((system, game)) = system.filter(|_| !own) {
             // Whoever reads the system writes the same file.
             let mut index = self.index.lock().unwrap_or_else(|e| e.into_inner());
-            library::remember_sums(&self.root, system, game, stamp, sums);
+            library::remember_sums(&self.root, system, game, stamp, sums.clone());
             index.known.remove(system.id);
         }
         Ok(Reply::json(format!("\"{:08X}\"", sums.crc)))
@@ -930,7 +935,7 @@ mod tests {
         fs::remove_file(&pack).unwrap();
         assert_eq!(
             client.get("/api/games?path=SNES").1,
-            "[{\"title\":\"F-Zero (USA)\",\"group\":\"f zero\",\"path\":\"F-Zero (USA).sfc\",\"crc\":\"CBF43926\",\"bare\":null,\
+            "[{\"title\":\"F-Zero (USA)\",\"group\":\"f zero\",\"path\":\"F-Zero (USA).sfc\",\"crc\":\"CBF43926\",\"bare\":null,\"main\":true,\
               \"cover\":\".meta/SNES/F-Zero.EU.case.png\",\"facts\":[\"1991\",\"Nintendo\",\"Racing\",\"1\"]}]"
         );
         assert_eq!(client.get("/api/games?path=..").0, 404);

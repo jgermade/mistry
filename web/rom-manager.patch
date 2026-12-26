@@ -40,10 +40,10 @@ index 0000000..835a41c
 +</div>
 diff --git a/src/helpers/mister-library.test.ts b/src/helpers/mister-library.test.ts
 new file mode 100644
-index 0000000..4fd5442
+index 0000000..2b322e1
 --- /dev/null
 +++ b/src/helpers/mister-library.test.ts
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,67 @@
 +import { describe, expect, it } from 'vitest';
 +import { factsOf, fileOfGame, groupGames, groupWith, plainTitle, misterGameOf, type MisterGame, readShowAll, treeGameOf, writeShowAll } from './mister-library';
 +import type { WizardNode } from './wizard-tree';
@@ -96,6 +96,8 @@ index 0000000..4fd5442
 +    expect(tetris).toMatchObject({ files: [c], versions: 1, cover: null });
 +    expect(groupWith([a, b, c, d], a).files).toEqual([a, b, d]);
 +    expect(groupWith(undefined, a).files).toEqual([a]);
++    // Named as on the TV, not as the one with details.
++    expect(groupWith([{ ...a, title: 'Sonic 2 (World)', main: true }, b], b)).toMatchObject({ title: 'Sonic 2', best: b });
 +    // The same inside is a copy, whatever its title.
 +    const copies = [{ ...a, crc: 'A1' }, { ...b, crc: 'A1' }, { ...d, crc: 'B2' }];
 +    expect(groupWith(copies, copies[0]).versions).toBe(1);
@@ -111,10 +113,10 @@ index 0000000..4fd5442
 +});
 diff --git a/src/helpers/mister-library.ts b/src/helpers/mister-library.ts
 new file mode 100644
-index 0000000..62e563c
+index 0000000..3073721
 --- /dev/null
 +++ b/src/helpers/mister-library.ts
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,135 @@
 +import type { WizardGame, WizardNode } from './wizard-tree';
 +
 +/** A game as Mistry lists it. The path starts at the folder of its system and may go into a zip. */
@@ -127,6 +129,10 @@ index 0000000..62e563c
 +  crc: string | null;
 +  /** The same without the header some tools put before the game, if it has one. */
 +  bare?: string | null;
++  /** The code and the title that a Mega Drive game has inside. */
++  inner?: [code: string, title: string];
++  /** The version the TV shows for its group. */
++  main?: true;
 +  /** Its picture in the library, if there is one. */
 +  cover: string | null;
 +  /** Year, maker, genre and players. Any of them may be empty. */
@@ -203,7 +209,7 @@ index 0000000..62e563c
 +  const best = files.reduce((a, b) => (factCount(b) > factCount(a) || (factCount(b) === factCount(a) && b.cover && !a.cover) ? b : a));
 +  return {
 +    key: best.group,
-+    title: plainTitle(best.title),
++    title: plainTitle((files.find((file) => file.main) ?? best).title),
 +    cover: best.cover ?? files.find((file) => file.cover)?.cover ?? null,
 +    best,
 +    files,
@@ -248,10 +254,10 @@ index 0000000..62e563c
 +}
 diff --git a/src/helpers/mister-plan.test.ts b/src/helpers/mister-plan.test.ts
 new file mode 100644
-index 0000000..98d5613
+index 0000000..28b70db
 --- /dev/null
 +++ b/src/helpers/mister-plan.test.ts
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,146 @@
 +import { describe, expect, it } from 'vitest';
 +import type { MisterGame } from './mister-library';
 +import { DEFAULT_LAYOUT, parseLayout, planOf, planText, zipsOf, zipsToMake, type Known, type Layout, type Plan } from './mister-plan';
@@ -309,6 +315,23 @@ index 0000000..98d5613
 +    const there = planOf([game('Originals.zip/Ristar (Europe).smd', 'X1', 'R1')], known);
 +    expect(zipsToMake(there, DEFAULT_LAYOUT)[0].files).toMatchObject([{ to: 'Ristar (Europe).md', crc: 'R1' }]);
 +    expect(zipsToMake(planOf([loose[0], game('Originals.zip/Ristar (Europe).md', 'R1')], known), DEFAULT_LAYOUT)).toEqual([]);
++  });
++
++  it('puts together the names of a game in several countries', () => {
++    const known = (it: MisterGame) => ({ game: it.path.split(' (')[0], official: it.path, same: 'Fatal Fury' });
++    const games = [game('Fatal Fury (USA).md', '1'), game('Garou Densetsu (Japan).md', '2')];
++    expect(planOf(games, known).originals).toMatchObject([{ name: 'Fatal Fury.zip', files: [{ to: 'Fatal Fury (USA).md' }, { to: 'Garou Densetsu (Japan).md' }] }]);
++    expect(planOf(games, known, ['JP', 'EU', 'US']).originals[0].name).toBe('Garou Densetsu.zip');
++  });
++
++  it('names after its game the one that only says it inside', () => {
++    const known = () => ({ game: 'Golden Axe II', unnamed: true });
++    const files = (path: string) => planOf([game(path, '1')], known).originals[0].files[0].to;
++    expect(files('p.zip/G_GAX2.bin')).toBe('Golden Axe II [G_GAX2].bin');
++    expect(files('Originals.zip/Versions/Golden Axe II/Golden Axe II [G_GAX2].bin')).toBe('Golden Axe II [G_GAX2].bin');
++    expect(files('GAX2.zip/golden_axe_ii (E).bin')).toBe('golden_axe_ii (E).bin');
++    const fixed = planOf([game('crisis.gen', '1')], () => ({ game: 'Xeno Crisis', modern: true }));
++    expect([fixed.originals, fixed.modern[0].files[0].to]).toEqual([[], 'crisis.gen']);
 +  });
 +
 +  it('never gives two files the same name', () => {
@@ -383,10 +406,10 @@ index 0000000..98d5613
 +});
 diff --git a/src/helpers/mister-plan.ts b/src/helpers/mister-plan.ts
 new file mode 100644
-index 0000000..5d0536f
+index 0000000..774e1db
 --- /dev/null
 +++ b/src/helpers/mister-plan.ts
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,258 @@
 +/**
 + * How the games of a system would be put in order: one zip per game with all its versions, the
 + * ones of its time in a folder and the ones made later in another. It only says so: nothing here
@@ -403,6 +426,12 @@ index 0000000..5d0536f
 +  game: string;
 +  /** Its name in the catalogue, when the checksum says it is that very release. */
 +  official?: string;
++  /** For the ones with several names, the same in all of them. */
++  same?: string;
++  /** Its own name does not say the game. */
++  unnamed?: boolean;
++  /** Every release of the game is a modern one. */
++  modern?: boolean;
 +}
 +
 +export interface PlanFile {
@@ -444,7 +473,9 @@ index 0000000..5d0536f
 +
 +/** Made after its console was gone, or by its fans. */
 +const MODERN = /\((?:[^)]*, )?(?:Aftermarket|Homebrew)\b/i;
++export const isModern = (name: string) => MODERN.test(name);
 +
++const lettersOf = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 +const extensionOf = (name: string) => /\.\w+$/.exec(name)?.[0].toLowerCase() ?? '';
 +const baseOf = (path: string) => path.slice(path.lastIndexOf('/') + 1);
 +const stemOf = (name: string) => name.replace(/\.\w+$/, '');
@@ -512,6 +543,7 @@ index 0000000..5d0536f
 +  }
 +
 +  const zips = { originals: new Map<string, PlanZip>(), modern: new Map<string, PlanZip>() };
++  const names = new Map<PlanFile, string>();
 +  for (const copies of same.values()) {
 +    const found = copies.map((game) => (isDisc(game.path) || ODD.test(game.path) || !game.crc ? undefined : know(game)));
 +    const known = found.find((one) => one?.official) ?? found.find(Boolean);
@@ -524,28 +556,35 @@ index 0000000..5d0536f
 +      continue;
 +    }
 +    const { game, official } = known;
-+    const own = baseOf(kept.path).replace(/^\.+/, '');
++    const name = sanitizeName(game).replace(/^\.+/, '');
++    const itself = baseOf(kept.path).replace(/^\.+/, '');
++    // Its zip may have had another name than the file, and once it is in one of these it has the right one.
++    const own = known.unnamed && !lettersOf(itself).startsWith(lettersOf(name)) ? `${name} [${stemOf(itself)}]${extensionOf(itself)}` : itself;
 +    // With a header it is not quite the catalogue's file, and the extension may say so.
 +    const swapped = isSwapped(kept);
 +    const extension = official && (swapped || !kept.bare) ? extensionOf(official) : swapped ? '.md' : extensionOf(own);
 +    const to = `${stemOf(official ?? own)}${extension}`;
-+    const kind = MODERN.test(official ?? own) ? 'modern' : 'originals';
-+    const name = `${sanitizeName(game).replace(/^\.+/, '')}.zip`;
-+    const zip = zips[kind].get(name.toLowerCase()) ?? { name, files: [] };
-+    zip.files.push({ from: kept.path, to, sure: Boolean(official), crc: swapped ? kept.bare! : kept.crc });
-+    zips[kind].set(name.toLowerCase(), zip);
++    const kind = isModern(official ?? own) || (!official && known.modern) ? 'modern' : 'originals';
++    const key = (known.same ?? name).toLowerCase();
++    const zip = zips[kind].get(key) ?? { name: '', files: [] };
++    const file: PlanFile = { from: kept.path, to, sure: Boolean(official), crc: swapped ? kept.bare! : kept.crc };
++    zip.files.push(file);
++    names.set(file, name);
++    zips[kind].set(key, zip);
 +  }
 +
 +  const byName = new Intl.Collator('en', { numeric: true, sensitivity: 'base' }).compare;
 +  for (const kind of ['originals', 'modern'] as const) {
-+    plan[kind] = [...zips[kind].values()].sort((a, b) => byName(a.name, b.name));
-+    for (const zip of plan[kind]) {
++    for (const zip of zips[kind].values()) {
 +      const ranks = new Map(zip.files.map((file) => [file, rankOf(file, regions)]));
 +      zip.files.sort((a, b) => ranks.get(a)!.reduce((found, rank, i) => found || rank - ranks.get(b)![i], 0) || byName(a.to, b.to));
 +      // Two that differ inside may be named the same.
 +      const free = freeNames();
 +      for (const file of zip.files) file.to = free(file.to);
++      // Named as the main version is.
++      zip.name = `${names.get(zip.files[0])}.zip`;
 +    }
++    plan[kind] = [...zips[kind].values()].sort((a, b) => byName(a.name, b.name));
 +  }
 +  plan.left.sort(byName);
 +  plan.repeated.sort((a, b) => byName(a.path, b.path));
@@ -959,15 +998,34 @@ index 0000000..8f6c83f
 +}
 diff --git a/src/lib/MisterCovers.test.ts b/src/lib/MisterCovers.test.ts
 new file mode 100644
-index 0000000..fb05382
+index 0000000..9fe56ff
 --- /dev/null
 +++ b/src/lib/MisterCovers.test.ts
-@@ -0,0 +1,56 @@
+@@ -0,0 +1,90 @@
 +import { describe, expect, it } from 'vitest';
 +import { groupDatGames } from '../helpers/rom-grouping';
-+import { gameFinder, parseFacts } from './MisterCovers';
++import { boxesByTitle, boxesFor, codeKey, gameFinder, parseFacts } from './MisterCovers';
 +
 +const dat = (name: string, crc: string) => ({ name, fileName: `${name}.sfc`, size: 1, crc });
++
++describe('the code inside a game', () => {
++  it('is the same however it is written', () => {
++    expect(['GM MK-1146 00', 'MK-1146', 'GM 00001146-01', 'mk 00001146-00'].map(codeKey)).toEqual(Array(4).fill('1146'));
++    expect(['GM T-081346 00', 'T-81346-00', 'GM T-12016 0.0', 'GM G-4060 -00'].map(codeKey)).toEqual(['T81346', 'T81346', 'T12016', 'G4060']);
++    expect(['GM 00000000-00', 'GM XXXXXXXX-XX', 'SOME SHITTY PR', ''].map(codeKey)).toEqual(Array(4).fill(undefined));
++  });
++
++  it('says which game a changed one is of', () => {
++    const catalogue = groupDatGames([dat("NHL '94 (USA)", 'B1'), dat('Lion King, The (World)', 'B2'), dat('Two Tribes - Populous II (Europe)', 'B3'), dat('Golden Axe (World)', 'B4')]);
++    const find = gameFinder(catalogue, { T50656: ['B1'], T70316: ['B2', 'B3'], '4012': ['B4'] });
++    const found = (title: string, code: string, inner: string) => find({ title, crc: 'FF', inner: [code, inner] })?.group.title;
++    expect(found('GDL 13final2', 'GM T-50656 -30', 'gdl13final2')).toBe("NHL '94");
++    expect(found('pyron', 'GM T-70316', 'LION KING')).toBe('Lion King, The');
++    expect(found('pyron', 'GM T-70316', 'SOMETHING ELSE')).toBeUndefined();
++    expect(found('Golden Axe', 'GM T-50656', '')).toBe('Golden Axe');
++    expect(found('Golden Axe', 'Some', 'VGM PLAYER V3.3')).toBeUndefined();
++  });
++});
 +
 +describe('gameFinder', () => {
 +  const find = gameFinder(
@@ -1019,13 +1077,28 @@ index 0000000..fb05382
 +    expect([...facts]).toEqual([['AAAA0001', 'Some Studio'], ['AAAA0002', '2']]);
 +  });
 +});
++
++describe('the pictures libretro has now', () => {
++  const boxes = boxesByTitle(
++    ['Named_Boxarts/Mercs (World) (En,Ja).png', 'Named_Boxarts/Bare Knuckle ~ Streets of Rage (USA).png', 'Named_Boxarts/Streets of Rage (Japan).png', 'Named_Snaps/Tetris (Japan).png', 'README.md'],
++    'Sega',
++  );
++  const names = (...args: Parameters<typeof boxesFor>) => boxesFor(...args).map((one) => [decodeURIComponent(one.url.split('/').pop()!), one.region]);
++
++  it('are found by title, the ones of its regions first', () => {
++    expect(names('Mercs', boxes, [], ['EU', 'US', 'JP'])[0]).toEqual(['Mercs (World) (En,Ja).png', 'EU']);
++    expect(names('Streets of Rage', boxes, ['JP'], ['EU', 'US', 'JP'])).toEqual([['Streets of Rage (Japan).png', 'JP'], ['Bare Knuckle ~ Streets of Rage (USA).png', 'US']]);
++    expect(names('Bare Knuckle', boxes, [], ['EU', 'US', 'JP'])).toHaveLength(1);
++    expect(names('Tetris', boxes, [], ['EU', 'US', 'JP'])).toEqual([]);
++  });
++});
 diff --git a/src/lib/MisterCovers.ts b/src/lib/MisterCovers.ts
 new file mode 100644
-index 0000000..9274812
+index 0000000..d51b966
 --- /dev/null
 +++ b/src/lib/MisterCovers.ts
-@@ -0,0 +1,185 @@
-+import { coverFileNameOf, coverKeyOf, coversOf, pickCover, storableCoversOf } from '../helpers/rom-covers';
+@@ -0,0 +1,268 @@
++import { coverFileNameOf, coverKeyOf, coversOf, pickCover, storableCoversOf, type PublishedCover } from '../helpers/rom-covers';
 +import { normalizeRomanNumerals, parseGameName, type DatGame, type GameGroup, type GameVariant } from '../helpers/rom-grouping';
 +import { regionsOf, type Region } from '../helpers/rom-regions';
 +import { CoverService } from './CoverService';
@@ -1050,6 +1123,8 @@ index 0000000..9274812
 +  file?: DatGame;
 +  /** By the whole title, not only its start. */
 +  titled?: boolean;
++  /** By the code it has inside, as a changed game keeps the one of the original. */
++  coded?: boolean;
 +}
 +
 +/** Folders where the games of another system are kept too, as the same core plays both. */
@@ -1077,8 +1152,37 @@ index 0000000..9274812
 + */
 +const tightTitle = (name: string) => looseTitle(name.replace(/\b[IVX]{2,}\b/g, normalizeRomanNumerals)).replace(/ /g, '');
 +
-+/** Finds what a file is: by its checksum when it has one the catalogue knows, else by its name. */
-+export function gameFinder(catalogue: readonly GameGroup[]) {
++/** Which games have each code, by the checksum of one release of each. See `tools/codes.py` of Mistry. */
++export type Codes = Readonly<Record<string, readonly string[]>>;
++
++/** "GM MK-1146 -00", "MK-1146" and "GM 00001146-01" are the same code. Undefined when it is none. */
++export function codeKey(code: string): string | undefined {
++  const found = /^(?:(?:GM|AI|G[A-Z])\s+)?([A-Z]*)[\s-]*(\d{3,8})/.exec(code.trim().toUpperCase());
++  const number = Number(found?.[2] ?? 0);
++  return found && number > 0 ? `${found[1].replace(/^(?:MK|GM)$/, '')}${number}` : undefined;
++}
++
++/** Only for Mega Drive, whose games say it all in the same place. */
++export async function codesFor(system: string): Promise<Codes> {
++  if (system !== 'MegaDrive') return {};
++  const response = await fetch(`${import.meta.env.BASE_URL}datasets/${system}/codes.json`).catch(() => undefined);
++  return response?.ok ? ((await response.json()) as Codes) : {};
++}
++
++/** The games sold with another name in some countries, which their checksums and codes do not always tell. */
++export async function namesFor(system: string): Promise<readonly (readonly string[])[]> {
++  if (system !== 'MegaDrive') return [];
++  const response = await fetch(`${import.meta.env.BASE_URL}datasets/${system}/names.json`).catch(() => undefined);
++  return response?.ok ? ((await response.json()) as string[][]) : [];
++}
++
++/** Music put in a ROM with a tool, which is named after the game it is from. */
++const isMusic = (game: Pick<MisterGame, 'inner'>) => /^VGM PLAYER/i.test(game.inner?.[1] ?? '');
++
++/**
++ * Finds what a file is: by its checksum when it has one the catalogue knows, else by its name, else by the code inside.
++ */
++export function gameFinder(catalogue: readonly GameGroup[], codes: Codes = {}) {
 +  const byCRC = new Map<string, Match>();
 +  const byTitle = new Map<string, Match>();
 +  // "Advance Wars 2" for "Advance Wars 2 - Black Hole Rising", unless several start like that.
@@ -1106,9 +1210,22 @@ index 0000000..9274812
 +      for (const file of variant.files) byCRC.set(file.crc.toUpperCase(), { group, variant, file });
 +    }
 +  }
-+  return (game: Pick<MisterGame, 'title' | 'crc' | 'bare'>): Match | undefined => {
++  const byCode = (game: Pick<MisterGame, 'title' | 'inner'>): Match | undefined => {
++    const key = codeKey(game.inner?.[0] ?? '');
++    const groups = [...new Set((key ? (codes[key] ?? []) : []).flatMap((crc) => byCRC.get(crc)?.group ?? []))];
++    if (groups.length < 2) return groups[0] && { group: groups[0], coded: true };
++    // Several with the same code: the one with most of its title in the one of the game, or the other way round.
++    const said = [game.inner?.[1] ?? '', game.title].map(tightTitle).filter(Boolean);
++    const alike = (group: GameGroup) =>
++      Math.max(0, ...group.title.split(/ [~/_] /).map(tightTitle).flatMap((name) => said.map((one) => (one.startsWith(name) || name.startsWith(one) ? Math.min(one.length, name.length) : 0))));
++    const [best] = groups.map((group) => ({ group, length: alike(group) })).sort((a, b) => b.length - a.length);
++    return best.length > 2 ? { group: best.group, coded: true } : undefined;
++  };
++  return (game: Pick<MisterGame, 'title' | 'crc' | 'bare' | 'inner'>): Match | undefined => {
++    const known = (game.crc ? byCRC.get(game.crc) : undefined) ?? (game.bare ? byCRC.get(game.bare) : undefined);
++    if (known || isMusic(game)) return known;
 +    const title = looseTitle(game.title);
-+    return (game.crc ? byCRC.get(game.crc) : undefined) ?? (game.bare ? byCRC.get(game.bare) : undefined) ?? byTitle.get(title) ?? byTight.get(tightTitle(game.title)) ?? byStart.get(title);
++    return byTitle.get(title) ?? byTight.get(tightTitle(game.title)) ?? byCode(game) ?? byStart.get(title);
 +  };
 +}
 +
@@ -1121,6 +1238,43 @@ index 0000000..9274812
 +
 +const DATABASE = 'https://raw.githubusercontent.com/libretro/libretro-database/HEAD/metadat';
 +const FACTS = ['releaseyear', 'developer', 'genre', 'maxusers'] as const;
++
++const THUMBNAILS = /\/libretro-thumbnails\/([^/]+)\//;
++
++/** The pictures of a system that libretro has now, by title. Their names change, and then the addresses of the catalogue lead nowhere. */
++export function boxesByTitle(paths: readonly string[], repository: string): Map<string, PublishedCover[]> {
++  const boxes = new Map<string, PublishedCover[]>();
++  for (const path of paths) {
++    const name = /^Named_Boxarts\/(.+)\.png$/.exec(path)?.[1];
++    if (!name) continue;
++    const url = `https://raw.githubusercontent.com/libretro-thumbnails/${repository}/HEAD/Named_Boxarts/${encodeURIComponent(name)}.png`;
++    for (const title of new Set(name.replace(/\s*\(.*$/, '').split(' ~ ').map(looseTitle))) {
++      const covers = regionsOfTitle(name).map((region) => ({ url, region }));
++      if (title) boxes.set(title, [...(boxes.get(title) ?? []), ...(covers.length > 0 ? covers : [{ url }])]);
++    }
++  }
++  return boxes;
++}
++
++async function boxesOf(catalogue: readonly GameGroup[]): Promise<Map<string, PublishedCover[]>> {
++  const files = catalogue.flatMap((group) => group.variants).flatMap((one) => one.files);
++  const found = await Promise.all(
++    [...new Set(files.flatMap((file) => THUMBNAILS.exec(file.cover ?? '')?.[1] ?? []))].map((repository) =>
++      fetch(`https://api.github.com/repos/libretro-thumbnails/${repository}/git/trees/HEAD?recursive=1`)
++        .then(async (response) => (response.ok ? ((await response.json()) as { tree: { path: string }[] }).tree : []))
++        .then((tree) => boxesByTitle(tree.map((one) => one.path), repository))
++        .catch(() => new Map<string, PublishedCover[]>()),
++    ),
++  );
++  return new Map(found.flatMap((boxes) => [...boxes]));
++}
++
++/** The ones of a game, those of the regions of the file first, and then in the order chosen. */
++export function boxesFor(title: string, boxes: ReadonlyMap<string, PublishedCover[]>, present: Iterable<Region>, order: readonly Region[]): PublishedCover[] {
++  const own = new Set(present);
++  const place = ({ region }: PublishedCover) => (region ? order.indexOf(region) - (own.has(region) ? order.length : 0) : order.length);
++  return title.split(/ [~/_] /).flatMap((name) => boxes.get(looseTitle(name)) ?? []).sort((a, b) => place(a) - place(b));
++}
 +
 +/** One value per checksum, from a DAT of libretro-database. */
 +export function parseFacts(dat: string): Map<string, string> {
@@ -1141,7 +1295,7 @@ index 0000000..9274812
 +async function factsOf(catalogue: readonly GameGroup[]): Promise<Map<string, string>[]> {
 +  const files = catalogue.flatMap((group) => group.variants).flatMap((one) => one.files);
 +  // A folder may hold two systems: PC Engine and SuperGrafx.
-+  const names = new Set(files.flatMap((file) => /\/libretro-thumbnails\/([^/]+)\//.exec(file.cover ?? '')?.[1] ?? []));
++  const names = new Set(files.flatMap((file) => THUMBNAILS.exec(file.cover ?? '')?.[1] ?? []));
 +  return Promise.all(
 +    FACTS.map(async (fact) => {
 +      const found = await Promise.all(
@@ -1166,9 +1320,10 @@ index 0000000..9274812
 +  order: readonly Region[],
 +  onProgress: (done: number, total: number) => void,
 +): Promise<{ found: number; total: number }> {
-+  const [games, catalogues] = await Promise.all([node.misterGames(system), cataloguesFor(system)]);
-+  const find = gameFinder(catalogues.flatMap((one) => one.catalogue));
++  const [games, catalogues, codes] = await Promise.all([node.misterGames(system), cataloguesFor(system), codesFor(system)]);
++  const find = gameFinder(catalogues.flatMap((one) => one.catalogue), codes);
 +  const fallbacks = await Promise.all(catalogues.map((one) => GameCatalogService.coversOf(one.system)));
++  const boxes = await boxesOf(catalogues.flatMap((one) => one.catalogue));
 +  const factsBySystem = await Promise.all(catalogues.map((one) => factsOf(one.catalogue)));
 +  const facts = FACTS.map((_, i) => new Map(factsBySystem.flatMap((one) => [...(one[i] ?? [])])));
 +  const lines: string[] = [];
@@ -1192,7 +1347,8 @@ index 0000000..9274812
 +        const stored = await CoverService.storedCovers(node, system, group.id);
 +        const cover = pickCover(covers, { present, order, stored });
 +        // Some published addresses lead nowhere: any other box of the game is better than none.
-+        for (const one of cover ? [cover, ...storableCoversOf(covers), ...(shared ? storableCoversOf(shared) : [])] : []) {
++        const others = [...storableCoversOf(covers), ...(shared ? storableCoversOf(shared) : []), ...boxesFor(group.title, boxes, present, order)];
++        for (const one of [...(cover ? [cover] : []), ...others]) {
 +          if (!(await CoverService.cache(node, system, group.id, one).catch(() => false))) continue;
 +          lines.push(`${game.path}\t${coverFileNameOf(group.id, one)}\n`);
 +          break;
@@ -1212,20 +1368,20 @@ index 0000000..9274812
 +}
 diff --git a/src/lib/MisterPlans.ts b/src/lib/MisterPlans.ts
 new file mode 100644
-index 0000000..9cba658
+index 0000000..9094de8
 --- /dev/null
 +++ b/src/lib/MisterPlans.ts
-@@ -0,0 +1,60 @@
-+import { DEFAULT_LAYOUT, isDisc, parseLayout, planOf, zipsOf, type Known, type Layout, type Plan } from '../helpers/mister-plan';
+@@ -0,0 +1,68 @@
++import { DEFAULT_LAYOUT, isDisc, isModern, parseLayout, planOf, zipsOf, type Known, type Layout, type Plan } from '../helpers/mister-plan';
 +import type { MisterGame } from '../helpers/mister-library';
 +import type { Region } from '../helpers/rom-regions';
 +import type { Arranging } from './MisterAdapter';
-+import { cataloguesFor, gameFinder } from './MisterCovers';
++import { cataloguesFor, codesFor, gameFinder, namesFor } from './MisterCovers';
 +import type { StorageNode } from './StorageService';
 +
 +/** Works out the order for a system of a MiSTer. Files by themselves are read once to know what they are. */
 +export async function planSystem(node: StorageNode, system: string, regions: readonly Region[], onProgress: (done: number, total: number) => void): Promise<Plan> {
-+  const catalogues = cataloguesFor(system);
++  const [catalogues, codes, names] = [cataloguesFor(system), codesFor(system), namesFor(system)];
 +  let games = await node.misterGames(system);
 +  const unread = games.filter((game) => !game.crc && !isDisc(game.path));
 +  onProgress(0, unread.length);
@@ -1235,11 +1391,19 @@ index 0000000..9cba658
 +    onProgress(i + 1, unread.length);
 +  }
 +  if (unread.length > 0) games = await node.misterGames(system);
-+  const find = gameFinder((await catalogues).flatMap((one) => one.catalogue));
++  const find = gameFinder((await catalogues).flatMap((one) => one.catalogue), await codes);
++  const first = new Map((await names).flatMap((all) => all.map((name) => [name, all[0]] as const)));
 +  const know = (game: MisterGame): Known | undefined => {
 +    const match = find(game);
-+    if (!match || (!match.file && !match.titled)) return undefined;
-+    return { game: match.group.title, official: match.file && (match.file.fileName ?? match.file.name) };
++    if (!match || (!match.file && !match.titled && !match.coded)) return undefined;
++    const releases = match.group.variants.flatMap((variant) => variant.files.map((file) => file.fileName ?? file.name));
++    return {
++      game: match.group.title,
++      same: first.get(match.group.title),
++      official: match.file && (match.file.fileName ?? match.file.name),
++      unnamed: match.coded,
++      modern: releases.length > 0 && releases.every(isModern),
++    };
 +  };
 +  return planOf(games, know, regions);
 +}
@@ -3609,6 +3773,1488 @@ index 762a002..b369071 100644
    <div class="system-description-box">
      <h4>{{ t('system.about') }}</h4>
      <p class="system-description">{{ info.description }}</p>
+diff --git a/static/datasets/MegaDrive/codes.json b/static/datasets/MegaDrive/codes.json
+new file mode 100644
+index 0000000..286f7fd
+--- /dev/null
++++ b/static/datasets/MegaDrive/codes.json
+@@ -0,0 +1,1376 @@
++{
++"1000": ["424FF451", "AC8E0DE5"],
++"10044": ["FB359C7B"],
++"1005": ["778A0F00"],
++"1009": ["B67D4400", "F9394E97"],
++"101": ["526D72BE"],
++"1010": ["2362F1B9", "50217C80", "CE36E6CC"],
++"1011": ["F9CE1AB8", "67CCB1CA"],
++"1014": ["BB6D4187", "EF887533", "9281FF45"],
++"1015": ["BA4E9FD0", "ADFDE883"],
++"1016": ["70AB775F"],
++"1019": ["BFF227C6"],
++"1020": ["7A588F4B"],
++"1021": ["D351B242"],
++"1022": ["4291C8AB"],
++"1024": ["AB0D1269", "1FDC66B0"],
++"1025": ["CEE98813"],
++"1027": ["73DC0DD8"],
++"1029": ["776FF6FF"],
++"1030": ["03405102"],
++"1031": ["43225612", "7672EFA5"],
++"1032": ["0E901F45"],
++"1034": ["F5C0C8D0"],
++"1035": ["C4820A03", "E1C32FEC"],
++"1037": ["11FD46CE"],
++"1039": ["D28D5C40"],
++"1041": ["DD03E83D"],
++"1042": ["45547390"],
++"1043": ["E1B36850", "4081B9F2"],
++"1044": ["61C60C35"],
++"1045": ["4A3225C0"],
++"1046": ["AA0D4387"],
++"1047": ["046A48DE"],
++"1048": ["4E384EF0"],
++"1050": ["39351146"],
++"1051": ["24AB4C3A"],
++"1052": ["05DC3FFC"],
++"1054": ["E01FA526", "42E3EFDC"],
++"1055": ["D1E66017"],
++"1056": ["448341F6"],
++"1057": ["0B78CA97"],
++"1058": ["D1845E8F"],
++"1060": ["95B0EA2B"],
++"1061": ["2559E03C"],
++"1062": ["C287343D"],
++"1063": ["D98C623C"],
++"1067": ["6AB6A8DA"],
++"1068": ["C276C220"],
++"1069": ["4B07A105"],
++"1070": ["121C6A49"],
++"107026": ["00F225AC"],
++"1074": ["33B1979F"],
++"1075": ["813A7D62"],
++"1076": ["B8C04804"],
++"1077": ["866ED9D0", "A046C36E"],
++"1078": ["F5C3C54F"],
++"1079": ["6A632503", "F4951D1F", "59D23DF5"],
++"1083": ["71AA889E"],
++"1086": ["7A94FD49"],
++"1088": ["21845D61"],
++"1090": ["12CAA444", "56D41136"],
++"1094": ["1FDC66B0"],
++"1095": ["4FF1D83F"],
++"1104": ["CCAFE00E"],
++"1105": ["5C7E5EA6"],
++"11076": ["F60EF143"],
++"1109": ["76120E96"],
++"1110": ["E72F8A36"],
++"1112": ["A28B2EC7"],
++"1113": ["39D01C8C"],
++"1114": ["5CD3E295"],
++"1118": ["5CB3536A"],
++"1119": ["16113A72"],
++"1120": ["C6BC06FD"],
++"1121": ["F5AC8DE5"],
++"1122": ["725E0A18"],
++"1123": ["0C661369"],
++"1124": ["20D1AD4C"],
++"1127": ["D09B1EF1", "7362C3F4"],
++"1128": ["2C708248"],
++"1131": ["13ABC2B2"],
++"1135": ["EAC8DED6"],
++"1136": ["0B6D3EB5"],
++"1137": ["CF30ACEC"],
++"1138": ["89B744A3"],
++"1139": ["860E749A", "EA2E48C0"],
++"1140": ["B3C05418", "C440F292"],
++"1141": ["B6D90A10"],
++"1142": ["927975BE"],
++"1143": ["C8F8C0E0", "E7E3C05B"],
++"1144": ["B3C05418"],
++"1145": ["C0D97F6F", "B9512F5E"],
++"1146": ["9970C422"],
++"1180": ["79A180E2"],
++"1182": ["A30EBDB1"],
++"1183": ["07FEDAF1"],
++"1184": ["C972014F"],
++"1185": ["CC5D7AB2"],
++"1186": ["0496E06C"],
++"1187": ["52C7252B"],
++"1188": ["B66FB80D"],
++"1189": ["E8D10DB9"],
++"1190": ["8C70B84E"],
++"1191": ["303B889F"],
++"1192": ["FA5A79F7"],
++"1193": ["8E89A9F3"],
++"1195": ["80174799"],
++"1197": ["ADFDE883"],
++"1198": ["B9A8B299"],
++"1199": ["73F948B1"],
++"1201": ["3D9318A7", "F04765BA"],
++"1203": ["35B995EF"],
++"1204": ["87BBCF2A"],
++"1205": ["8AA6A1DD"],
++"12056": ["682C192F"],
++"1207": ["43B1B672"],
++"1209": ["F2363A4A"],
++"1210": ["F664EB6C"],
++"1211": ["0DEB79C2"],
++"1214": ["56164B00", "512B7599"],
++"1215": ["4FEF37C8"],
++"1216": ["CE0B1FE1"],
++"1217": ["8C2670DE"],
++"1218": ["36E08145"],
++"1219": ["83DB6E58"],
++"1221": ["99C348BA"],
++"1222": ["57C1D5EC"],
++"1224": ["B791A435", "F9142AEE"],
++"1225": ["E490DC4A", "0D486ED5"],
++"1227": ["172C5DBB"],
++"1228": ["9778C181"],
++"1229": ["9624D4EF"],
++"1230": ["E6C0218B"],
++"1231": ["6CFC7297"],
++"1233": ["6065774D"],
++"1234": ["1A3DA8C5", "8C822884"],
++"12345678": ["E3521BB9"],
++"1236": ["AA7006D6"],
++"1237": ["B58E4A81"],
++"1239": ["25130077"],
++"1240": ["5AA53CBC"],
++"1241": ["65B64413"],
++"1242": ["04EE8272"],
++"1243": ["F73EC54C"],
++"1244": ["05B1AB53"],
++"1280": ["FCCBF69B"],
++"1281": ["C19AE368"],
++"1303": ["2E9B4C23"],
++"1304": ["AF4A9CD7"],
++"1307": ["389C2968"],
++"1309": ["5F0BD984", "40C44CD3"],
++"1310": ["3EE2BBC4"],
++"1311": ["1FE2D90B"],
++"1312": ["B7278199"],
++"1313": ["272153FB"],
++"1315": ["83CB46D1", "362D4EF2"],
++"1352": ["D32199F7"],
++"1353": ["FBBB5B97", "10FEDB8F", "5DE7D917", "E3C65277"],
++"1354": ["C4728225", "B97CCA1C", "1110B0DB"],
++"13890474": ["C6B3E946"],
++"1400": ["A605B65B"],
++"1401": ["F2C58BF7"],
++"14016": ["11C79320"],
++"1402": ["1E2F74CF"],
++"15016": ["017410AE"],
++"1531": ["41AC8003"],
++"1532": ["4735FEE6"],
++"1533": ["649607D1"],
++"1534": ["1EFA9D53"],
++"1535": ["355E8C39"],
++"1536": ["CBF87C14"],
++"1537": ["AEA0786D"],
++"1539": ["3B78135F"],
++"1540": ["FF634B28", "B09A22D9"],
++"1541": ["543BED30"],
++"1543": ["3DFEEB77"],
++"1544": ["6CF7A4DF"],
++"1546": ["62100099"],
++"1547": ["56E3CEFF"],
++"1548": ["1F86237B"],
++"1550": ["51652FF7"],
++"1551": ["7638EA91"],
++"1552": ["7BB60C3F"],
++"1553": ["7B1BF89C"],
++"1554": ["6C6F4B89"],
++"1555": ["6511AA61"],
++"1556": ["F0FF078E"],
++"1557": ["98B4AA1B"],
++"1558": ["1A5D4412"],
++"1563": ["87F40B6A", "92F0929E", "B6C67EAC", "2AC1E7C6", "198DE33E"],
++"1569": ["1318E923"],
++"1570": ["7F96E663"],
++"1572": ["E16B102C"],
++"1573": ["54AB3BEB"],
++"1574": ["57E8ABFD"],
++"1575": ["06DA3217"],
++"1576": ["2F35516E"],
++"1577": ["B0F8C546"],
++"1578": ["254A4972"],
++"16023": ["83B4D5FB"],
++"1658": ["936B85F7"],
++"1701": ["03163D7A"],
++"1703": ["F1B72CDD"],
++"1704": ["6A1A4579"],
++"1706": ["E32F0B1C", "70680706"],
++"1707": ["30D59F2F"],
++"1708": ["B4247D98"],
++"1713": ["8AF4552D"],
++"1715": ["8AED2090"],
++"1717": ["1A6F45DC"],
++"1721": ["61069069"],
++"1830": ["7302F98D"],
++"1831": ["A2DD6D09"],
++"1840": ["CEC0A0BB"],
++"1841": ["E09BBD70"],
++"1843": ["C1A24088"],
++"1844": ["44A2CA44"],
++"1845": ["A95D0949"],
++"1846": ["140A284C"],
++"19007019": ["22923F1E"],
++"19760107": ["B913A319"],
++"200205": ["3CD2C797"],
++"200211": ["6AE8A57A"],
++"200309": ["23689237"],
++"200311": ["01CC364C"],
++"20200630": ["3AD08887", "190E9602", "09140B26", "8FE4004C"],
++"2024": ["5B0678FB"],
++"20916": ["CC73F3A9"],
++"21929282": ["6F7BB5AE"],
++"2621534": ["7323AE8E"],
++"301027": ["1E0E0831"],
++"301039": ["4840348C"],
++"33016": ["DC9F02DB"],
++"33262399": ["DDB628DB"],
++"33440290": ["87A8C533"],
++"3409": ["F7775A09"],
++"3414": ["9920E7B7"],
++"3420": ["321BB6BD"],
++"3501": ["ED10BC9E"],
++"35036": ["184018F9"],
++"4002": ["EDC0FB28"],
++"4003": ["8BD77836"],
++"4005": ["2453350C"],
++"4006": ["55BAEC6E", "AA3965DB"],
++"4007": ["0655074D", "4CE90DB0"],
++"4009": ["6363EF45", "DD95F829", "B01C3D70"],
++"4011": ["3877D107"],
++"4012": ["1B6585E7", "BBFAAD77"],
++"4013": ["5659F379", "D31BD910"],
++"4014": ["088BA825"],
++"4016": ["D0EE6434"],
++"4017": ["E5715AD5", "AFFD56BC"],
++"4022": ["67CCB1CA"],
++"4024": ["3EC61DC1"],
++"4026": ["90F9BAB3"],
++"4027": ["76120E96"],
++"4028": ["6A70791B"],
++"4029": ["87B636A2"],
++"4030": ["00419DA3"],
++"4036": ["AEE20A64"],
++"4037": ["F38C0ED3"],
++"4038": ["39D01C8C"],
++"4039": ["D49F8444"],
++"4042": ["CE8333C6"],
++"4049": ["AFE05EEE"],
++"4052": ["EE7D9F4A"],
++"4054": ["45D104A7", "A7255BA8"],
++"4055": ["2D162A85"],
++"4073": ["E19DA6E5"],
++"4076": ["630F07C6"],
++"4085": ["5B412816"],
++"4093": ["1D90DC83"],
++"4094": ["EEED1130"],
++"4107": ["9D4B447A"],
++"4407": ["23A11500"],
++"44870": ["F8288DE1"],
++"4501": ["D50A166F"],
++"4521": ["B1E268DA", "98C368CE"],
++"4529": ["A948AB7E"],
++"4533": ["DB30F773"],
++"47016": ["713D377B"],
++"47036": ["70626304"],
++"4801": ["CD07462F"],
++"48380": ["FE3FB8EE"],
++"49117272": ["7F54BE40"],
++"49146": ["EA27976E"],
++"49166": ["96184F4F"],
++"49196": ["13BC5B72"],
++"50936396": ["8BC5C540"],
++"51070": ["06DA3217"],
++"52050": ["6BD2ACCB"],
++"54002": ["B2233E87", "1B7C96C0"],
++"54004": ["5B0678FB", "8A5ED856", "778A0F00", "DAB4DFDD"],
++"54010": ["2232F03D"],
++"54018": ["31227079"],
++"54035": ["03163D7A"],
++"54320669": ["4DDE4910"],
++"54504": ["A143A8C5"],
++"5501": ["E6688B66", "BEC8EB5A"],
++"5502": ["EA1BC9AB", "E400DFC3", "A94976ED"],
++"5503": ["0DE4590C", "6C48C06F"],
++"5505": ["E0D5E18A", "06653575"],
++"5514": ["60AF0F76"],
++"5517": ["60D4CEDB"],
++"5518": ["EC229156"],
++"5532": ["0ABED379"],
++"55508": ["2E515F82"],
++"6001": ["8CA71C6B"],
++"64013": ["10829EA1", "4602584F"],
++"6710": ["11194414"],
++"68850514": ["7205F23A"],
++"7": ["0D66D022"],
++"70036": ["F8AC454A"],
++"7004": ["0E33FC75"],
++"7018": ["ACD9F5FC"],
++"7055": ["5E2966F1"],
++"734701": ["B6626083"],
++"7348": ["A582F45A"],
++"7491": ["B9075385"],
++"7521": ["67C309C6"],
++"76334511": ["D875E97D"],
++"7716": ["2EBB90A3"],
++"7816": ["E051EA62"],
++"7818": ["23473A8A"],
++"7820": ["7B64CD98"],
++"79026": ["DACA01C3"],
++"79046": ["EB8F4374"],
++"79086": ["DA1440C9"],
++"8031": ["10829EA1"],
++"8213050": ["CD423A99"],
++"83604841": ["DC0F4AA9"],
++"85688735": ["3E7BAF4E"],
++"86747378": ["F7B72D48"],
++"92041": ["EB5B1CBF"],
++"92133932": ["82FB7B96"],
++"92133933": ["98F62EE5"],
++"93040": ["E32F0B1C"],
++"94023": ["EE1603C5"],
++"95002": ["779C1244"],
++"95003": ["012591F9"],
++"95004": ["6D0CBCB2"],
++"9999": ["91537567"],
++"99999999": ["072FDA95"],
++"ACLD10": ["8F2FDADA"],
++"ACLD11": ["352EBD49"],
++"ACLD12": ["A4F2F011"],
++"ACLD13": ["D7D53DC1"],
++"ACLD14": ["143697ED"],
++"ACLD2": ["8E2BCEAF"],
++"ACLD3": ["BD1B9A04"],
++"ACLD4": ["9F19D6DF", "634D67A6"],
++"ACLD5": ["6078B310", "8280D1B3"],
++"ACLD7": ["DBC3ED1C"],
++"ACLD8": ["F9BDF8C5"],
++"ACLD9": ["054F5D53"],
++"ANDYG10": ["DF83E43E"],
++"ANDYG2": ["86F88E64", "BAA38769"],
++"BLY1": ["983B1EBA"],
++"BMAP1": ["170CE847"],
++"BT104": ["568F7994"],
++"CSET1": ["6A4B13BE"],
++"DUNE1": ["52C18239"],
++"E117": ["97ADD5BD"],
++"E187": ["A0B54CBC"],
++"EM20002": ["9DCDC894"],
++"EM20003": ["256A21D2"],
++"EM20004": ["E2E21B72"],
++"EM20005": ["514C53E2"],
++"EM20007": ["FB55C785"],
++"EM20008": ["1A761E67"],
++"EM20009": ["C05B7A4A"],
++"EM20012": ["4416CE39"],
++"EM20014": ["9A5723B6"],
++"EM20016": ["224FF103"],
++"EM20018": ["2A97E6AF"],
++"EM20019": ["E9310D3B"],
++"EM20020": ["BA7A870B"],
++"EM20021": ["B8E7668A"],
++"EM20022": ["8837E896"],
++"EM20023": ["C99FAD92"],
++"EM20025": ["05CC7369"],
++"EM20027": ["2BBEE127"],
++"EM20028": ["EEA19BCE"],
++"EM20029": ["EA6E421A"],
++"EM20030": ["B555E8B4"],
++"EVIL106": ["609FF9C6"],
++"EXA1": ["6995B120"],
++"G3051": ["2C6CBD77"],
++"G4001": ["1B7C96C0", "B2233E87"],
++"G4002": ["EDC0FB28"],
++"G4003": ["8BD77836"],
++"G4004": ["8A5ED856"],
++"G4005": ["2453350C"],
++"G4006": ["EA13CB1D"],
++"G4012": ["1B6585E7"],
++"G4013": ["5659F379"],
++"G4014": ["088BA825"],
++"G4015": ["1CCBC782"],
++"G4017": ["AFFD56BC"],
++"G4019": ["5C7E5EA6"],
++"G4020": ["5BD0882D"],
++"G4021": ["4346E11A"],
++"G4023": ["724D6965"],
++"G4024": ["D012A47A"],
++"G4025": ["C24BC5E4"],
++"G4026": ["90F9BAB3"],
++"G4029": ["87B636A2"],
++"G4031": ["8084B4D1"],
++"G4032": ["202ABAA8"],
++"G4033": ["7A33B0CB"],
++"G4034": ["A2EC8C67"],
++"G4040": ["4AA03E4E"],
++"G4041": ["E43E853D"],
++"G4042": ["CE8333C6"],
++"G4046": ["ADF6476C"],
++"G4047": ["2CF6926C"],
++"G4052": ["EE7D9F4A"],
++"G4056": ["58EDB3F3"],
++"G4057": ["97C26818"],
++"G4060": ["F8288DE1", "45A50F96", "0D901482"],
++"G4068": ["F11060A5"],
++"G4070": ["50217C80"],
++"G4071": ["56164B00"],
++"G4073": ["E19DA6E5"],
++"G4074": ["D10E103A"],
++"G4075": ["72253BDB"],
++"G4076": ["630F07C6"],
++"G4078": ["36459B59"],
++"G4080": ["CB9EE238"],
++"G4082": ["7F26614E"],
++"G4083": ["06918C17"],
++"G4086": ["065F6021"],
++"G4087": ["4ABA1D6A"],
++"G4093": ["C7862EA3"],
++"G4094": ["EEED1130"],
++"G4096": ["B5EF97C6"],
++"G4097": ["349BB68D"],
++"G4098": ["138A104E"],
++"G4100": ["7C594E1A"],
++"G4102": ["FEBCFD06"],
++"G4103": ["1CFD0383"],
++"G4104": ["3AF7E74E"],
++"G4106": ["6520304D"],
++"G4107": ["9D4B447A"],
++"G4110": ["3E0C9DAF"],
++"G4111": ["FB5AACF0"],
++"G4112": ["ACD08CE8"],
++"G4113": ["054CF5F6"],
++"G4114": ["66AA3C64"],
++"G4115": ["654A4684"],
++"G4116": ["5D09236F", "90EF991E"],
++"G4117": ["D03CDB53"],
++"G4118": ["D2D2D437"],
++"G4119": ["E164A09F"],
++"G4120": ["DA31F3AC"],
++"G4122": ["71CEAC6F", "FE3FB8EE"],
++"G4123": ["062D439C"],
++"G4126": ["CE464F0E"],
++"G4127": ["0EA2AE36"],
++"G4128": ["7BDEC762"],
++"G4130": ["90FA1539"],
++"G4131": ["23180CF7"],
++"G4132": ["7A6027B8"],
++"G4133": ["D1E2324B"],
++"G4501": ["D50A166F"],
++"G4504": ["A143A8C5"],
++"G4520": ["B1E268DA"],
++"G4522": ["C3655A59"],
++"G4524": ["A8D828A0", "107CBF61"],
++"G4529": ["A948AB7E"],
++"G4532": ["3D45DE4F"],
++"G4533": ["DB30F773"],
++"G5502": ["E400DFC3"],
++"G5503": ["6C48C06F"],
++"G5504": ["0F56785A"],
++"G5505": ["E0D5E18A"],
++"G5506": ["496AF51C"],
++"G5508": ["2E515F82"],
++"G5510": ["3B5CC398"],
++"G5511": ["09FBB30E"],
++"G5512": ["9378FBCD"],
++"G5513": ["FFE7B3C7"],
++"G5517": ["60D4CEDB"],
++"G5519": ["36A3AAA4"],
++"G5521": ["0288F3E1"],
++"G5522": ["65AC1D2B"],
++"G5523": ["7DC98176"],
++"G5524": ["F0BFAD42"],
++"G5525": ["96ED2E5D"],
++"G5527": ["BD090C67"],
++"G5529": ["CBE2C1F6"],
++"G5534": ["238BF5DB", "75D2E54D"],
++"G5535": ["E490DC4A"],
++"G5536": ["77B5B10B", "6A3F5AE2", "A6DCE438", "01BC1604"],
++"G5538": ["7EF8B162"],
++"G5539": ["7EF8B162"],
++"G5540": ["65071CCC", "9FE71002", "EC229156", "0ABED379"],
++"G5541": ["A1F1CFE7"],
++"G5542": ["01BC1604"],
++"G5543": ["EE1603C5", "4F39783C"],
++"G5544": ["46924DC3"],
++"G5545": ["237076A4"],
++"G5546": ["6D8C2206"],
++"G5547": ["E35E25FB"],
++"G6038": ["EC8E5783"],
++"G7001": ["53A293B5"],
++"G9999": ["AF050C46"],
++"GAXE1": ["E8A9FD04"],
++"GTX420": ["475215A0"],
++"HC5": ["7FDC6236"],
++"JN20140115": ["A321399C"],
++"M8010": ["9B1561B3"],
++"MDGM1": ["DDD02BA4"],
++"R1000": ["2652AD21"],
++"RS333444": ["D79FD3EC"],
++"RS333445": ["9AED7B26"],
++"SF1": ["6332EDCC"],
++"SF2": ["72F11771"],
++"SF4": ["0B670A3E"],
++"SF8": ["8362D852"],
++"SF9": ["E7B287FE"],
++"STI1": ["918669F8"],
++"T100016": ["8C5C93B8"],
++"T100026": ["D2CF6EBE"],
++"T100036": ["1A406299"],
++"T100046": ["A4F48A1A"],
++"T100076": ["BAC87612"],
++"T100096": ["CF1FF00A"],
++"T100116": ["9EDDEB3D", "CC506D37", "CF1FF00A"],
++"T101016": ["224256C7"],
++"T101046": ["B5804771"],
++"T102013": ["A7255BA8"],
++"T103016": ["98D49170"],
++"T103026": ["F390D406"],
++"T103036": ["85BCC1C7"],
++"T103046": ["1B1754CB"],
++"T103056": ["EE1638AC"],
++"T103066": ["5BB8B2D4"],
++"T104026": ["ED50E75C"],
++"T104036": ["E98EE370"],
++"T104066": ["A6E1D401"],
++"T105013": ["453C405E"],
++"T106083": ["1A761E67"],
++"T106093": ["1E740145"],
++"T106103": ["553289B3"],
++"T106113": ["C05B7A4A"],
++"T106123": ["98794702"],
++"T106133": ["4416CE39"],
++"T106143": ["9A5723B6"],
++"T106153": ["224FF103"],
++"T106183": ["2A97E6AF"],
++"T106193": ["E9310D3B"],
++"T106203": ["BA7A870B"],
++"T106213": ["B8E7668A"],
++"T106223": ["8837E896"],
++"T106233": ["C99FAD92"],
++"T106253": ["05CC7369"],
++"T106263": ["96C947F3"],
++"T106273": ["2BBEE127"],
++"T107016": ["C3D6A5D4"],
++"T107026": ["00F225AC"],
++"T107036": ["F9CD7079"],
++"T11013": ["1C77AD21"],
++"T11016": ["F1E22F43"],
++"T11026": ["C7EE8965"],
++"T11033": ["48AD505D"],
++"T11036": ["BB83B528"],
++"T11043": ["EBACFB5A"],
++"T11046": ["D83369D9"],
++"T11053": ["22ADBD66"],
++"T11056": ["44F66BFF"],
++"T11063": ["12AD6178"],
++"T11066": ["5463F50F"],
++"T11073": ["C74DCB35"],
++"T11076": ["F60EF143"],
++"T11083": ["25DFE62A"],
++"T11086": ["13BDF374"],
++"T11096": ["85B23606"],
++"T11103": ["B0C5E3F7"],
++"T11106": ["F39E4BF2"],
++"T11111": ["76F2BED8"],
++"T11113": ["ECA6CFFA"],
++"T11116": ["7C982C59"],
++"T11123": ["EB7E36C3"],
++"T11133": ["3960A00F"],
++"T11136": ["A33EB522"],
++"T11143": ["24A7F28C", "B2F2A69B"],
++"T11153": ["0894D8FB"],
++"T11163": ["AB2C52B0"],
++"T11173": ["920A3031"],
++"T11193": ["0A885405"],
++"T112016": ["3044460C"],
++"T112026": ["81C9662B"],
++"T112036": ["70155B5B"],
++"T112046": ["1BD0C6A3", "30B512EE"],
++"T112056": ["B2E7CC49"],
++"T112066": ["10E0BA69"],
++"T113016": ["5D5C9ADE"],
++"T113026": ["DF036B62", "F09353B4"],
++"T113036": ["741EB624"],
++"T113046": ["BEF9A4F4"],
++"T113066": ["B270C265"],
++"T113076": ["E5A24999"],
++"T113086": ["44EE5F20"],
++"T113096": ["0E1F263F"],
++"T113106": ["78E92143"],
++"T114033": ["D2A9BF92"],
++"T115016": ["1ADE9488"],
++"T115026": ["B467432E"],
++"T115036": ["5F872737"],
++"T119016": ["5545E909"],
++"T119026": ["3E30D365"],
++"T119036": ["6C415016"],
++"T119046": ["5A8ABE51"],
++"T119066": ["63FBF497", "DF72BD79"],
++"T119076": ["F7775A09"],
++"T119086": ["EA9C4878"],
++"T119096": ["05A486E9"],
++"T119106": ["E439B101"],
++"T119126": ["B362B705"],
++"T119136": ["F8BEFF56"],
++"T119146": ["C61ED2ED", "6FB49FF8", "E2288416"],
++"T119156": ["9920E7B7"],
++"T119176": ["ED10BC9E"],
++"T119186": ["321BB6BD", "C2DBF2AE"],
++"T119216": ["63729B74"],
++"T119236": ["ADA75F2F"],
++"T120056": ["76E6D20D"],
++"T120066": ["AA8B19BC"],
++"T120076": ["CAE0E3A6"],
++"T120086": ["1AB8F1A1"],
++"T120096": ["42BFB7EB"],
++"T120106": ["408CF5C3"],
++"T1201166": ["B3ABB15E"],
++"T120126": ["7492B1DE"],
++"T120136": ["4A9C62F9"],
++"T120146": ["FA3024AF", "68865F6F"],
++"T12016": ["13FE08A1"],
++"T12026": ["729EDD17"],
++"T12033": ["95A351F5"],
++"T12043": ["D8EEB2BD"],
++"T12046": ["DCF6E8B2"],
++"T12053": ["0CD405DB", "85C956EF"],
++"T12056": ["165DEFBF"],
++"T12063": ["5AA0F3A0"],
++"T12066": ["08FA5A3F"],
++"T12076": ["14744883"],
++"T122016": ["C845860D"],
++"T122026": ["10ABD93F"],
++"T122036": ["69412AE8"],
++"T123456": ["14E3FB7B"],
++"T124016": ["A84D28A1"],
++"T124026": ["6A176576"],
++"T124036": ["D6724B84"],
++"T124056": ["7E6F126C"],
++"T124066": ["8DB0937E"],
++"T125016": ["7BA49EDB"],
++"T125036": ["1AAF7707"],
++"T125056": ["BC5A0562", "6ABAB577"],
++"T125066": ["DBC4340C"],
++"T130016": ["EBE9E840"],
++"T130026": ["D02D3282"],
++"T130036": ["C9198E19"],
++"T13016": ["187C6AF6"],
++"T13026": ["721B5744"],
++"T13036": ["0677C210"],
++"T13043": ["8F3F6E4D"],
++"T13046": ["AF9F275D"],
++"T13056": ["E0639CA2"],
++"T13063": ["AFFB4B00"],
++"T13066": ["DCB76FB7"],
++"T13073": ["0677C210", "B2FE74D8"],
++"T13076": ["17BE551C"],
++"T13083": ["336BBF3E"],
++"T13086": ["FE898CC9", "CDE15A2A"],
++"T13093": ["98D224A5"],
++"T13096": ["EDE636B9"],
++"T13103": ["61BA8199"],
++"T13106": ["38174F40"],
++"T132016": ["A771E1A4"],
++"T132026": ["B599B9F9"],
++"T132036": ["DF3ACF59", "7F9A6FD8", "0125FC8B"],
++"T132056": ["D57F8BA7"],
++"T132066": ["11194414"],
++"T133013": ["AF8F3371"],
++"T133016": ["F035C737"],
++"T133023": ["CDF5678F"],
++"T133037": ["CDF5678F"],
++"T1340": ["6C92E44D"],
++"T137036": ["5BC0DBB8"],
++"T137056": ["C83FFA1B"],
++"T137066": ["5C523C0B"],
++"T139016": ["C7B6435E"],
++"T139036": ["B024882E"],
++"T139066": ["7AD115FF"],
++"T139086": ["0764139F"],
++"T14013": ["94596174"],
++"T14023": ["0C1DEB47"],
++"T14026": ["BDC8F02C"],
++"T14033": ["A2990031"],
++"T14036": ["7ADF232F"],
++"T14043": ["D563E07F"],
++"T14046": ["CD7EEEB7"],
++"T14056": ["74736A80"],
++"T14063": ["1AFCC1DA"],
++"T14066": ["3ACE429B"],
++"T14073": ["6240F579"],
++"T14076": ["2D1766E9"],
++"T14083": ["4762062A", "7597A5C2"],
++"T14086": ["00F05D07"],
++"T14093": ["5D162D21"],
++"T14096": ["64FB13AA"],
++"T14103": ["DE48DCE3"],
++"T14113": ["A0837741"],
++"T14116": ["79587507", "EBD6D5BA"],
++"T14123": ["91A144B8"],
++"T14126": ["FE7A7ED1"],
++"T14133": ["965B2628"],
++"T14136": ["B9895365"],
++"T14143": ["9FB70301"],
++"T14163": ["31B83D22"],
++"T144013": ["ABE9C415"],
++"T144026": ["41858F6F"],
++"T146023": ["2AF4427F"],
++"T147013": ["5B85DEED"],
++"T148066": ["6A7E606E"],
++"T148086": ["C9E3F2DC"],
++"T148096": ["9789EA79"],
++"T148156": ["109994D0"],
++"T148166": ["B8D4E0BD"],
++"T15013": ["54CF8C29"],
++"T15016": ["017410AE"],
++"T15023": ["767780D7"],
++"T15033": ["44817E92"],
++"T15036": ["543A5869"],
++"T15043": ["D7B4FEBF"],
++"T15046": ["CAA044A1"],
++"T15053": ["5EA0C97D"],
++"T15056": ["1A3EAF57"],
++"T15063": ["68C70362"],
++"T15076": ["C11E4BA1"],
++"T15083": ["02FB0747"],
++"T15086": ["1BDC1A5E"],
++"T15096": ["86151BF1"],
++"T151016": ["C991668D"],
++"T151026": ["6634B130"],
++"T15103": ["9E57D92E"],
++"T151036": ["4243CAF3"],
++"T151046": ["B28BDD69"],
++"T15106": ["BEFB6FAE"],
++"T15116": ["13E7B519"],
++"T15156": ["B95E25C9"],
++"T15166": ["A451F9A1"],
++"T15176": ["45FF0B4B"],
++"T15186": ["CFC440E8"],
++"T152016": ["D055A462"],
++"T158016": ["48FB7E7C"],
++"T16013": ["21A0E749"],
++"T16023": ["83B4D5FB"],
++"T16033": ["97FC42D2"],
++"T16043": ["5E246938"],
++"T161016": ["75A96D4E"],
++"T161026": ["425132F0"],
++"T164016": ["0786EA0B"],
++"T164046": ["B906B992"],
++"T164056": ["24F1A3BB"],
++"T164106": ["ECEC5647"],
++"T166013": ["F800C814"],
++"T17013": ["4FF37E66"],
++"T172016": ["67C309C6"],
++"T172026": ["9E5BE31B"],
++"T172036": ["8135702C"],
++"T172046": ["B9075385"],
++"T172056": ["49DE0062"],
++"T172066": ["9698BBDE"],
++"T172076": ["F126918B"],
++"T172086": ["BAD30FFA", "C5C5A4B0"],
++"T172096": ["9821D0A3"],
++"T172106": ["AC5BC26A"],
++"T172116": ["5396796F"],
++"T172126": ["2EBB90A3"],
++"T172136": ["C4B4E112"],
++"T172146": ["F067C103"],
++"T172156": ["A33D5803"],
++"T172166": ["7024843A"],
++"T172176": ["7B64CD98"],
++"T172186": ["23473A8A"],
++"T172196": ["E051EA62"],
++"T172206": ["96947F57"],
++"T177016": ["1A58D5FE"],
++"T18013": ["E75EC3E0"],
++"T18023": ["4CF676B3"],
++"T18033": ["1B3F399A"],
++"T18043": ["5F553E29"],
++"T18053": ["4C4CAAD8"],
++"T18063": ["CA90FF51", "8D606480"],
++"T183457": ["647DF504"],
++"T19401": ["47AEBFCB"],
++"T19402": ["F466EEDD"],
++"T20013": ["599BE386"],
++"T20023": ["9E2D5B91"],
++"T20033": ["13795DCA"],
++"T20043": ["BAFC375F"],
++"T20053": ["A9A0083D"],
++"T2046": ["DCF6E8B2"],
++"T21016": ["707017E5"],
++"T22013": ["A4FBF9A9"],
++"T22023": ["94CDCE8D"],
++"T22033": ["69796E93", "5BE10C6A"],
++"T22043": ["F839A811"],
++"T22046": ["F6B6A9D8"],
++"T22053": ["F6B6A9D8"],
++"T22056": ["4F327B3A", "CD8C472A"],
++"T22063": ["4F327B3A"],
++"T22066": ["409E5D14"],
++"T23013": ["A76C4A29"],
++"T23016": ["BECFC39B"],
++"T23026": ["F516E7D9"],
++"T23033": ["7EBA7A5C"],
++"T23036": ["1BD9FEF1"],
++"T23043": ["312FA0F2"],
++"T23046": ["3C14E15A"],
++"T23056": ["DC678F6D"],
++"T23066": ["BD3074D2"],
++"T23086": ["BC37401A"],
++"T239016": ["77772691"],
++"T239026": ["28014BDC"],
++"T239036": ["165E7987"],
++"T239046": ["8E89A9F3"],
++"T239056": ["2D965364"],
++"T24013": ["E833067E"],
++"T24016": ["E833067E"],
++"T24033": ["61276D21"],
++"T24036": ["C8BB0257"],
++"T24046": ["195B7E1F", "4B680285"],
++"T24053": ["E9A54EED"],
++"T24056": ["5F51983B"],
++"T24063": ["39BE80EC"],
++"T24076": ["BB1FC9CE", "BC5DE3AC"],
++"T24083": ["1CF3238B", "B1DEDFAD"],
++"T24096": ["59C71866"],
++"T25013": ["81A2C800"],
++"T25023": ["40F4AACC"],
++"T25036": ["C51F40CB"],
++"T25046": ["CDDF62D3"],
++"T25053": ["10BB359B"],
++"T25063": ["2B75B52F"],
++"T25073": ["8E5E13BA"],
++"T25076": ["210A2FCD"],
++"T25093": ["1B69241F"],
++"T25103": ["B6EA5016"],
++"T25113": ["944135CA"],
++"T25123": ["42CF9B5B"],
++"T25133": ["79CD5F9F", "3AFA2D7B"],
++"T25143": ["7F891DFC", "3F02618E"],
++"T26013": ["8BA7E6C5"],
++"T26023": ["7E729693"],
++"T27013": ["1ACBE608"],
++"T274026": ["6BD2ACCB", "56D2C71B"],
++"T28013": ["391866A1"],
++"T28023": ["9625C434"],
++"T28026": ["70626304"],
++"T28033": ["755D0B8A"],
++"T28036": ["BC37401A"],
++"T28043": ["975693CE"],
++"T28053": ["2CFC9F61"],
++"T28076": ["CBE6C1EA"],
++"T28216": ["419BCB02"],
++"T29013": ["FA451982"],
++"T29016": ["CC73F3A9"],
++"T29023": ["FF9E9F45", "FA451982"],
++"T30013": ["9B5C28EA"],
++"T30016": ["BC61AA50", "85102799"],
++"T32013": ["731FA4A1"],
++"T32023": ["7F45719B"],
++"T32033": ["637FE8F3"],
++"T32043": ["81F939DE", "5FE351B8"],
++"T32053": ["41C5FB4F"],
++"T32063": ["6091C36E"],
++"T33013": ["A00DA987"],
++"T33016": ["DC9F02DB"],
++"T33023": ["60B5616F", "56F0DBB2"],
++"T33026": ["F3D65BAA"],
++"T33033": ["35CBD237", "B41B77CF"],
++"T33046": ["35CBD237"],
++"T33056": ["250E3EC3"],
++"T33066": ["B97B735D"],
++"T33086": ["C6D4A240"],
++"T34016": ["2351CE61"],
++"T34026": ["AABB349F"],
++"T34036": ["65242680"],
++"T35013": ["8FDE18AB"],
++"T35016": ["1335DDAA"],
++"T35026": ["2041885E"],
++"T35036": ["184018F9"],
++"T35046": ["58A7F7B4"],
++"T36016": ["BD5933EE"],
++"T36023": ["90C6E20C"],
++"T36026": ["53913991"],
++"T36033": ["79F33EB6"],
++"T36036": ["5F86DDC9"],
++"T36043": ["32FB633D"],
++"T36046": ["227A1178"],
++"T36056": ["0A0E67D8"],
++"T36066": ["AAE4089F"],
++"T37016": ["DEE8876D"],
++"T40013": ["77BBD841"],
++"T40023": ["7E203D2B"],
++"T41013": ["AB22D002"],
++"T42023": ["C511E8D2"],
++"T43013": ["24408C73"],
++"T43023": ["BB43F0DE"],
++"T44013": ["7867DA3A"],
++"T44016": ["CAF8EB2C"],
++"T44023": ["5E93C8B0"],
++"T44033": ["0EAC7440"],
++"T45013": ["05650B7A"],
++"T45033": ["28165BD1"],
++"T46013": ["7222EBB3"],
++"T46023": ["B804A105"],
++"T46033": ["22E1F04A"],
++"T47016": ["713D377B"],
++"T47026": ["391866A1", "EFFC0FA6"],
++"T47046": ["B9CE9051"],
++"T47056": ["FBBD7EF4"],
++"T47066": ["D3F300AC"],
++"T48000": ["16EAD64C"],
++"T48003": ["1471B765"],
++"T48016": ["248CD09E"],
++"T48023": ["A0015440"],
++"T48026": ["3225BAAF"],
++"T48036": ["AF041BE6"],
++"T48043": ["E14250AE"],
++"T48056": ["74BBA09B"],
++"T48063": ["8F4E1005"],
++"T48066": ["A0015440"],
++"T48073": ["AEB4B262"],
++"T48076": ["D48A8B02", "9EEFE971"],
++"T48083": ["11B56228"],
++"T48086": ["E14250AE"],
++"T48093": ["99F414FF", "D6695695"],
++"T48096": ["4840348C", "CC0E694F"],
++"T48103": ["04F388E6"],
++"T48106": ["9C4DD057"],
++"T48113": ["775BC464"],
++"T48116": ["58037BC6"],
++"T48123": ["F9872055"],
++"T48126": ["9D44F9D1", "FECF9B94"],
++"T48133": ["3D239046"],
++"T48136": ["10C89166"],
++"T48143": ["D8D2EFD7"],
++"T48146": ["10E4EC63"],
++"T48153": ["8C64445E"],
++"T48156": ["4E614548"],
++"T48163": ["802CD123"],
++"T48173": ["AD9D0EC0"],
++"T48176": ["1DE28BB1"],
++"T48196": ["BEAFCE84"],
++"T48206": ["894686F0"],
++"T48216": ["3BF46DCE"],
++"T48226": ["1F07577F"],
++"T48236": ["1312CF22"],
++"T48246": ["D737CF3D"],
++"T48256": ["7E6BEF15"],
++"T48266": ["841EDBC0"],
++"T48286": ["13C181A4"],
++"T48296": ["4EB4D5E4"],
++"T48326": ["131F36A6"],
++"T48336": ["A7CACD59"],
++"T48346": ["89FC54CE"],
++"T48356": ["631CC8E9"],
++"T48366": ["78C2F046"],
++"T48376": ["56512EE5"],
++"T48416": ["C2C13B81"],
++"T48426": ["2884C6D1"],
++"T49013": ["5D8BF68B"],
++"T49016": ["7EB6B86B"],
++"T49023": ["4D49A166"],
++"T49033": ["8A1B19AD"],
++"T49043": ["83B6B6BA"],
++"T49053": ["4646C694"],
++"T49063": ["52DA4E76"],
++"T49073": ["BD89FD09"],
++"T49076": ["5FE351B8"],
++"T49083": ["24431625"],
++"T49086": ["59A2A368"],
++"T49093": ["880BF311"],
++"T49096": ["BC4D9B20"],
++"T49103": ["1AEF72EA"],
++"T49106": ["C49E3A0A"],
++"T49113": ["0B440FED"],
++"T49116": ["0CA5BB64"],
++"T49123": ["7FF5529F"],
++"T49126": ["37DC0108"],
++"T49133": ["30CF37D0"],
++"T49143": ["F842240B", "6F4183C0", "9BDC230C"],
++"T49146": ["EA27976E"],
++"T49166": ["D320D5D3", "96184F4F"],
++"T49176": ["A243816D"],
++"T49186": ["1B569DC2", "A40972A1"],
++"T49196": ["13BC5B72"],
++"T49206": ["A77E4E9F"],
++"T49216": ["652E8B7D"],
++"T49226": ["AB2ABC8E"],
++"T49236": ["390918C6"],
++"T50016": ["97ADD5BD", "2613C005", "90FB8818"],
++"T50026": ["83D56F64"],
++"T50036": ["74ED7607"],
++"T50046": ["0E33FC75"],
++"T50056": ["E361DB13"],
++"T50076": ["58EDB3F3"],
++"T50086": ["0489FF8E"],
++"T50096": ["0464ACA4"],
++"T50106": ["5E2966F1"],
++"T50116": ["DEA53D19"],
++"T50126": ["D0E7B466"],
++"T50136": ["AA68A92E"],
++"T50146": ["21283B14"],
++"T50156": ["963F4969"],
++"T50166": ["F509145F"],
++"T50176": ["41FCC497"],
++"T50186": ["F653C508"],
++"T50216": ["D550C928"],
++"T50236": ["9BFC279C", "2641653F", "93E509EA"],
++"T50256": ["E91AED05"],
++"T50266": ["BD385C27"],
++"T50276": ["BD468C42", "FB55C785"],
++"T50286": ["44E3BFFF"],
++"T50296": ["F4ABEDBA"],
++"T50306": ["79EBA28A"],
++"T50316": ["046E3945", "0460611C"],
++"T50326": ["67A9860B"],
++"T50336": ["D523B552"],
++"T50346": ["22D77E6D"],
++"T50356": ["7D4450AD"],
++"T50366": ["E56023A0"],
++"T50376": ["E2E21B72", "A0CAF97E"],
++"T50386": ["4B195FC0"],
++"T50396": ["CBBF4262"],
++"T50406": ["679557BC"],
++"T50416": ["70C3428D"],
++"T50426": ["FB599B86"],
++"T50436": ["400F4BA7"],
++"T50446": ["CA323B3E"],
++"T50456": ["2DEDE3DB"],
++"T5046": ["8EEDFD51"],
++"T50466": ["1EA07AF2", "D975E93C"],
++"T50476": ["A3CF6E9C"],
++"T50486": ["16B2D816"],
++"T50496": ["C25ABD9E"],
++"T50516": ["CA534B1A"],
++"T50526": ["306861A2"],
++"T50536": ["A0B54CBC"],
++"T50546": ["24629C78"],
++"T50556": ["D4E4B4E8"],
++"T50566": ["DCE29C9D"],
++"T50576": ["A5D29735"],
++"T50586": ["EAA2ACB7"],
++"T50596": ["4E65E483"],
++"T50606": ["3ED83362"],
++"T50616": ["C9FC876D"],
++"T50626": ["F1ECC4DF"],
++"T50636": ["C17ACEE5"],
++"T50646": ["26F64B2A"],
++"T50656": ["9438F5DD"],
++"T50676": ["D14B811B"],
++"T50686": ["74C65A49"],
++"T50696": ["D63473AA"],
++"T50706": ["BDDBB763"],
++"T50716": ["1BF67A07"],
++"T50726": ["1EE58B03"],
++"T50746": ["1D8EE010"],
++"T50756": ["160B7090"],
++"T50766": ["3529180F"],
++"T50776": ["F785F9D7"],
++"T50786": ["B56A8220"],
++"T50796": ["8CA45ACD"],
++"T50806": ["7F1DC0AA"],
++"T50816": ["14A8064D"],
++"T50826": ["A582F45A"],
++"T50836": ["E04FFC2B"],
++"T50846": ["3F848A92"],
++"T50856": ["E8EE917E"],
++"T50876": ["499955F2"],
++"T50886": ["CF690A75"],
++"T50896": ["0A4F48C3"],
++"T50901": ["EA2E48C0"],
++"T50906": ["95BBF87B"],
++"T50916": ["012591F9", "5C015888"],
++"T50926": ["DB0BE0C2"],
++"T50936": ["66018ABC", "779C1244"],
++"T50946": ["AEB3F65F"],
++"T50956": ["61F90A8A"],
++"T50966": ["15785956"],
++"T50976": ["E10A25C0"],
++"T50986": ["289DA2C5"],
++"T50996": ["E19FBC93"],
++"T55016": ["D4DC5188", "82013EF6"],
++"T56016": ["7459AD06"],
++"T56026": ["39AB50A5"],
++"T56036": ["A9804DCC"],
++"T56046": ["AAB2C6C4"],
++"T56056": ["E7F48D30"],
++"T574013": ["003A0754"],
++"T574016": ["045A5D71"],
++"T574023": ["25B7063E"],
++"T58013": ["80F1035C"],
++"T58016": ["1E369AE2"],
++"T58026": ["44F4FA05"],
++"T58033": ["CCF52828"],
++"T58056": ["1BF92520"],
++"T60016": ["EB5B1CBF"],
++"T60023": ["0CD09D31"],
++"T60033": ["A8DF1C4C"],
++"T61013": ["88FDD060", "D757F924"],
++"T63013": ["D51EE8C2"],
++"T64013": ["4602584F"],
++"T66013": ["51AD7797"],
++"T66023": ["DD82C401"],
++"T67013": ["4148F816"],
++"T67023": ["81F0C3CF"],
++"T68013": ["CAE883C5"],
++"T68023": ["F5442334"],
++"T68033": ["360C1B20"],
++"T68053": ["A60D8619"],
++"T68063": ["47E0A64E", "BA3554BC"],
++"T69026": ["9FC340A7"],
++"T69046": ["2737F92E"],
++"T69066": ["FD2B35E3"],
++"T70013": ["E869EFB1"],
++"T70016": ["A80D18AA", "01E719C8"],
++"T70026": ["15F4D302"],
++"T70036": ["7CD40BEA"],
++"T70043": ["D444E1F0"],
++"T70046": ["6A5CF104", "6E3EDC7C"],
++"T70056": ["2148D56D", "B638B6A3", "A744921E"],
++"T70063": ["BFD24BE8"],
++"T70066": ["5C218C6A", "40F17BB3"],
++"T70076": ["59ABE7F9"],
++"T70086": ["056A6E03"],
++"T70096": ["A920C852"],
++"T70106": ["E9742041", "2DA36E01"],
++"T70126": ["7DB434BA"],
++"T70136": ["EE988BD9"],
++"T70146": ["8FDAA9BB"],
++"T70156": ["408B1CDB"],
++"T70166": ["BBAD77A4"],
++"T70176": ["B9709A99"],
++"T70186": ["9C3973A4"],
++"T70196": ["5F09FA41"],
++"T70206": ["0AEF5B1F"],
++"T70216": ["85A93F8D"],
++"T70226": ["1F14EFC6"],
++"T70246": ["4DEA40BA", "39790728", "B58AE71D"],
++"T70276": ["4608F53A"],
++"T70286": ["FDEED51D"],
++"T70296": ["D91B52B8"],
++"T70316": ["5696A5BC", "EE988BD9"],
++"T70326": ["FBE254EA"],
++"T70366": ["3F440D3F"],
++"T70386": ["1C07B337"],
++"T70406": ["1B173F09"],
++"T70426": ["B599B9F9"],
++"T70436": ["D4B122F9"],
++"T70446": ["AF235FDF"],
++"T71013": ["5D30BEFB"],
++"T72013": ["93BE47CF"],
++"T72023": ["24F87987"],
++"T72033": ["8774BC79"],
++"T73013": ["9D137E7F"],
++"T73023": ["62BAD606"],
++"T73033": ["48467542"],
++"T73043": ["B8CE98B3"],
++"T74013": ["FB3CA1E6"],
++"T74023": ["A8BFDBD6"],
++"T74033": ["F49C3A86"],
++"T76013": ["30BF8637"],
++"T76016": ["3D842478"],
++"T76023": ["437BA326"],
++"T76026": ["4EDAEC59"],
++"T76033": ["1381B313"],
++"T76036": ["3D36135B"],
++"T76046": ["CFAA9BCE"],
++"T76053": ["B2F18328", "5A652458"],
++"T76056": ["D9D4C6E2"],
++"T76063": ["429FAF0A", "0E0107F1"],
++"T76066": ["87A281AE"],
++"T76073": ["B26E1BA9", "9B08E4E4"],
++"T76076": ["B9BC07BC"],
++"T76083": ["B3DB0C71"],
++"T76086": ["7E41C8FE"],
++"T76093": ["A8DE6AEA"],
++"T76096": ["E7CBA1D8"],
++"T76103": ["10BE1D93", "7C161C48"],
++"T76106": ["17D108ED", "2ADB0364"],
++"T76113": ["B0416C60"],
++"T76123": ["0811CD0E", "F96FE15B"],
++"T76126": ["EAD69824"],
++"T76133": ["1381B313"],
++"T76136": ["9377F1B5", "19F38AE5"],
++"T76143": ["4582817B"],
++"T76153": ["96C01FC6", "0A0993CF"],
++"T76163": ["5171A4E4", "E040F0DA"],
++"T79016": ["924E57D3"],
++"T79026": ["DACA01C3", "53434BAB"],
++"T79036": ["42589B79", "E85E5270"],
++"T79046": ["EB8F4374"],
++"T79066": ["EDE60E88", "9FEFB1AB"],
++"T79076": ["F43793FF"],
++"T79086": ["DA1440C9"],
++"T79096": ["C5834437", "FA537A45"],
++"T79106": ["84A5A2DC"],
++"T79116": ["0171B47F"],
++"T79136": ["DECCC874"],
++"T79146": ["9D134001"],
++"T7914650": ["8C00AD61"],
++"T79156": ["77B416E4"],
++"T79196": ["FAC29677", "DCFFA327"],
++"T80146": ["E5517B77"],
++"T81016": ["250111DF"],
++"T81023": ["5E6FE52C"],
++"T81026": ["C8620574"],
++"T81033": ["A6C6305A"],
++"T81036": ["F764005E"],
++"T81046": ["E5517B77", "D0E7A0B6"],
++"T81056": ["E389D7E7"],
++"T81066": ["F22412B6"],
++"T81076": ["BDBA113E"],
++"T81086": ["B929D6C5"],
++"T81096": ["A3B00D6E"],
++"T81106": ["83699E34"],
++"T81116": ["BD556381"],
++"T81126": ["C4674ADF"],
++"T81136": ["E7014092"],
++"T81146": ["B870C2F7"],
++"T81156": ["A1264F17"],
++"T8116": ["BD556381"],
++"T81166": ["B36AB75C"],
++"T81176": ["2F75E896"],
++"T81186": ["1AA3A207", "5E19C1C0"],
++"T81196": ["B69DC53E"],
++"T81206": ["8DB9F378"],
++"T81216": ["24D7507C"],
++"T81226": ["34FB7B27"],
++"T81236": ["71F58614"],
++"T81246": ["1F6E574A"],
++"T81256": ["8FA0B6E6"],
++"T81276": ["21979ABB"],
++"T81286": ["81B7725D"],
++"T81296": ["883E33DB"],
++"T81306": ["EA342ED8"],
++"T81316": ["FBB1E120"],
++"T81326": ["10FA248F"],
++"T81336": ["DB41F2D5"],
++"T81346": ["A9E013D8"],
++"T81366": ["1233A229"],
++"T81386": ["18C09468"],
++"T81396": ["E587069E"],
++"T81406": ["4385E366", "E9FFCB37"],
++"T81416": ["D2437BB7"],
++"T81426": ["5650780B"],
++"T8142650": ["51C80498"],
++"T81436": ["11B5B590"],
++"T81446": ["0A46539B"],
++"T81456": ["88BB241F"],
++"T81476": ["863E0950"],
++"T81486": ["5FF71877"],
++"T81496": ["EFE850E5"],
++"T81506": ["BA6EAECA"],
++"T81516": ["EBABBC70"],
++"T81526": ["7BB9DD9B"],
++"T81536": ["AF6DE3E8"],
++"T81546": ["A5D023F9"],
++"T81556": ["512ADE32"],
++"T81566": ["5FB0C5D4"],
++"T81576": ["96A42431"],
++"T81586": ["D5A37CAB"],
++"T81616": ["BDAD1CBC", "ECFB5CB4"],
++"T83016": ["C8D8EFC3"],
++"T83026": ["56CFF3F1"],
++"T83036": ["7AE5E248"],
++"T83046": ["A0CF4366"],
++"T83056": ["9952FA85"],
++"T83066": ["6BC57B2C"],
++"T83076": ["1AA628B0"],
++"T83096": ["0F34950E", "CB2939F1"],
++"T83116": ["25E2F9D2"],
++"T83126": ["13F924D2", "B5E09338"],
++"T83136": ["7E9A8D32"],
++"T83146": ["204F97D8"],
++"T85013": ["E4F50206"],
++"T860": ["D625E584"],
++"T86016": ["B0B5E3C9"],
++"T86036": ["9177088C"],
++"T86046": ["CBC9951B"],
++"T86056": ["EF02D57B"],
++"T86066": ["4E1CC833"],
++"T87016": ["FD234CCD"],
++"T87036": ["FE6F2350"],
++"T87046": ["9B1C96C0"],
++"T87056": ["A719542E"],
++"T87066": ["99CA1BFB"],
++"T87076": ["253512CF"],
++"T87106": ["081012F0"],
++"T88016": ["291A3E4B"],
++"T88026": ["70B0A5D7"],
++"T88056": ["D97D1699"],
++"T88066": ["CCD73738", "FBDD4520", "74CEE0A7"],
++"T880660": ["FBDD4520"],
++"T88076": ["61DE6FE0"],
++"T88086": ["2B8C8CCE", "2307B905"],
++"T8812650": ["F9F2BCEB"],
++"T88136": ["B06674A8"],
++"T88146": ["74CEE0A7"],
++"T88156": ["8360B66A"],
++"T89016": ["7753A296"],
++"T89026": ["C10268DA"],
++"T89036": ["80416D0D"],
++"T93016": ["9BA5A063"],
++"T93026": ["A154433A"],
++"T93036": ["EB5E0B28"],
++"T93046": ["61E9C309"],
++"T93056": ["96D8440C"],
++"T93066": ["15357DDE"],
++"T93076": ["F9B396B8"],
++"T93086": ["48993DC3"],
++"T93126": ["DA4AB3CD"],
++"T93146": ["04E3BCCA"],
++"T93156": ["629E5963"],
++"T93166": ["F50BE478"],
++"T93176": ["401DC618"],
++"T93216": ["CB5A8B85"],
++"T93246": ["B1D15D0F"],
++"T95013": ["1B003498"],
++"T95016": ["966D5286", "679C41DE"],
++"T95026": ["0FF33054"],
++"T95036": ["4CA3A8FB", "D10FBA51"],
++"T95043": ["91B57D2B"],
++"T95046": ["8EEDFD51"],
++"T95053": ["8843F2C9"],
++"T95063": ["D1C8C1C5"],
++"T95066": ["3CD2B7E6", "95B5484D"],
++"T95073": ["F25F1E49"],
++"T95076": ["FB1EA6DF", "4DD4E4A5"],
++"T95083": ["5BAF53D7"],
++"T95086": ["179A1AA2", "2BF3626F"],
++"T95093": ["2AB26380"],
++"T95096": ["CA2BF99D"],
++"T95103": ["914EC662"],
++"T95106": ["74DDED00", "BC597D48"],
++"T95126": ["8352B1D0", "F27C576A"],
++"T95136": ["4BFE045C"],
++"T95146": ["1227B2B2"],
++"T95166": ["D63E9F2D"],
++"T95176": ["92B6F255"],
++"T95186": ["3FE3D63B"],
++"T95196": ["A35C2B2F", "74CA4060", "9BB3B180", "DD27C84E"],
++"T97026": ["D10E103A"],
++"T97036": ["CC8B2B69"],
++"T97046": ["B496DE28"],
++"T97056": ["B5AE351D"],
++"T97066": ["8239DD17"],
++"T97096": ["015F2713"],
++"T97106": ["27E59E35"],
++"T97116": ["DD638AF6"],
++"T97126": ["C0DCE0E5", "D68E9C00"],
++"T97136": ["EDB4D4AA"],
++"T97146": ["7290770D"],
++"T999999": ["5B167D78"],
++"TECTOY2001": ["0A22DF04", "48EE66CB"],
++"TECTOY2005": ["A5D5369E", "2E399179", "2A8C91CF", "AEA8B9B0", "2F6F3168"],
++"TITAN2": ["F0429FD6"],
++"TS39": ["F1E22F43"],
++"WUFS1": ["58987EA8"],
++"ZABU1": ["99194702"]
++}
+diff --git a/static/datasets/MegaDrive/names.json b/static/datasets/MegaDrive/names.json
+new file mode 100644
+index 0000000..dbf2073
+--- /dev/null
++++ b/static/datasets/MegaDrive/names.json
+@@ -0,0 +1,94 @@
++[
++["Alex Kidd in the Enchanted Castle", "Alex Kidd - Tenkuu Majou", "Alex Kidd - Cheongong Maseong"],
++["Altered Beast", "Juuouki"],
++["Another World", "Out of This World"],
++["Art of Fighting", "Ryuuko no Ken"],
++["Atomic Runner", "Chelnov"],
++["ATP Tour Championship Tennis", "ATP Tour"],
++["Barkley Shut Up and Jam 2", "Hoops Shut Up and Jam 2"],
++["Barkley Shut Up and Jam!", "Hoops Shut Up and Jam!"],
++["Beyond Oasis", "Story of Thor, The", "Story of Thor, The - Hikari o Tsugumono", "Legende de Thor, La"],
++["Brian Lara Cricket 96", "Shane Warne Cricket"],
++["Castle of Illusion Starring Mickey Mouse", "I Love Mickey Mouse - Fushigi no Oshiro Daibouken"],
++["Castlevania - Bloodlines", "Castlevania - The New Generation", "Vampire Killer"],
++["Contra - Hard Corps", "Probotector", "Contra - The Hard Corps"],
++["Crusader of Centy", "Soleil", "Shin Souseiki Ragnacenty", "Shin Changsegi - Ragnacenty"],
++["Cyber-Cop", "Corporation"],
++["Dahna - Megami Tanjou", "Daana"],
++["Deadly Moves", "Power Athlete"],
++["Desert Strike - Return to the Gulf", "Desert Strike - Wangan Sakusen"],
++["Dino Land", "Chou Touryuu Retsuden - Dino Land"],
++["Double Dribble - The Playoff Edition", "Hyper Dunk"],
++["Dune II - The Battle for Arrakis", "Dune - The Battle for Arrakis", "Dune II - Kampf um den Wuestenplaneten"],
++["ESWAT - City under Siege", "Cyber Police - ESWAT"],
++["European Club Soccer", "World Trophy Soccer"],
++["F-22 Interceptor", "F-22 Interceptor - Advanced Tactical Fighter"],
++["Fatal Fury", "Garou Densetsu - Shukumei no Tatakai"],
++["Fatal Fury 2", "Garou Densetsu 2 - Aratanaru Tatakai"],
++["Fatal Labyrinth", "Shi no Meikyuu - Labyrinth of Death"],
++["Fever Pitch Soccer", "Head-On Soccer"],
++["Fire Shark", "Same! Same! Same!"],
++["Flashback", "Flashback - The Quest for Identity"],
++["General Chaos", "General Chaos Daikonsen"],
++["Ghouls'n Ghosts", "Daimakaimura"],
++["Global Gladiators", "Mick & Mack as the Global Gladiators"],
++["Great Circus Mystery Starring Mickey & Minnie, The", "Great Circus Mystery - Mickey to Minnie Magical Adventure 2"],
++["Grind Stormer", "V-V"],
++["Growl", "Runark"],
++["Gynoug", "Wings of Wor"],
++["Jungle Strike", "Jungle Strike - Uketsugareta Kyouki"],
++["Ka-Ge-Ki - Fists of Steel", "Ka-Ge-Ki"],
++["Landstalker - The Treasures of King Nole", "Landstalker", "Landstalker - Die Schatze von Konig Nolo", "Landstalker - Le Tresor du Roi Nole", "Landstalker - Koutei no Zaihou"],
++["Last Battle", "Hokuto no Ken - Shin Seikimatsu Kyuuseishu Densetsu"],
++["Marko's Magic Football", "Marko"],
++["Mazin Saga - Mutant Fighter", "Mazin Saga"],
++["Mega Man - The Wily Wars", "Rockman - Mega World"],
++["Mega-lo-Mania", "Tyrants - Fight Through Time"],
++["Mystical Fighter", "Maou Renjishi"],
++["NFL Football '94 Starring Joe Montana", "NFL Football '94"],
++["NHL Hockey", "EA Hockey"],
++["Pac-Attack", "Pac-Panic"],
++["Phantasy Star II", "Phantasy Star II - Kaerazaru Toki no Owari ni"],
++["Phantasy Star III - Generations of Doom", "Toki no Keishousha - Phantasy Star III"],
++["Phantasy Star IV", "Phantasy Star - Sennenki no Owari ni"],
++["Revenge of Shinobi, The", "Super Shinobi, The"],
++["Risky Woods", "Jashin Draxos"],
++["Rock n' Roll Racing", "Rock 'n' Roll Racing"],
++["Shinobi III - Return of the Ninja Master", "Super Shinobi II, The"],
++["Sonic The Hedgehog 3", "Sonic 3"],
++["Splatterhouse 2", "Splatterhouse Part 2"],
++["Splatterhouse 3", "Splatterhouse Part 3"],
++["Steel Empire", "Empire of Steel", "Koutetsu Teikoku"],
++["Street Fighter II' - Special Champion Edition", "Street Fighter II' Plus - Champion Edition", "Street Fighter II' - Champion Edition"],
++["Streets of Rage 2", "Streets of Rage II", "Bare Knuckle II"],
++["Streets of Rage 3", "Bare Knuckle III"],
++["Strider II", "Journey from Darkness - Strider Returns"],
++["Super Street Fighter II", "Super Street Fighter II - The New Challengers"],
++["Sword of Vermilion", "Vermilion"],
++["Syd of Valis", "SD Valis"],
++["Teenage Mutant Ninja Turtles - The Hyperstone Heist", "Teenage Mutant Hero Turtles - The Hyperstone Heist", "Teenage Mutant Ninja Turtles - Return of the Shredder"],
++["Teenage Mutant Ninja Turtles - Tournament Fighters", "Teenage Mutant Hero Turtles - Tournament Fighters"],
++["Thunder Force II", "Thunder Force II MD"],
++["Thunder Force IV", "Lightening Force - Quest for the Darkstar"],
++["Tiny Toon Adventures - Buster's Hidden Treasure", "Tiny Toon Adventures"],
++["ToeJam & Earl in Panic on Funkotron", "ToeJam & Earl in Panik auf Funkotron"],
++["Toki - Going Ape Spit", "JuJu Densetsu"],
++["Tommy Lasorda Baseball", "Super League"],
++["Trouble Shooter", "Battle Mania"],
++["Twin Cobra - Desert Attack Helicopter", "Kyuukyoku Tiger"],
++["Two Crude Dudes", "Crude Buster"],
++["Valis", "Mugen Senshi Valis"],
++["Vapor Trail", "Kuuga - Operation Code 'Vapor Trail'"],
++["Warrior of Rome", "Caesar no Yabou"],
++["Warrior of Rome II", "Caesar no Yabou II"],
++["Whip Rush", "Whip Rush - Wakusei Voltegas no Nazo"],
++["Wimbledon Championship Tennis", "Wimbledon"],
++["Winter Olympic Games", "Winter Olympics"],
++["Wiz 'n' Liz - The Frantic Wabbit Wescue", "Wiz 'N' Liz"],
++["Wonder Boy in Monster World", "Wonder Boy V - Monster World III", "Turma da Monica na Terra dos Monstros"],
++["World Championship Soccer", "World Cup Soccer", "World Cup Italia '90"],
++["World Class Leaderboard Golf", "World Class Leader Board"],
++["YuYu Hakusho - Sunset Fighters", "Yu Yu Hakusho - Makyou Toitsusen"],
++["Zombies Ate My Neighbors", "Zombies"],
++["Zool - Ninja of the 'Nth' Dimension", "Zool"]
++]
 diff --git a/static/datasets/TGFX16/dataset.json b/static/datasets/TGFX16/dataset.json
 index a01e2fb..e4f9d26 100644
 --- a/static/datasets/TGFX16/dataset.json

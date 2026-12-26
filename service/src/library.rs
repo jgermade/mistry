@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::zip::{Sums, Zip};
+use crate::zip::{Inner, Sums, Zip};
 
 /// How a core takes a kind of file: the menu entry's type and number.
 #[derive(Debug, PartialEq)]
@@ -208,6 +208,11 @@ fn stem(name: &str) -> &str {
     name.rsplit_once('.').map_or(name, |(stem, _)| stem)
 }
 
+/// Not a game, by its name or the one of its folder, as in the classic menu.
+fn is_bios(path: &str) -> bool {
+    path.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| word.eq_ignore_ascii_case("bios"))
+}
+
 /// Folders inside a system's folder are looked into this deep.
 const DEPTH: usize = 4;
 
@@ -277,6 +282,9 @@ pub fn catalogue(root: &Path, system: &'static System) -> Vec<(Game, Option<Sums
     let mut zips = ZipIndex::open(root, system);
     let mut games = Vec::new();
     walk(&folder, "", depth(system), &mut |path, entry| {
+        if is_bios(path) {
+            return true;
+        }
         let title = stem(path);
         if system.entry(path).is_some() {
             let title = names.get(&title.to_lowercase()).map_or_else(|| title.to_string(), |set| set.title.clone());
@@ -287,10 +295,13 @@ pub fn catalogue(root: &Path, system: &'static System) -> Vec<(Game, Option<Sums
             }
         } else if system.opens_zips() && has_extension(path, &["zip"]) {
             let inside = zips.roms(path, entry, system);
-            for (rom, sums) in inside {
+            for (rom, sums) in inside.iter().filter(|(rom, _)| !is_bios(rom)) {
                 // A zip with a single game is named after it, usually better than the file inside.
                 let title = if inside.len() == 1 && !stem(rom).starts_with(title) { title } else { stem(rom) };
-                games.push((Game { system, title: title.to_string(), path: format!("{path}/{rom}") }, Some(*sums)));
+                games.push((
+                    Game { system, title: title.to_string(), path: format!("{path}/{rom}") },
+                    Some(sums.clone()),
+                ));
             }
         }
         true
@@ -358,8 +369,8 @@ struct ZipIndex {
     changed: bool,
 }
 
-/// The first line of an index. Before it, nothing told the games with their bytes out of place.
-const INDEX: &str = "# 2";
+/// The first line of an index. In older ones the Mega Drive games are without what they say of themselves.
+const INDEX: &str = "# 3";
 
 impl ZipIndex {
     fn open(root: &Path, system: &System) -> ZipIndex {
@@ -375,9 +386,12 @@ impl ZipIndex {
                 let (path, stamp) = (fields.next()?.to_string(), fields.next()?.to_string());
                 let rom = |field: &str| {
                     let (sums, name) = field.split_once(' ')?;
-                    let (crc, bare) = sums.split_once(':')?;
-                    let sums =
-                        Sums { crc: u32::from_str_radix(crc, 16).ok()?, bare: u32::from_str_radix(bare, 16).ok() };
+                    let mut sums = sums.splitn(4, ':');
+                    let crc = u32::from_str_radix(sums.next()?, 16).ok()?;
+                    let bare = u32::from_str_radix(sums.next()?, 16).ok();
+                    let mut text = || Some(sums.next()?.replace('_', " "));
+                    let inner = text().zip(text()).map(|(code, title)| Inner { code, title });
+                    let sums = Sums { crc, bare, inner };
                     Some((name.to_string(), sums))
                 };
                 Some((path, (stamp, fields.map(rom).collect::<Option<_>>()?)))
@@ -406,8 +420,8 @@ impl ZipIndex {
 
     fn alone(&self, path: &str, entry: &fs::DirEntry) -> Option<Sums> {
         let (known, sums) = self.known.get(path)?;
-        let sums = sums.first().filter(|(name, _)| name.is_empty())?.1;
-        entry.metadata().is_ok_and(|m| *known == stamp(&m)).then_some(sums)
+        let (_, sums) = sums.first().filter(|(name, _)| name.is_empty())?;
+        entry.metadata().is_ok_and(|m| *known == stamp(&m)).then(|| sums.clone())
     }
 
     fn close(self) {
@@ -417,9 +431,10 @@ impl ZipIndex {
         let mut text = format!("{INDEX}\n");
         for (path, (stamp, inside)) in self.known {
             text += &format!("{path}\t{stamp}");
-            for (rom, Sums { crc, bare }) in inside {
+            for (rom, Sums { crc, bare, inner }) in inside {
                 let bare = bare.map_or("-".into(), |bare| format!("{bare:08X}"));
-                text += &format!("\t{crc:08X}:{bare} {rom}");
+                let inner = inner.map_or(String::new(), |i| format!(":{}:{}", i.code, i.title).replace(' ', "_"));
+                text += &format!("\t{crc:08X}:{bare}{inner} {rom}");
             }
             text.push('\n');
         }
@@ -738,6 +753,39 @@ pub(crate) mod tests {
         fs::remove_file(dir.join("F-Zero (USA).sfc")).unwrap();
         assert_eq!(List::Recent.read_present(&root), [games[2].clone()]);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 5);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_mega_drive_game_says_what_it_is_and_a_bios_is_none() {
+        let root = card("inner");
+        let folder = root.join("games/MegaDrive");
+        fs::create_dir_all(folder.join("BIOS")).unwrap();
+        let mut rom = vec![0; 1024];
+        rom[0x100..0x104].copy_from_slice(b"SEGA");
+        rom[0x150..0x15B].copy_from_slice(b"GOLDEN AXE:");
+        rom[0x180..0x18E].copy_from_slice(b"GM MK-1122 -00");
+        for name in ["a_b.bin", "BIOS/OS.bin", "[BIOS] Mega-CD.md", "Bioship Paradise.md"] {
+            fs::write(folder.join(name), &rom).unwrap();
+        }
+        let mut zip = std::process::Command::new("zip");
+        zip.args(["-qm", "p.zip", "a_b.bin", "[BIOS] Mega-CD.md"]).current_dir(&folder);
+        assert!(zip.status().unwrap().success());
+        fs::write(folder.join("BIOS.md"), &rom).unwrap();
+        let system = system("MegaDrive").unwrap();
+        // The second time it comes from the index.
+        for _ in 0..2 {
+            let games = catalogue(&root, system);
+            assert_eq!(
+                games.iter().map(|(g, _)| &*g.path).collect::<Vec<_>>(),
+                ["p.zip/a_b.bin", "Bioship Paradise.md"]
+            );
+            let inner = games[0].1.as_ref().unwrap().inner.as_ref().unwrap();
+            assert_eq!((&*inner.code, &*inner.title), ("GM MK-1122 -00", "GOLDEN AXE"));
+        }
+        assert!(fs::read_to_string(root.join("mistry/index/MegaDrive"))
+            .unwrap()
+            .contains("GM_MK-1122_-00:GOLDEN_AXE a_b"));
         fs::remove_dir_all(&root).unwrap();
     }
 

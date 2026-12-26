@@ -63,10 +63,36 @@ pub fn crc_after(whole: u32, head: &[u8], rest: u64) -> u32 {
 
 /// How a catalogue may know a file: as it is, or without what some tools did to the game: a header
 /// before it or, in Mega Drive, its bytes out of place.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sums {
     pub crc: u32,
     pub bare: Option<u32>,
+    pub inner: Option<Inner>,
+}
+
+/// What a Mega Drive game says of itself, which a changed one usually keeps: its code, and its title.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inner {
+    pub code: String,
+    pub title: String,
+}
+
+impl Inner {
+    /// From the first bytes of a game, with them in place.
+    fn read(head: &[u8]) -> Option<Inner> {
+        let console = head.get(0x100..0x110)?;
+        if !console.windows(4).any(|word| word == b"SEGA") {
+            return None;
+        }
+        let text = |from: usize, to: usize| {
+            let known = |b: &u8| if b.is_ascii_alphanumeric() || b"-&'.!".contains(b) { *b as char } else { ' ' };
+            let text: String = head.get(from..to).unwrap_or_default().iter().map(known).collect();
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        // The title for Japan is often in letters that nothing else is written in.
+        let title = Some(text(0x150, 0x180)).filter(|title| !title.is_empty()).unwrap_or_else(|| text(0x120, 0x150));
+        Some(Inner { code: text(0x180, 0x18E), title })
+    }
 }
 
 /// How much of the beginning `Sums::of` needs.
@@ -92,9 +118,12 @@ const BLOCK: usize = 16 << 10;
 
 /// Whether a file with this name and size could be one of those, so its beginning has to be looked at.
 pub fn may_be_swapped(name: &str, size: u64) -> bool {
+    may_be_mega_drive(name) && (BLOCK as u64..=MOST).contains(&size) && size % BLOCK as u64 == HEAD as u64
+}
+
+fn may_be_mega_drive(name: &str) -> bool {
     let extension = name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
-    let known = ["smd", "md", "gen", "bin"].contains(&extension.as_str());
-    known && (BLOCK as u64..=MOST).contains(&size) && size % BLOCK as u64 == HEAD as u64
+    ["smd", "md", "gen", "bin"].contains(&extension.as_str())
 }
 
 /// The game as it was in its cartridge. None when it is not one of those.
@@ -116,7 +145,8 @@ impl Sums {
             _ => true,
         };
         let bare = head.get(..length).filter(|_| marked && length > 0 && size > length as u64);
-        Sums { crc, bare: bare.map(|head| crc_after(crc, head, size - length as u64)) }
+        let inner = if may_be_mega_drive(name) { Inner::read(head) } else { None };
+        Sums { crc, bare: bare.map(|head| crc_after(crc, head, size - length as u64)), inner }
     }
 }
 
@@ -218,10 +248,12 @@ impl Zip {
         let Member { crc, size, ref name, .. } = self.members[index];
         if may_be_swapped(name, size) {
             let marked = self.head(index, HEAD).is_some_and(|head| head.get(8..10) == Some(&[0xAA, 0xBB]));
-            let game = if marked { self.packed(index).and_then(|packed| packed.in_place()) } else { None };
-            return Sums { crc, bare: game.map(|game| game.crc) };
+            if let Some(game) = if marked { self.packed(index).and_then(|packed| packed.in_place()) } else { None } {
+                return Sums { crc, bare: Some(game.crc), inner: Inner::read(&game.data) };
+            }
         }
-        let length = header_length(&self.members[index].name, self.members[index].size);
+        let Member { size, ref name, .. } = self.members[index];
+        let length = if may_be_mega_drive(name) { HEAD } else { header_length(name, size) };
         let head = if length > 0 { self.head(index, length).unwrap_or_default() } else { Vec::new() };
         let member = &self.members[index];
         Sums::of(&member.name, member.crc, member.size, &head)
@@ -319,7 +351,9 @@ pub fn sums_of(path: &Path) -> io::Result<Sums> {
     if may_be_swapped(&path.to_string_lossy(), file.metadata()?.len()) {
         let mut data = Vec::new();
         file.take(MOST).read_to_end(&mut data)?;
-        return Ok(Sums { crc: crc_of(&data), bare: in_place(&data).map(|game| crc_of(&game)) });
+        let game = in_place(&data);
+        let inner = Inner::read(game.as_deref().unwrap_or(&data));
+        return Ok(Sums { crc: crc_of(&data), bare: game.map(|game| crc_of(&game)), inner });
     }
     let (mut crc, mut size, mut head) = (Crc::new(), 0, Vec::new());
     let mut chunk = vec![0; 256 << 10];
@@ -485,7 +519,7 @@ mod tests {
         }
         let nes = [b"NES\x1A\x02\x01DiskDude!!".as_slice(), &game].concat();
         let sums = Sums::of("a.NES", crc_of(&nes), nes.len() as u64, &nes[..HEAD]);
-        assert_eq!(sums, Sums { crc: crc_of(&nes), bare: Some(crc_of(&game)) });
+        assert_eq!(sums, Sums { crc: crc_of(&nes), bare: Some(crc_of(&game)), inner: None });
         assert_eq!(Sums::of("a.nes", 1, 9, b"no header").bare, None);
         assert_eq!(Sums::of("a.sfc", 1, 1024, &[0; HEAD]).bare, None);
     }
@@ -520,6 +554,22 @@ mod tests {
         fs::remove_dir_all(&folder).unwrap();
     }
 
+    #[test]
+    fn reads_what_a_game_says_of_itself() {
+        let mut game = vec![0; 1024];
+        let mut put = |at: usize, text: &[u8]| game[at..at + text.len()].copy_from_slice(text);
+        put(0x100, b"SEGA GENESIS    ");
+        put(0x120, b"\x83\x53\x81\x5b");
+        put(0x150, b"GOLDEN AXE   2: \"X\"\t");
+        put(0x180, b"GM 00001122-00");
+        let inner = Inner { code: "GM 00001122-00".into(), title: "GOLDEN AXE 2 X".into() };
+        assert_eq!(Sums::of("a.bin", 1, 1024, &game).inner, Some(inner));
+        assert_eq!(Sums::of("a.sfc", 1, 1024, &game).inner, None);
+        game[0x100] = b'-';
+        assert_eq!(Sums::of("a.bin", 1, 1024, &game).inner, None);
+        assert_eq!(Sums::of("a.bin", 1, 16, &game[..16]).inner, None);
+    }
+
     /// With the zips that others make, in every way of packing.
     #[test]
     fn reads_the_start_of_what_is_inside() {
@@ -540,11 +590,14 @@ mod tests {
                 assert_eq!((zip.members[i].name.as_str(), zip.members[i].size), (*name, data.len() as u64));
                 assert_eq!(zip.head(i, HEAD).unwrap(), data[..HEAD.min(data.len())], "{level} {name}");
             }
-            assert_eq!(zip.sums(0), Sums { crc: crc_of(&nes), bare: Some(crc_of(&game)) });
+            assert_eq!(zip.sums(0), Sums { crc: crc_of(&nes), bare: Some(crc_of(&game)), inner: None });
             assert_eq!(zip.sums(1).bare, Some(crc_of(&[7; 32768])));
             assert_eq!(zip.sums(2).bare, None);
         }
-        assert_eq!(sums_of(&folder.join("nes.nes")).unwrap(), Sums { crc: crc_of(&nes), bare: Some(crc_of(&game)) });
+        assert_eq!(
+            sums_of(&folder.join("nes.nes")).unwrap(),
+            Sums { crc: crc_of(&nes), bare: Some(crc_of(&game)), inner: None }
+        );
         assert!(Zip::open(&folder.join("nes.nes")).is_none());
         fs::remove_dir_all(&folder).unwrap();
     }

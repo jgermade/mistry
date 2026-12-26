@@ -64,7 +64,13 @@ fn title(mut games: Vec<(Game, Option<Sums>)>) -> Title {
 /// The group of each game: by its title, and with the ones whose copy has another title, as the
 /// files a zip was made of may have.
 pub fn same_games(games: &[(Game, Option<Sums>)]) -> Vec<String> {
-    let groups: Vec<String> = games.iter().map(|(game, _)| library::group(&game.title)).collect();
+    // In the zips made here, the folder of the versions says which game they are of.
+    let folder = |path: &str| {
+        let inside = MADE.iter().find_map(|zip| path.strip_prefix(zip))?;
+        Some(library::group(inside.strip_prefix("Versions/")?.split_once('/')?.0))
+    };
+    let own = |game: &Game| folder(&game.path).unwrap_or_else(|| library::group(&game.title));
+    let groups: Vec<String> = games.iter().map(|(game, _)| own(game)).collect();
     // Each name leads to another one of the same games, until one that leads to none.
     let mut leads: HashMap<&str, &str> = HashMap::new();
     fn last<'a>(leads: &HashMap<&'a str, &'a str>, mut name: &'a str) -> &'a str {
@@ -83,6 +89,20 @@ pub fn same_games(games: &[(Game, Option<Sums>)]) -> Vec<String> {
         }
     }
     groups.iter().map(|group| last(&leads, group).to_string()).collect()
+}
+
+/// Which of them is the main version of its group, as the TV shows it.
+pub fn mains(games: &[(Game, Option<Sums>)], groups: &[String]) -> Vec<bool> {
+    let mut best: HashMap<&str, (Rank, usize)> = HashMap::new();
+    for (i, ((game, _), group)) in games.iter().zip(groups).enumerate() {
+        let rank = Rank::of(game);
+        if best.get(group.as_str()).is_none_or(|(other, _)| rank < *other) {
+            best.insert(group, (rank, i));
+        }
+    }
+    let mut mains = vec![false; games.len()];
+    best.values().for_each(|(_, i)| mains[*i] = true);
+    mains
 }
 
 /// The lower, the better to play. As the web manager does when it puts a system in order.
@@ -210,7 +230,7 @@ mod tests {
     fn game(path: &str, crc: u32) -> (Game, Option<Sums>) {
         let title = path.rsplit('/').next().unwrap().rsplit_once('.').unwrap().0.to_string();
         let game = Game { system: library::system("SNES").unwrap(), title, path: path.into() };
-        (game, (crc > 0).then_some(Sums { crc, bare: None }))
+        (game, (crc > 0).then_some(Sums { crc, ..Sums::default() }))
     }
 
     fn paths(games: &[Game]) -> Vec<&str> {
@@ -248,7 +268,25 @@ mod tests {
             ]
         );
         assert_eq!(paths(&titles[1].copies), ["old/zelda3.sfc"]);
+        let games = [game("Zelda (USA).sfc", 2), game("Contra.sfc", 0), game("Zelda (Europe).sfc", 3)];
+        assert_eq!(mains(&games, &same_games(&games)), [false, true, true]);
         assert!(titles[1].has(&game("old/zelda3.sfc", 4).0) && !titles[0].has(&game("old/zelda3.sfc", 4).0));
+    }
+
+    #[test]
+    fn the_folder_of_the_versions_says_the_game() {
+        let titles = shelve(vec![
+            game("Originals.zip/NHL '94 [GDL 1].sfc", 1),
+            game("Originals.zip/Versions/NHL '94/NHL '94 [GDL 1].sfc", 1),
+            game("Originals.zip/Versions/NHL '94/other name.sfc", 2),
+            game("pack.zip/Versions/NHL '94/another.sfc", 3),
+            game("pack.zip/GDL 2.sfc", 2),
+        ]);
+        assert_eq!(titles.len(), 2);
+        assert_eq!(
+            (titles[1].versions.len(), titles[1].copies.len(), titles[1].main().short_title()),
+            (2, 2, "NHL '94")
+        );
     }
 
     #[test]
