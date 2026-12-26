@@ -496,12 +496,12 @@ def systems():
     for system, title, name, wait in (
             ('_Arcade', '1942 (Revision B)', '1942', 14),
             ('NEOGEO', 'Metal Slug: Super Vehicle-001', 'NEOGEO', 24),
-            ('SMS', 'Alex Kidd in Miracle World (USA, Europe) (Rev 1)', 'SMS', 10),
+            ('SMS', 'Alex Kidd in Miracle World (USA, Europe', 'SMS', 10),
             ('MegaDrive', 'Sonic the Hedgehog', 'MegaDrive', 12),
             ('GBA', 'Goodboy Galaxy', 'GBA', 14),
             ('N64', 'Super Mario 64 (USA)', 'N64', 18),
-            ('NES', 'Super.Mario.Bros', 'NES', 40),
-            ('GAMEBOY', 'Super.Mario.Land', 'GAMEBOY', 40)):
+            ('NES', 'Super Mario Bros', 'NES', 40),
+            ('GAMEBOY', 'Super Mario Land (World)', 'GAMEBOY', 40)):
         if system == 'NEOGEO' and not os.path.exists('/media/fat/games/NEOGEO/sfix.sfix'):
             print('SKIP NEOGEO: its BIOS files are not in games/NEOGEO, where the core looks for them', flush=True)
             continue

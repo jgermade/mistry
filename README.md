@@ -5,11 +5,12 @@ menu, web ROM manager and sync between MiSTers. The stock UI always stays availa
 never moved or renamed.
 
 Early prototype: pause menu with save states, and a Home screen with covers, favourites,
-search and two themes, and a web page to add games and covers. Not affiliated with the MiSTer project.
+search and two themes, and a web page to add games and covers, and to put them in order: it identifies them and
+makes zips with each game and its versions, leaving the files they come from as they are. Not affiliated with the MiSTer project.
 
 ## Install
 
-There is only a [test version](https://github.com/jgermade/mistry/releases/tag/v0.1.1) for now.
+There is only a [test version](https://github.com/jgermade/mistry/releases/tag/v0.1.2) for now.
 
 1. Copy the `downloader_mistry.ini` of that page to the root of the SD card, next to `downloader.ini`.
 2. Run `update_all` or `update` from the Scripts menu. Nothing changes yet: Mistry is installed, but off.
