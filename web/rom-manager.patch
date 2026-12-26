@@ -40,12 +40,12 @@ index 0000000..835a41c
 +</div>
 diff --git a/src/helpers/mister-library.test.ts b/src/helpers/mister-library.test.ts
 new file mode 100644
-index 0000000..5362d9d
+index 0000000..93660c2
 --- /dev/null
 +++ b/src/helpers/mister-library.test.ts
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,147 @@
 +import { describe, expect, it } from 'vitest';
-+import { factsOf, fileOfGame, groupGames, groupOfFiles, groupWith, plainTitle, misterGameOf, type MisterGame, readSection, readShowAll, sectionsOf, treeGameOf, withFavourite, withLists, writeSection, writeShowAll } from './mister-library';
++import { factsOf, fileOfGame, groupGames, groupOfFiles, groupWith, plainTitle, misterGameOf, type MisterGame, readSection, readSelection, readShowAll, sectionsOf, toggleSelected, treeGameOf, withFavourite, withLists, writeSection, writeSelection, writeShowAll } from './mister-library';
 +import type { WizardNode } from './wizard-tree';
 +
 +const game = (path: string, ...facts: string[]): MisterGame => ({
@@ -165,6 +165,24 @@ index 0000000..5362d9d
 +    expect(groupOfFiles(undefined, 'SNES', ['SNES/Goof.zip'])).toBeUndefined();
 +  });
 +
++  it('can be selected, from several systems', () => {
++    const snes = groupGames([game('Originals.zip/Versions/Zelda/Zelda (Japan).sfc'), game('Originals.zip/Zelda (Europe).sfc', { main: true }), game('F-Zero (USA).sfc')]);
++    const one = toggleSelected(new Map(), 'SNES', [snes[0]]);
++    expect([...one.values()]).toEqual(['SNES/Originals.zip/Zelda (Europe).sfc']);
++    const both = toggleSelected(toggleSelected(one, 'SNES', snes), 'NES', groupGames([game('Zelda.nes')]));
++    expect([...both.values()]).toEqual(['SNES/Originals.zip/Zelda (Europe).sfc', 'SNES/F-Zero (USA).sfc', 'NES/Zelda.nes']);
++    // All were in, so all go; the other system stays.
++    expect([...toggleSelected(both, 'SNES', snes).values()]).toEqual(['NES/Zelda.nes']);
++
++    const kept = new Map<string, string>();
++    const storage = { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value), removeItem: (key: string) => void kept.delete(key) };
++    expect(readSelection(storage)).toBeUndefined();
++    writeSelection(both, storage);
++    expect(readSelection(storage)).toEqual(both);
++    writeSelection(undefined, storage);
++    expect(readSelection(storage)).toBeUndefined();
++  });
++
 +  it('remember the one being looked at', () => {
 +    const kept = new Map<string, string>();
 +    const storage = { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value) };
@@ -175,10 +193,10 @@ index 0000000..5362d9d
 +});
 diff --git a/src/helpers/mister-library.ts b/src/helpers/mister-library.ts
 new file mode 100644
-index 0000000..6158b7b
+index 0000000..f0e8431
 --- /dev/null
 +++ b/src/helpers/mister-library.ts
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,264 @@
 +import { isModern } from './mister-plan';
 +import type { WizardGame, WizardNode } from './wizard-tree';
 +
@@ -403,6 +421,44 @@ index 0000000..6158b7b
 +    storage.setItem(SECTION, JSON.stringify([system, key]));
 +  } catch {
 +    // Only for the way back.
++  }
++}
++
++/** Selected games: where the main version of each is, starting with its system, by system and group. */
++export type MisterSelection = ReadonlyMap<string, string>;
++
++export const selectionKey = (system: string, { key }: Pick<MisterGroup, 'key'>) => `${system}\t${key}`;
++
++/** Selects these games, or none of them if all were selected. */
++export function toggleSelected(selection: MisterSelection, system: string, groups: readonly MisterGroup[]): MisterSelection {
++  const next = new Map(selection);
++  const all = groups.every((group) => next.has(selectionKey(system, group)));
++  for (const group of groups) {
++    const key = selectionKey(system, group);
++    if (all) next.delete(key);
++    else next.set(key, `${system}/${(group.files.find((file) => file.main) ?? group.best).path}`);
++  }
++  return next;
++}
++
++const SELECTION = 'rom-manager:selection';
++
++/** The selection under way, if there is one. A phone may load the page again when it comes back from another app. */
++export function readSelection(storage: Pick<Storage, 'getItem'> = sessionStorage): MisterSelection | undefined {
++  try {
++    const kept = storage.getItem(SELECTION);
++    return kept ? new Map(JSON.parse(kept)) : undefined;
++  } catch {
++    return undefined;
++  }
++}
++
++export function writeSelection(selection: MisterSelection | undefined, storage: Pick<Storage, 'setItem' | 'removeItem'> = sessionStorage): void {
++  try {
++    if (selection) storage.setItem(SELECTION, JSON.stringify([...selection]));
++    else storage.removeItem(SELECTION);
++  } catch {
++    // Only for a page that is loaded again.
 +  }
 +}
 diff --git a/src/helpers/mister-plan.test.ts b/src/helpers/mister-plan.test.ts
@@ -1974,7 +2030,7 @@ index 7926a9f..d62d7cb 100644
  /** The launcher's root, same origin: rom-manager sits at `/roms/` under it. */
  export const LAUNCHER_BASE = '/';
 diff --git a/src/lib/messages/en.yaml b/src/lib/messages/en.yaml
-index 09a2005..5a52aa1 100644
+index 09a2005..e33ace6 100644
 --- a/src/lib/messages/en.yaml
 +++ b/src/lib/messages/en.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -1993,7 +2049,7 @@ index 09a2005..5a52aa1 100644
    key: 'System key'
    medium:
      disc: 'Disc System'
-@@ -402,6 +404,89 @@ mobile:
+@@ -402,6 +404,99 @@ mobile:
    versions: '{count} files'
    oneVersion: '1 file'
  
@@ -2010,6 +2066,16 @@ index 09a2005..5a52aa1 100644
 +  onePlayer: '1 player'
 +  versions: '{count} versions'
 +  favourite: 'Favourite'
++  select:
++    label: 'Selected games'
++    start: 'Select'
++    one: '1 selected'
++    count: '{count} selected'
++    all: 'Select these {count}'
++    none: 'Unselect these {count}'
++    copy: 'Copy list'
++    copied: 'Copied'
++    close: 'Leave the selection'
 +  versionsTitle: 'Versions'
 +  filter:
 +    label: 'Systems to show'
@@ -2083,7 +2149,7 @@ index 09a2005..5a52aa1 100644
  errors:
    library: "Could not open this browser's library"
    sync: 'Could not sync with the library'
-@@ -437,6 +522,8 @@ progress:
+@@ -437,6 +532,8 @@ progress:
    copyingOf: 'Copying {file} ({done} of {total})…'
    adding: 'Adding {file}…'
    addingOf: 'Adding {file} ({done} of {total})…'
@@ -2093,7 +2159,7 @@ index 09a2005..5a52aa1 100644
  modal:
    confirm: 'Confirm'
 diff --git a/src/lib/messages/es.yaml b/src/lib/messages/es.yaml
-index 9bce088..77a18e5 100644
+index 9bce088..3c89f1c 100644
 --- a/src/lib/messages/es.yaml
 +++ b/src/lib/messages/es.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -2112,7 +2178,7 @@ index 9bce088..77a18e5 100644
    key: 'Clave del Sistema'
    medium:
      disc: 'Sistema de disco'
-@@ -401,6 +403,89 @@ mobile:
+@@ -401,6 +403,99 @@ mobile:
    versions: '{count} archivos'
    oneVersion: '1 archivo'
  
@@ -2129,6 +2195,16 @@ index 9bce088..77a18e5 100644
 +  onePlayer: '1 jugador'
 +  versions: '{count} versiones'
 +  favourite: 'Favorito'
++  select:
++    label: 'Juegos seleccionados'
++    start: 'Seleccionar'
++    one: '1 seleccionado'
++    count: '{count} seleccionados'
++    all: 'Seleccionar estos {count}'
++    none: 'Quitar estos {count}'
++    copy: 'Copiar lista'
++    copied: 'Copiada'
++    close: 'Dejar la selección'
 +  versionsTitle: 'Versiones'
 +  filter:
 +    label: 'Sistemas que se muestran'
@@ -2202,7 +2278,7 @@ index 9bce088..77a18e5 100644
  errors:
    openFolder: 'No se ha podido abrir la carpeta'
    library: 'No se ha podido abrir la biblioteca de este navegador'
-@@ -436,6 +521,8 @@ progress:
+@@ -436,6 +531,8 @@ progress:
    copyingOf: 'Copiando {file} ({done} de {total})…'
    adding: 'Añadiendo {file}…'
    addingOf: 'Añadiendo {file} ({done} de {total})…'
@@ -2212,7 +2288,7 @@ index 9bce088..77a18e5 100644
  modal:
    confirm: 'Confirmar'
 diff --git a/src/styles/index.css b/src/styles/index.css
-index c3e278e..36e110c 100644
+index c3e278e..72d0fce 100644
 --- a/src/styles/index.css
 +++ b/src/styles/index.css
 @@ -250,14 +250,18 @@ code {
@@ -2262,7 +2338,7 @@ index c3e278e..36e110c 100644
    .explorer-title {
      font-size: 1.1rem;
    }
-@@ -3393,3 +3404,832 @@ code {
+@@ -3393,3 +3404,926 @@ code {
      padding: 0.25rem 0.75rem;
    }
  }
@@ -2595,6 +2671,100 @@ index c3e278e..36e110c 100644
 +
 +.mister-band .mister-button:hover {
 +  background-color: rgba(255, 255, 255, 0.28);
++}
++
++/* While games are selected: a tick on each, and what was selected at the bottom. */
++.mister-check {
++  position: absolute;
++  top: 0.35rem;
++  right: 0.35rem;
++  width: 1.6rem;
++  height: 1.6rem;
++  box-sizing: border-box;
++  border: 0.125rem solid #fff;
++  border-radius: 999px;
++  background-color: rgba(0, 0, 0, 0.6);
++  pointer-events: none;
++}
++
++.mister-check.on {
++  background-color: var(--accent);
++}
++
++.mister-check.on::after {
++  content: '';
++  position: absolute;
++  top: 0.2rem;
++  left: 0.42rem;
++  width: 0.3rem;
++  height: 0.65rem;
++  border: solid var(--accent-on);
++  border-width: 0 0.16rem 0.16rem 0;
++  transform: rotate(45deg);
++}
++
++.mister-game.selected .mister-box > * {
++  outline: 0.25rem solid var(--accent);
++  outline-offset: -0.25rem; /* what sticks out of a game is not drawn */
++}
++
++/* The last games stay above the bar. */
++.mister-page.selecting {
++  padding-bottom: 5rem;
++}
++
++.mister-selection {
++  position: fixed;
++  right: 1rem;
++  bottom: calc(1rem + env(safe-area-inset-bottom));
++  z-index: 20;
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 0.75rem;
++  max-width: calc(100vw - 2rem);
++  padding: 0.6rem;
++  box-sizing: border-box;
++  border-radius: 1.5rem;
++  background-color: var(--surface);
++  color: var(--text);
++  box-shadow: 0 0.25rem 1.5rem rgba(0, 0, 0, 0.5);
++}
++
++.mister-selection .mister-selection-copy {
++  background-color: var(--accent);
++  color: var(--accent-on);
++  font-weight: 600;
++}
++
++.mister-selection-copy:disabled {
++  opacity: 0.5;
++  cursor: default;
++}
++
++.mister-selection-text {
++  position: absolute;
++  width: 1px;
++  height: 1px;
++  padding: 0;
++  border: none;
++  opacity: 0;
++  pointer-events: none;
++}
++
++.mister-selection-text.shown {
++  position: static;
++  width: 100%;
++  height: 8rem;
++  opacity: 1;
++  pointer-events: auto;
++}
++
++@media (max-width: 768px) {
++  .mister-selection {
++    left: 1rem;
++    justify-content: space-between;
++  }
 +}
 +
 +/* On the corner of each game. Without a mouse only the favourites have it, and it is not a button. */
@@ -3621,21 +3791,65 @@ index 0000000..496d08a
 +  <p :elseif="remote" class="prefs-hint">{{ t('remote.fromHome') }}</p>
 +  <p :if="error" class="fact-error" role="alert">{{ error }}</p>
 +</section>
+diff --git a/src/views/MisterSelection.html b/src/views/MisterSelection.html
+new file mode 100644
+index 0000000..148b16d
+--- /dev/null
++++ b/src/views/MisterSelection.html
+@@ -0,0 +1,37 @@
++<!--
++  The games selected on a MiSTer, of any system: how many, and a button to copy where they are, one
++  in each line. `paths` start with the system.
++  Events: close, which leaves the selection.
++-->
++<script :setup="{ paths = [] }" lang="ts">
++  const [Icon, { t }] = await $importAll(['../components/Icon.html', '../lib/ui-state'])
++
++  /** What was copied last, and whether it could be. */
++  let copied: string | undefined = undefined
++  let failed = false
++  $: text = paths.join('\n')
++
++  /** The clipboard is only for HTTPS pages, and at home this is not one. */
++  const copy = async () => {
++    const wanted = text
++    let done = false
++    try {
++      await navigator.clipboard.writeText(wanted)
++      done = true
++    } catch {
++      const field = $self('.mister-selection-text') as HTMLTextAreaElement
++      field.select()
++      done = document.execCommand('copy')
++    }
++    copied = done ? wanted : undefined
++    failed = !done
++  }
++</script>
++
++<div class="mister-selection" role="region" :aria-label="t('mister.select.label')">
++  <button class="mister-button mister-selection-close" @click="$emit('close')" :title="t('mister.select.close')" :aria-label="t('mister.select.close')"><Icon name="close" /></button>
++  <span class="mister-selection-count" role="status">{{ paths.length === 1 ? t('mister.select.one') : t('mister.select.count', { count: String(paths.length) }) }}</span>
++  <button class="mister-button mister-selection-copy" :disabled="paths.length === 0" @click="copy()">{{ copied !== undefined && copied === text ? t('mister.select.copied') : t('mister.select.copy') }}</button>
++  <!-- To copy from, and by hand when the browser does not let the button do it. -->
++  <textarea :class="`mister-selection-text ${failed ? 'shown' : ''}`" readonly tabindex="-1" :value="text" :aria-label="t('mister.select.label')"></textarea>
++</div>
 diff --git a/src/views/MisterSystem.html b/src/views/MisterSystem.html
 new file mode 100644
-index 0000000..56ad17e
+index 0000000..7f651ae
 --- /dev/null
 +++ b/src/views/MisterSystem.html
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,79 @@
 +<!--
 +  A system of a MiSTer that has games: what it is in one low band, and below, its games: the
 +  favourites, the lists of the player, the originals, the modern ones and the rest, each part
 +  under its name. The buttons above show only one of them. `games` is undefined while they are read.
 +
-+  Events: pick-game (MisterGame), star (MisterGame), fetch-covers, plan.
++  Events: pick-game (MisterGame), star (MisterGame), fetch-covers, plan,
++  select (MisterGroup[]). While there is a `selection`, a game is selected instead of opened.
 +-->
-+<script :setup="{ system, games = undefined, coversReady = false, coversNotice = undefined, canPlan = false }" lang="ts">
-+  const [SystemLogo, { pictureUrl }, { getSystemInfo }, { systemAspectRatio }, { t }, { sectionsOf, readSection, writeSection }] = await $importAll([
++<script :setup="{ system, games = undefined, coversReady = false, coversNotice = undefined, canPlan = false, selection = undefined }" lang="ts">
++  const [SystemLogo, { pictureUrl }, { getSystemInfo }, { systemAspectRatio }, { t }, { sectionsOf, selectionKey, readSection, writeSection }] = await $importAll([
 +    '../components/SystemLogo.html',
 +    '../lib/MisterAdapter',
 +    '../helpers/system-info',
@@ -3657,11 +3871,13 @@ index 0000000..56ad17e
 +  $: only = sections.find((section: any) => section.key === chosen)
 +  $: shown = only ? [only] : sections.filter((section: any) => section.games.length > 0)
 +  const nameOf = (section: any) => section.name ?? t(`mister.sections.${section.kind}`)
++  $: here = [...new Set(shown.flatMap((section: any) => section.games))]
++  const isSelected = (game: any) => Boolean(selection?.has(selectionKey(system.id, game)))
 +  const lineOf = ({ best, versions }: any) =>
 +    [versions > 1 && t('mister.versions', { count: String(versions) }), best.facts[0], best.facts[1]].filter(Boolean).join(' · ')
 +</script>
 +
-+<div class="mister-page" :style="`--tint: ${system.colour}; --box: ${systemAspectRatio(system.id)}`">
++<div :class="`mister-page ${selection ? 'selecting' : ''}`" :style="`--tint: ${system.colour}; --box: ${systemAspectRatio(system.id)}`">
 +  <header class="mister-band">
 +    <span class="mister-band-logo"><SystemLogo :system-id="system.id" /></span>
 +    <div class="mister-band-text">
@@ -3671,12 +3887,14 @@ index 0000000..56ad17e
 +    <span class="mister-band-count"><strong>{{ system.games }}</strong> {{ system.games === 1 ? t('mister.game') : t('mister.games') }}</span>
 +    <span class="mister-push"></span>
 +    <span :if="coversNotice" class="mister-notice" role="status">{{ coversNotice }}</span>
++    <button :if="games && !selection" class="mister-button" @click="$emit('select', [])">{{ t('mister.select.start') }}</button>
 +    <button :if="canPlan" class="mister-button" @click="$emit('plan')" :title="t('plan.nothingMoves')">{{ t('plan.open') }}</button>
 +    <button :if="coversReady && !coversNotice" class="mister-button" @click="$emit('fetch-covers')" :title="t('system.covers')">{{ t('mister.covers') }}</button>
 +  </header>
 +
 +  <p :if="!games" class="mister-empty">{{ t('mobile.reading') }}</p>
 +  <div :if="games" class="mister-sections" role="group" :aria-label="t('mister.sections.label')">
++    <button :if="selection && here.length > 0" class="mister-select-all" @click="$emit('select', here)">{{ t(here.every(isSelected) ? 'mister.select.none' : 'mister.select.all', { count: String(here.length) }) }}</button>
 +    <button :class="only ? '' : 'on'" :aria-pressed="only ? 'false' : 'true'" @click="choose('all')">{{ t('mister.sections.all') }}</button>
 +    <button :each="section in sections" :key="section.key" :class="only === section ? 'on' : ''" :aria-pressed="only === section ? 'true' : 'false'" @click="choose(section.key)">
 +      {{ nameOf(section) }} <span>{{ section.games.length }}</span>
@@ -3687,7 +3905,7 @@ index 0000000..56ad17e
 +  <h3 :if="shown.length > 1">{{ nameOf(section) }}</h3>
 +  <ul class="mister-games">
 +    <li :each="game in section.games" :key="game.key">
-+      <button class="mister-game" @click="$emit('pick-game', game.best)" :title="game.title">
++      <button :class="`mister-game ${isSelected(game) ? 'selected' : ''}`" :aria-pressed="selection ? String(isSelected(game)) : undefined" @click="selection ? $emit('select', [game]) : $emit('pick-game', game.best)" :title="game.title">
 +        <span class="mister-box">
 +          <img :if="game.cover" :src="pictureUrl(game.cover)" alt="" loading="lazy" />
 +          <span :else class="mister-box-blank">{{ game.title }}</span>
@@ -3695,13 +3913,14 @@ index 0000000..56ad17e
 +        <strong>{{ game.title }}</strong>
 +        <small>{{ lineOf(game) }}</small>
 +      </button>
-+      <button :class="`mister-star ${game.favourite ? 'on' : ''}`" tabindex="-1" :aria-pressed="game.favourite ? 'true' : 'false'" :aria-label="t('mister.favourite')" :title="t('mister.favourite')" @click="$emit('star', game.best)">{{ game.favourite ? '★' : '☆' }}</button>
++      <span :if="selection" :class="`mister-check ${isSelected(game) ? 'on' : ''}`" aria-hidden="true"></span>
++      <button :else :class="`mister-star ${game.favourite ? 'on' : ''}`" tabindex="-1" :aria-pressed="game.favourite ? 'true' : 'false'" :aria-label="t('mister.favourite')" :title="t('mister.favourite')" @click="$emit('star', game.best)">{{ game.favourite ? '★' : '☆' }}</button>
 +    </li>
 +  </ul>
 +  </section>
 +</div>
 diff --git a/src/views/MobilePanels.html b/src/views/MobilePanels.html
-index 945a4cb..d8bb7c5 100644
+index 945a4cb..2a02fb9 100644
 --- a/src/views/MobilePanels.html
 +++ b/src/views/MobilePanels.html
 @@ -8,18 +8,26 @@
@@ -3710,10 +3929,10 @@ index 945a4cb..d8bb7c5 100644
  
 -  Events: grouping-needed (path), pick-game (WizardGame | undefined).
 +  Events: grouping-needed (path), pick-game (WizardGame | undefined). On a MiSTer also
-+  games-needed (system), star ({ system, game }), show-all (boolean), plan (system, or undefined to close it).
++  games-needed (system), star ({ system, game }), select ({ system, groups }), show-all (boolean), plan (system, or undefined to close it).
  -->
 -<script :setup="{ node, refreshToken = 0, knownSystems = [], groupedRows, regionOrder = [] }" lang="ts">
-+<script :setup="{ node, refreshToken = 0, knownSystems = [], groupedRows, regionOrder = [], coversReady = false, coversNotice = undefined, misterSystems = undefined, misterOthers = [], misterGames = new Map(), misterFavourites = [], showAll = false, ordering = undefined, unordered = [] }" lang="ts">
++<script :setup="{ node, refreshToken = 0, knownSystems = [], groupedRows, regionOrder = [], coversReady = false, coversNotice = undefined, misterSystems = undefined, misterOthers = [], misterGames = new Map(), misterFavourites = [], selection = undefined, showAll = false, ordering = undefined, unordered = [] }" lang="ts">
    import type { WizardGame } from '../helpers/wizard-tree'
  
 -  const [Icon, SystemLogo, { PANELS, panelOf, readPanelState, writePanelState }, { getSystemInfo }, { pickCover }, { t }] = await $importAll([
@@ -3817,7 +4036,7 @@ index 945a4cb..d8bb7c5 100644
        <p :elseif="systems.length === 0" class="mobile-empty">{{ t('mobile.noSystems') }}</p>
        <ul :else class="mobile-list">
          <li :each="system in systems" :key="system">
-@@ -182,6 +228,32 @@
+@@ -182,6 +228,34 @@
  
      <section class="mobile-panel" data-panel="games">
        <p :if="!state.system" class="mobile-empty">{{ t('mobile.pickSystem') }}</p>
@@ -3844,13 +4063,15 @@ index 945a4cb..d8bb7c5 100644
 +        :covers-notice="coversNotice"
 +        @pick-game="pickMisterGame($event.detail)"
 +        @star="star($event.detail)"
++        :selection="selection"
++        @select="$emit('select', { system: misterSystem.id, groups: $event.detail })"
 +        @fetch-covers="$emit('fetch-covers', misterSystem.id)"
 +      />
 +      <p :elseif="isMistry" class="mobile-empty">{{ misterSystems ? t('mobile.noGames') : t('mobile.reading') }}</p>
        <p :elseif="!groupedRows.has(state.system)" class="mobile-empty">{{ t('mobile.reading') }}</p>
        <p :elseif="games.length === 0" class="mobile-empty">{{ t('mobile.noGames') }}</p>
        <ul :else class="mobile-list">
-@@ -202,6 +274,7 @@
+@@ -202,6 +276,7 @@
  
      <section class="mobile-panel" data-panel="game">
        <slot :if="game"></slot>
@@ -3892,14 +4113,14 @@ index f71f274..4a2576e 100644
        <div :if="storage?.usage != null && storage.quota != null" class="prefs-storage-meter" aria-hidden="true">
          <span :style="`width: ${Math.min(100, (storage.usage / storage.quota) * 100)}%`"></span>
 diff --git a/src/views/ROMExplorer.html b/src/views/ROMExplorer.html
-index 975da44..299df8e 100644
+index 975da44..38884e0 100644
 --- a/src/views/ROMExplorer.html
 +++ b/src/views/ROMExplorer.html
 @@ -14,13 +14,17 @@
    import type { DropDecision, DropTarget } from '../lib/drop'
    import type { ModRecord } from '../helpers/library-index'
    import type { ModImportResult } from '../lib/ModService'
-+  import type { MisterFavourite, MisterGame, MisterSystem as SystemWithGames } from '../helpers/mister-library'
++  import type { MisterFavourite, MisterGame, MisterGroup, MisterSelection, MisterSystem as SystemWithGames } from '../helpers/mister-library'
 +  import type { Layout, Plan } from '../helpers/mister-plan'
 +  import type { Arranging } from '../lib/MisterAdapter'
  
@@ -3910,7 +4131,7 @@ index 975da44..299df8e 100644
      { buildWizardTree }, { isSharedCover, pickCover }, { imageExtensionOf, isImageName, regionOfScope }, { filterPlanForPath }, { storeService }, { ui, t },
 -    { LibraryIndexService }, { ModService }, { gameIdOf }, { isPatchName }, { isPlayGermade, LAUNCHER_BASE }, { PlayGermadeMigration },
 +    { LibraryIndexService }, { ModService }, { gameIdOf }, { isPatchName }, { isPlayGermade, isMistry, LAUNCHER_BASE }, { PlayGermadeMigration },
-+    Icon, MisterHome, MisterSystem, MisterPlan, MisterGameView, { factsOf, fileOfGame, groupWith, groupOfFiles, withFavourite, misterGameOf, readShowAll, treeGameOf, writeShowAll },
++    Icon, MisterHome, MisterSystem, MisterPlan, MisterGameView, MisterSelectionBar, { factsOf, fileOfGame, groupWith, groupOfFiles, withFavourite, misterGameOf, readSelection, readShowAll, toggleSelected, writeSelection, treeGameOf, writeShowAll },
    ] = await $importAll([
      './Header.html', './WelcomePanel.html', './FileTree.html', './RomDetails.html', './MobilePanels.html',
      './PreferencesModal.html', './MediaDropModal.html', './RomIntakeModal.html', './OrganizePanel.html', '../components/ConfirmModal.html',
@@ -3918,7 +4139,7 @@ index 975da44..299df8e 100644
      '../lib/HandleStoreService', '../helpers/wizard-tree', '../helpers/rom-covers', '../helpers/rom-media', '../helpers/rom-organize',
      '../lib/StoreService', '../lib/ui-state',
      '../lib/LibraryIndexService', '../lib/ModService', '../helpers/library-index', '../helpers/patch', '../lib/host', '../lib/PlayGermadeMigration',
-+    '../components/Icon.html', './MisterHome.html', './MisterSystem.html', './MisterPlan.html', './MisterGame.html', '../helpers/mister-library',
++    '../components/Icon.html', './MisterHome.html', './MisterSystem.html', './MisterPlan.html', './MisterGame.html', './MisterSelection.html', '../helpers/mister-library',
    ])
  
    /** Key behind the tree badges: a record is named after the game, not the file. */
@@ -3933,7 +4154,7 @@ index 975da44..299df8e 100644
      /** Object URLs minted for local covers, revoked when they are replaced. */
      objectUrls: string[] = []
      /** Persisted handles restored from IndexedDB on startup. */
-@@ -215,6 +224,276 @@
+@@ -215,6 +224,286 @@
    }
    $: cacheCovers(activeNode, game, records)
  
@@ -3977,6 +4198,16 @@ index 975da44..299df8e 100644
 +  let misterOthers: string[] = []
 +  let misterGames: Map<string, MisterGame[]> = new Map()
 +  let misterFavourites: MisterFavourite[] = []
++  /** Only while games are being selected. */
++  let selected: MisterSelection | undefined = isMistry ? readSelection() : undefined
++  const select = (system: string, groups: MisterGroup[]) => {
++    selected = toggleSelected($toRaw(selected) ?? new Map(), system, groups)
++    writeSelection($toRaw(selected))
++  }
++  const leaveSelection = () => {
++    selected = undefined
++    writeSelection(undefined)
++  }
 +  let showAll = readShowAll()
 +  const changeShowAll = (all: boolean) => {
 +    showAll = all
@@ -4210,7 +4441,7 @@ index 975da44..299df8e 100644
    const releaseCovers = () => {
      for (const url of book.objectUrls) URL.revokeObjectURL(url)
      book.objectUrls = []
-@@ -966,7 +1245,8 @@
+@@ -966,7 +1255,8 @@
        editing = false
        notice = undefined
        organize = undefined
@@ -4220,7 +4451,7 @@ index 975da44..299df8e 100644
      })
  
    /** A game picked in the phone panels: loaded the way the tree loads one. */
-@@ -1022,8 +1302,13 @@
+@@ -1022,8 +1312,13 @@
        const node = storageService.createNodeInstance()
        await node.initializeLibrary()
        storageNodes = new Map(storageNodes).set(LIBRARY_ORIGIN_ID, node)
@@ -4235,7 +4466,7 @@ index 975da44..299df8e 100644
      } catch (err) {
        storeService.setError(err instanceof Error ? err.message : t('errors.library'))
      }
-@@ -1095,6 +1380,22 @@
+@@ -1095,6 +1390,24 @@
        :known-systems="ui.knownSystems"
        :grouped-rows="groupedRows"
        :region-order="regionOrder"
@@ -4246,6 +4477,8 @@ index 975da44..299df8e 100644
 +      :mister-games="misterGames"
 +      :mister-favourites="misterFavourites"
 +      @star="starGame($event.detail.system, $event.detail.game)"
++      :selection="selected"
++      @select="select($event.detail.system, $event.detail.groups)"
 +      :show-all="showAll"
 +      @show-all="changeShowAll($event.detail)"
 +      :ordering="ordering"
@@ -4258,7 +4491,7 @@ index 975da44..299df8e 100644
        @grouping-needed="groupingNeeded($event.detail)"
        @pick-game="panelGame($event.detail)"
      >
-@@ -1103,6 +1404,8 @@
+@@ -1103,6 +1416,8 @@
          :game="detailsGame"
          :folder="folder"
          :wizard-folder="wizardFolder"
@@ -4267,7 +4500,7 @@ index 975da44..299df8e 100644
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1111,9 +1414,10 @@
+@@ -1111,9 +1426,10 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"
@@ -4280,7 +4513,7 @@ index 975da44..299df8e 100644
          :mods="gameMods?.mods ?? []"
          :mod-actions="modActions"
          @edit="editing = true"
-@@ -1135,10 +1439,13 @@
+@@ -1135,10 +1451,13 @@
        :can-group="canGroup"
        :is-grouped="isGrouped"
        :grouped-rows="groupedRows"
@@ -4297,7 +4530,7 @@ index 975da44..299df8e 100644
        @game-change="gameChange($event.detail)"
        @folder-change="folder = $event.detail ?? undefined"
        @visible-change="visibleChange($event.detail)"
-@@ -1150,12 +1457,53 @@
+@@ -1150,12 +1469,55 @@
      />
  
      <!-- The pane takes files from outside: an image for the game on screen, or anything for the folder picked. -->
@@ -4335,6 +4568,8 @@ index 975da44..299df8e 100644
 +        :covers-notice="coversNotice"
 +        @pick-game="openMisterGame(misterPlace.id, $event.detail)"
 +        @star="starGame(misterPlace.id, $event.detail)"
++        :selection="selected"
++        @select="select(misterPlace.id, $event.detail)"
 +        :can-plan="!DISCS.includes(misterPlace.id)"
 +        @plan="showPlan(misterPlace.id)"
 +        @fetch-covers="fetchCovers(misterPlace.id)"
@@ -4352,7 +4587,7 @@ index 975da44..299df8e 100644
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1164,9 +1512,10 @@
+@@ -1164,9 +1526,10 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"
@@ -4365,6 +4600,15 @@ index 975da44..299df8e 100644
          :mods="gameMods?.mods ?? []"
          :mod-actions="modActions"
          @edit="editing = true"
+@@ -1231,6 +1594,8 @@
+     @cancel="cancelIntake()"
+   />
+ 
++  <MisterSelectionBar :if="selected" :paths="[...selected.values()]" @close="leaveSelection()" />
++
+   <OrganizePanel
+     :if="organize"
+     :system="organize.system"
 diff --git a/src/views/RomDetails.html b/src/views/RomDetails.html
 index d0d118f..2b717c8 100644
 --- a/src/views/RomDetails.html
