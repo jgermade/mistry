@@ -229,6 +229,9 @@ impl Game {
     }
 }
 
+/// The zips for all the games of a system, which may happen to have a single one.
+const SHARED: [&str; 3] = ["Originals.zip", "Modern.zip", "Others.zip"];
+
 /// The path of a zip and the one inside it, when a game is in one.
 pub fn in_zip(path: &str) -> Option<(&str, &str)> {
     let end = path.to_ascii_lowercase().find(".zip/")? + 4;
@@ -337,7 +340,8 @@ pub fn catalogue(root: &Path, system: &'static System) -> Vec<(Game, Option<Sums
             let inside = zips.roms(path, entry, system);
             for (rom, sums) in inside.iter().filter(|(rom, _)| !is_bios(rom)) {
                 // A zip with a single game is named after it, usually better than the file inside.
-                let title = if inside.len() == 1 && !stem(rom).starts_with(title) { title } else { stem(rom) };
+                let own = inside.len() == 1 && !SHARED.contains(&path) && !stem(rom).starts_with(title);
+                let title = if own { title } else { stem(rom) };
                 games.push((
                     Game { system, title: title.to_string(), path: format!("{path}/{rom}") },
                     Some(sums.clone()),
@@ -778,6 +782,19 @@ pub(crate) mod tests {
 
     fn titles(games: &[Game]) -> Vec<&str> {
         games.iter().map(|g| g.title.as_str()).collect()
+    }
+
+    #[test]
+    fn a_game_alone_in_a_shared_zip_has_its_own_title() {
+        let root = card("alone");
+        let dir = root.join("games/SNES");
+        fs::create_dir_all(dir.join("Modern")).unwrap();
+        for (zip, rom) in [("Modern.zip", "Nova.sfc"), ("Others.zip", "Demo.sfc"), ("Modern/Rex (World).zip", "x.sfc")]
+        {
+            fs::write(dir.join(zip), zip_of(&[rom])).unwrap();
+        }
+        assert_eq!(titles(&scan(&root, system("SNES").unwrap())), ["Demo", "Nova", "Rex (World)"]);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

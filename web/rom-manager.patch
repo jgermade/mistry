@@ -435,10 +435,10 @@ index 0000000..3a13c95
 +});
 diff --git a/src/helpers/mister-plan.ts b/src/helpers/mister-plan.ts
 new file mode 100644
-index 0000000..1ad8e23
+index 0000000..4360164
 --- /dev/null
 +++ b/src/helpers/mister-plan.ts
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,292 @@
 +/**
 + * How the games of a system would be put in order: one zip per game with all its versions, the
 + * ones of its time in a folder and the ones made later in another. It only says so: nothing here
@@ -459,6 +459,8 @@ index 0000000..1ad8e23
 +  same?: string;
 +  /** Its own name does not say the game. */
 +  unnamed?: boolean;
++  /** Its own name is one that no release had. */
++  alias?: boolean;
 +  /** Files of its system are often from collections that wrote names without spaces. */
 +  plain?: boolean;
 +  /** Every release of the game is a modern one. */
@@ -572,8 +574,9 @@ index 0000000..1ad8e23
 +}
 +
 +/** As "Ms_pacman(Unl).nes" of old collections, which has no spaces: "Ms. Pac-Man (Unl).nes". */
-+function ownName(itself: string, name: string, { unnamed, plain }: Known): string {
++function ownName(itself: string, name: string, { unnamed, plain, alias }: Known): string {
 +  const [, title, tags] = /^([^([]*)(.*)$/.exec(stemOf(itself))!;
++  if (alias) return `${name}${tags && ` ${tags}`}${extensionOf(itself)}`;
 +  const rough = plain && !title.trim().includes(' ');
 +  const same = lettersOf(title) === lettersOf(name);
 +  if (rough && same) return `${name}${tags && ` ${tags}`}${extensionOf(itself)}`;
@@ -1194,10 +1197,10 @@ index 0000000..f5691d9
 +});
 diff --git a/src/lib/MisterCovers.ts b/src/lib/MisterCovers.ts
 new file mode 100644
-index 0000000..33732ad
+index 0000000..1d6923d
 --- /dev/null
 +++ b/src/lib/MisterCovers.ts
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,333 @@
 +import { coverFileNameOf, coverKeyOf, coversOf, pickCover, storableCoversOf, type PublishedCover } from '../helpers/rom-covers';
 +import { normalizeRomanNumerals, parseGameName, type DatGame, type GameGroup, type GameVariant } from '../helpers/rom-grouping';
 +import { regionsOf, type Region } from '../helpers/rom-regions';
@@ -1226,6 +1229,8 @@ index 0000000..33732ad
 +  titled?: boolean;
 +  /** By the code it has inside, as a changed game keeps the one of the original. */
 +  coded?: boolean;
++  /** By a name that no release had. */
++  alias?: boolean;
 +}
 +
 +/** Folders where the games of another system are kept too, as the same core plays both. */
@@ -1272,7 +1277,7 @@ index 0000000..33732ad
 +
 +/** The games sold with another name in some countries, which their checksums and codes do not always tell. */
 +export async function namesFor(system: string): Promise<readonly (readonly string[])[]> {
-+  if (!['GAMEBOY', 'MegaDrive', 'NES', 'SNES'].includes(system)) return [];
++  if (!['GAMEBOY', 'GBA', 'MegaDrive', 'N64', 'NES', 'SNES'].includes(system)) return [];
 +  const response = await fetch(`${import.meta.env.BASE_URL}datasets/${system}/names.json`).catch(() => undefined);
 +  return response?.ok ? ((await response.json()) as string[][]) : [];
 +}
@@ -1304,9 +1309,9 @@ index 0000000..33732ad
 +  const byStart = new Map<string, Match | undefined>();
 +  // Only when it can be no other.
 +  const byTight = new Map<string, Match | undefined>();
-+  const addTight = (name: string, group: GameGroup) => {
++  const addTight = (name: string, group: GameGroup, alias = false) => {
 +    const tight = tightTitle(name);
-+    if (tight) byTight.set(tight, byTight.has(tight) && byTight.get(tight)?.group !== group ? undefined : { group, titled: true });
++    if (tight) byTight.set(tight, byTight.has(tight) && byTight.get(tight)?.group !== group ? undefined : { group, titled: true, ...(alias && { alias }) });
 +  };
 +  for (const group of catalogue) {
 +    const title = looseTitle(group.title);
@@ -1328,7 +1333,7 @@ index 0000000..33732ad
 +  // Names that the catalogue does not have.
 +  for (const all of names) {
 +    const group = all.map((name) => byTitle.get(looseTitle(name))?.group).find(Boolean);
-+    for (const name of group ? all : []) if (!byTight.has(tightTitle(name))) addTight(name, group!);
++    for (const name of group ? all : []) if (!byTight.has(tightTitle(name))) addTight(name, group!, true);
 +  }
 +  const byCode = (game: Pick<MisterGame, 'title' | 'inner'>): Match | undefined => {
 +    const key = codeKey(game.inner?.[0] ?? '');
@@ -1531,10 +1536,10 @@ index 0000000..33732ad
 +}
 diff --git a/src/lib/MisterPlans.test.ts b/src/lib/MisterPlans.test.ts
 new file mode 100644
-index 0000000..503c6fe
+index 0000000..7640bca
 --- /dev/null
 +++ b/src/lib/MisterPlans.test.ts
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,43 @@
 +import { describe, expect, it } from 'vitest';
 +import type { MisterGame } from '../helpers/mister-library';
 +import { groupDatGames } from '../helpers/rom-grouping';
@@ -1562,12 +1567,28 @@ index 0000000..503c6fe
 +    expect(plan(game('tetris.nes', 'BBBB0002', 'AAAA0004')).originals[0].files).toEqual([{ from: 'tetris.nes', to: 'Tetris (USA).nes', sure: true, crc: 'BBBB0002' }]);
 +  });
 +});
++
++describe('a name that no release had', () => {
++  const catalogue = groupDatGames([file('Harvest Moon - Mineral Town (USA).gba', 'aaaa0001'), file('Bokujou Monogatari (Japan).gba', 'aaaa0002')]);
++  const names = [['Harvest Moon - Mineral Town', 'Bokujou Monogatari', 'Harvest chico']];
++  const plan = (...games: MisterGame[]) => planOf(games, knower(games, catalogue, {}, names, new Map()));
++
++  it('gives way to the one of the catalogue, and keeps what follows', () => {
++    const one = { ...game('Harvest chico [E].gba', 'BBBB0001', ''), title: 'Harvest chico' };
++    expect(plan(one).originals).toMatchObject([{ name: 'Harvest Moon - Mineral Town.zip', files: [{ to: 'Harvest Moon - Mineral Town [E].gba', sure: false }] }]);
++  });
++
++  it('is not the one of another country', () => {
++    const one = { ...game('Bokujou Monogatari [T].gba', 'BBBB0002', ''), title: 'Bokujou Monogatari' };
++    expect(plan(one).originals).toMatchObject([{ name: 'Bokujou Monogatari.zip', files: [{ to: 'Bokujou Monogatari [T].gba' }] }]);
++  });
++});
 diff --git a/src/lib/MisterPlans.ts b/src/lib/MisterPlans.ts
 new file mode 100644
-index 0000000..2807792
+index 0000000..77b27bf
 --- /dev/null
 +++ b/src/lib/MisterPlans.ts
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,91 @@
 +import { DEFAULT_LAYOUT, isDisc, isModern, parseLayout, planOf, zipsOf, type Known, type Layout, type Plan } from '../helpers/mister-plan';
 +import type { MisterGame } from '../helpers/mister-library';
 +import type { GameGroup } from '../helpers/rom-grouping';
@@ -1620,6 +1641,7 @@ index 0000000..2807792
 +      official: right,
 +      header: header && crc ? { bytes: header, crc } : undefined,
 +      unnamed: match.coded,
++      alias: match.alias,
 +      plain: headers.size > 0,
 +      modern: releases.length > 0 && releases.every(isModern),
 +    };
@@ -4187,6 +4209,302 @@ index 0000000..891a41c
 +  ["Yoshi", "Mario & Yoshi", "Yoshi no Tamago"],
 +  ["Yoshi's Cookie", "Yoshi no Cookie"]
 +]
+diff --git a/static/datasets/GBA/names.json b/static/datasets/GBA/names.json
+new file mode 100644
+index 0000000..a21b975
+--- /dev/null
++++ b/static/datasets/GBA/names.json
+@@ -0,0 +1,290 @@
++[
++  ["2 Game Pack! - Matchbox Missions - Emergency Response + Air, Land and Sea Rescue", "2 Game Pack! - Matchbox Missions - Emergency Response & Air, Land and Sea Rescue"],
++  ["2 Game Pack! - Uno + Skip-Bo", "2 Game Pack! - Uno & Skip-Bo"],
++  ["2 Games in 1 - Cartoon Network Block Party + Cartoon Network Speedway", "Double Game! - Cartoon Network Block Party & Cartoon Network Speedway"],
++  ["2 Games in 1 - Disney Princess + Brother Bear", "2 Games in 1 - Disney Princesas + Hermano Oso", "2 Games in 1 - Disney Princesse + Frere des Ours", "2 Games in 1 - Disney Principesse + Koda, Fratello Orso", "2 Games in 1 - Disneys Prinzessinnen + Baerenbrueder"],
++  ["2 Games in 1 - Disney Princess + Lizzie McGuire", "2 Games in 1 - Disney Princesas + Lizzie McGuire"],
++  ["2 Games in 1 - Finding Nemo + Finding Nemo - The Continuing Adventures", "2 Games in 1 - Findet Nemo + Findet Nemo - Das Abenteuer Geht Weiter"],
++  ["2 Games in 1 - Finding Nemo + The Incredibles", "2 Games in 1 - Alla Ricerca di Nemo + Gli Incredibili - Una 'Normale' Famiglia di Supereroi", "2 Games in 1 - Buscando a Nemo + Los Increibles", "2 Games in 1 - Findet Nemo + Die Unglaublichen"],
++  ["2 Games in 1 - Golden Nugget Casino + Texas Hold 'em Poker", "Double Game! - Golden Nugget Casino & Texas Hold 'em Poker"],
++  ["2 Games in 1 - Monsters, Inc. + Finding Nemo", "2 Games in 1 - Die Monster AG + Findet Nemo", "2 Games in 1 - Monsters & Co. + Alla Ricerca di Nemo", "2 Games in 1 - Monsters en Co. + Finding Nemo", "2 Games in 1 - Monstres & Cie + Le Monde de Nemo", "2 Games in 1 - Monstruos, S.A. + Buscando a Nemo"],
++  ["2 Games in 1 - Power Rangers - Ninja Storm + Power Rangers - Time Force", "2 Games in 1 - Power Rangers - Ninja Storm + Power Rangers - La Force du Temps"],
++  ["2 Games in 1 - Quad Desert Fury + Monster Trucks", "Double Game! - Quad Desert Fury & Monster Trucks"],
++  ["2 Games in 1 - Rugrats - Go Wild + SpongeBob SquarePants - SuperSponge", "2 Games in 1 - Les Razmoket Rencontrent les Delajungle + SpongeBob SquarePants - SuperSponge"],
++  ["2 Games in 1 - Scooby-Doo + Scooby-Doo 2 - Monsters Unleashed", "2 Games in 1 - Scooby-Doo + Scooby-Doo 2 - Desatado", "2 Games in 1 - Scooby-Doo + Scooby-Doo 2 - Les Monstres Se Dechainent"],
++  ["2 Games in 1 - Sonic Advance + ChuChu Rocket!", "Double Pack - Sonic Advance & ChuChu Rocket!"],
++  ["2 Games in 1 - Sonic Advance + Sonic Battle", "Double Pack - Sonic Battle & Sonic Advance"],
++  ["2 Games in 1 - Sonic Battle + Sonic Pinball Party", "Double Pack - Sonic Pinball Party & Sonic Battle"],
++  ["2 Games in 1 - The Lion King + Disney Princess", "2 Games in 1 - Disney Princesas + El Rey Leon", "2 Games in 1 - Disney Princesse + Le Roi Lion", "2 Games in 1 - Disney Principesse + Il Re Leone", "2 Games in 1 - Disneys Prinzessinnen + Der Koenig der Loewen"],
++  ["2 Games in One! - Dr. Mario + Puzzle League", "2 Games in 1 - Dr. Mario + Puzzle League", "Dr. Mario & Panel de Pon"],
++  ["2 Great Games! - Pac-Man World + Ms. Pac-Man - Maze Madness", "Pac-Man World & Ms. Pac-Man - Maze Madness"],
++  ["2 in 1 Game Pack - Shrek 2 + Shark Tale", "2 in 1 Game Pack - Shrek 2 & Shark Tale"],
++  ["Advance Wars 2 - Black Hole Rising", "Advance Wars 2"],
++  ["Adventures of Jimmy Neutron Boy Genius, The - Attack of the Twonkies", "Jimmy Neutron un Garcon Genial - L'Attaque des Twonkies"],
++  ["Aero the Acro-Bat", "Acrobat Kid"],
++  ["Aigle de Guerre, L'", "Napoleon"],
++  ["AirForce Delta Storm", "Deadly Skies", "AirForce Delta II"],
++  ["All Grown Up! - Express Yourself", "Razbitume! - Restez Branches!"],
++  ["American Bass Challenge", "Super Black Bass Advance"],
++  ["American Idol", "Pop Idol", "Deutschland Sucht den Superstar"],
++  ["Arthur and the Invisibles", "Arthur and the Minimoys"],
++  ["Astro Boy - Omega Factor", "Astro Boy - Tetsuwan Atom - Atom Heart no Himitsu"],
++  ["Avatar - The Last Airbender", "Avatar - The Legend of Aang"],
++  ["Avatar - The Last Airbender - The Burning Earth", "Avatar - The Legend of Aang - The Burning Earth"],
++  ["Ballistic - Ecks vs. Sever", "Ecks vs. Sever II - Ballistic"],
++  ["Banjo-Kazooie - Grunty's Revenge", "Banjo-Kazooie - La Vendetta di Grunty", "Banjo-Kazooie - La Venganza de Grunty"],
++  ["Barbie Horse Adventures - Blue Ribbon Race", "Barbie Horse Adventures"],
++  ["Battle B-Daman", "B-Densetsu! Battle B-Daman - Moero! B-Damashii!!"],
++  ["Battle B-Daman - Fire Spirits!", "B-Densetsu! Battle B-Daman - Fire Spirits!"],
++  ["Bee Game, The", "Biene Maja, Die - Klatschmohnwiese in Gefahr"],
++  ["Board Game Classics", "Board Game Classics - Backgammon & Chess & Draughts"],
++  ["Boktai - The Sun Is in Your Hand", "Bokura no Taiyou - Taiyou Action RPG"],
++  ["Boktai 2 - Solar Boy Django", "Zoku Bokura no Taiyou - Taiyou Shounen Django"],
++  ["Bomberman Max 2 - Blue Advance", "Bomberman Max 2 - Bomberman Version"],
++  ["Bomberman Max 2 - Red Advance", "Bomberman Max 2 - Max Version"],
++  ["Bomberman Tournament", "Bomberman Story"],
++  ["Breath of Fire", "Breath of Fire - Ryuu no Senshi"],
++  ["Breath of Fire II", "Breath of Fire II - Shimei no Ko"],
++  ["Buffy the Vampire Slayer - Wrath of the Darkhul King", "Buffy - Im Bann der Daemonen - Koenig Darkhuls Zorn", "Buffy contre les Vampires - La Colere de Darkhul"],
++  ["CIMA - The Enemy", "Frontier Stories"],
++  ["CT Special Forces 2 - Back in the Trenches", "CT Special Forces - Back to Hell"],
++  ["Car Battler Joe", "Gekitou! Car Battler Go!!"],
++  ["Carrera Power Slide", "Carrera Power"],
++  ["Cars", "Cars - Motori Ruggenti"],
++  ["Castlevania - Aria of Sorrow", "Castlevania - Akatsuki no Minuet"],
++  ["Castlevania - Circle of the Moon", "Castlevania", "Akumajou Dracula - Circle of the Moon"],
++  ["Castlevania - Harmony of Dissonance", "Castlevania - Byakuya no Concerto"],
++  ["Catz", "Nakayoshi Pet Advance Series 3 - Kawaii Koneko"],
++  ["Classic NES Series - Bomberman", "Famicom Mini 09 - Bomberman"],
++  ["Classic NES Series - Castlevania", "NES Classics - Castlevania", "Famicom Mini 29 - Akumajou Dracula"],
++  ["Classic NES Series - Donkey Kong", "Famicom Mini 02 - Donkey Kong"],
++  ["Classic NES Series - Dr. Mario", "Famicom Mini 15 - Dr. Mario"],
++  ["Classic NES Series - Excitebike", "Famicom Mini 04 - Excitebike"],
++  ["Classic NES Series - Ice Climber", "Famicom Mini 03 - Ice Climber"],
++  ["Classic NES Series - Metroid", "Famicom Mini 23 - Metroid"],
++  ["Classic NES Series - Super Mario Bros.", "Famicom Mini 01 - Super Mario Bros.", "Super Mario Bros."],
++  ["Classic NES Series - The Legend of Zelda", "Famicom Mini 05 - Zelda no Densetsu 1 - The Hyrule Fantasy"],
++  ["Classic NES Series - Xevious", "Famicom Mini 07 - Xevious"],
++  ["Classic NES Series - Zelda II - The Adventure of Link", "Famicom Mini 25 - The Legend of Zelda 2 - Link no Bouken"],
++  ["Combo Pack - Sonic Advance + Sonic Pinball Party", "2 Games in 1 - Sonic Advance + Sonic Pinball Party"],
++  ["Contra Advance - The Alien Wars EX", "Contra Hard Spirits"],
++  ["Crash Bandicoot - The Huge Adventure", "Crash Bandicoot XS"],
++  ["Crash Bandicoot 2 - N-Tranced", "Crash Bandicoot Advance 2 - Guruguru Saimin Dai-panic!"],
++  ["Crash Bandicoot Purple - Ripto's Rampage", "Crash Bandicoot Fusion"],
++  ["Crash Nitro Kart", "Crash Bandicoot Bakusou! Nitro Cart"],
++  ["Crayon Shin-chan - Arashi o Yobu Cinemaland no Daibouken!", "Shin chan - Aventuras en Cineland"],
++  ["DK - King of Swing", "Bura Bura Donkey"],
++  ["Danny Phantom - Urban Jungle", "Danny Phantom - Dschungelstadt"],
++  ["Defender", "Defender - For All Mankind"],
++  ["DemiKids - Dark Version", "Shin Megami Tensei Devil Children - Yami no Sho"],
++  ["DemiKids - Light Version", "Shin Megami Tensei Devil Children - Hikari no Sho"],
++  ["Disney Princess", "Disney Princesse", "Disney Principesse", "Disneys Prinzessinnen"],
++  ["Dogz", "Kawaii Koinu Wonderful"],
++  ["Dokapon - Monster Hunter", "Dokapon - Monster Hunter!", "Dokapon Q - Monster Hunter!"],
++  ["Donkey Kong Country", "Super Donkey Kong"],
++  ["Donkey Kong Country 2", "Super Donkey Kong 2"],
++  ["Donkey Kong Country 3", "Super Donkey Kong 3"],
++  ["Dr. Seuss' The Cat in the Hat", "Cat in the Hat, The"],
++  ["Dr. Sudoku", "Minna no Soft Series - Numpla Advance"],
++  ["Dragon Ball - Advanced Adventure", "Dragon Ball - Advance Adventure"],
++  ["Dragon Ball Z - Supersonic Warriors", "Dragon Ball Z - Bukuu Tougeki", "Dragon Ball Z - Moogongtoogeuk"],
++  ["Dragon Ball Z - The Legacy of Goku II", "Dragon Ball Z - The Legacy of Goku II International"],
++  ["Drill Dozer", "Screw Breaker - Goushin DoriRureRo"],
++  ["Duel Masters - Sempai Legends", "Duel Masters"],
++  ["Duel Masters - Shadow of the Code", "Duel Masters 3"],
++  ["Dynasty Warriors Advance", "Shin Sangoku Musou Advance"],
++  ["ESPN Final Round Golf 2002", "ESPN Final Round Golf", "JGTO Kounin Golf Master - Japan Golf Tour Game"],
++  ["ESPN Great Outdoor Games - Bass 2002", "ESPN Great Outdoor Games - Bass Tournament", "Exciting Bass"],
++  ["ESPN International Winter Sports 2002", "ESPN International Winter Sports", "Hyper Sports 2002 Winter"],
++  ["ESPN Winter X-Games Snowboarding 2002", "ESPN Winter X-Games Snowboarding 2"],
++  ["Ecks vs Sever", "Ecks V Sever"],
++  ["Egg Mania", "Eggo Mania", "Egg Mania - Tsukande! Mawashite! Dossun Puzzle!!"],
++  ["F-Zero - GP Legend", "F-Zero - Falcon Densetsu"],
++  ["F-Zero - Maximum Velocity", "F-Zero for Game Boy Advance", "Jisu F-Zero Weilai Saiche"],
++  ["Fairly OddParents!, The - Shadow Showdown", "Cosmo & Wanda - Wenn Elfen Helfen! - Das Schattenduell"],
++  ["Fantastic 4", "Fantastici 4, I"],
++  ["Final Fantasy I & II - Dawn of Souls", "Final Fantasy I, II Advance"],
++  ["Finding Nemo", "Findet Nemo"],
++  ["Finding Nemo - The Continuing Adventures", "Finding Nemo - Aratanaru Bouken"],
++  ["Fire Emblem", "Fire Emblem - Rekka no Ken"],
++  ["Fire Emblem - The Sacred Stones", "Fire Emblem - Seima no Kouseki"],
++  ["Fire Pro Wrestling", "Fire Pro Wrestling A"],
++  ["Frogger's Adventures 2 - The Lost Wand", "Frogger - Mahou no Kuni no Daibouken"],
++  ["Frogger's Journey - The Forgotten Relic", "Frogger - Kodaibunmei no Nazo"],
++  ["From TV Animation One Piece - Nanatsu-jima no Daihihou", "One Piece - Ilgop Seomui Debomool"],
++  ["GT Advance 3 - Pro Concept Racing", "Advance GT2"],
++  ["Game & Watch Gallery 4", "Game & Watch Gallery Advance", "Game Boy Gallery 4"],
++  ["Go! Go! Beckham! - Adventure on Soccer Island", "Go! Go! Beckham"],
++  ["Godzilla - Domination!", "Gojira - Kaijuu Dairantou Advance"],
++  ["Golden Sun", "Ougon no Taiyou - Hirakareshi Fuuin"],
++  ["Golden Sun - The Lost Age", "Golden Sun - Die Vergessene Epoche", "Golden Sun - L'Age Perdu", "Golden Sun - L'Era Perduta", "Golden Sun - La Edad Perdida", "Ougon no Taiyou - Ushinawareshi Toki"],
++  ["Gradius Galaxies", "Gradius Advance", "Gradius Generation"],
++  ["Gunstar Super Heroes", "Gunstar Future Heroes"],
++  ["Hamtaro - Ham-Ham Heartbreak", "Tottoko Hamutarou 3 - Love Love Daibouken Dechu"],
++  ["Hamtaro - Rainbow Rescue", "Tottoko Hamutarou 4 - Nijiiro Daikoushin Dechu"],
++  ["Harry Potter and the Chamber of Secrets", "Harry Potter to Himitsu no Heya"],
++  ["Harry Potter and the Goblet of Fire", "Harry Potter IV - El Caliz del Fuego"],
++  ["Harry Potter and the Prisoner of Azkaban", "Harry Potter to Azkaban no Shuujin"],
++  ["Harry Potter and the Sorcerer's Stone", "Harry Potter to Kenja no Ishi"],
++  ["Harvest Moon - Friends of Mineral Town", "Bokujou Monogatari - Mineral Town no Nakama-tachi", "Harvest chico-DESCARGA ROMS RETRO.gba"],
++  ["Harvest Moon - More Friends of Mineral Town", "Bokujou Monogatari - Mineral Town no Nakama-tachi for Girl"],
++  ["Hi Hi Puffy AmiYumi - Kaznapped!", "Hi Hi Puffy AmiYumi"],
++  ["High Heat Major League Baseball 2002", "High Heat Baseball 2002"],
++  ["Hobbit, The - The Prelude to the Lord of the Rings", "Hobbit no Bouken - Lord of the Rings - Hajimari no Monogatari"],
++  ["Horsez", "Pferd & Pony - Mein Gestuet"],
++  ["Hot Wheels - Burnin' Rubber", "Hot Wheels Advance"],
++  ["Incredibles, The", "Incredibili, Gli - Una 'Normale' Famiglia di Supereroi", "Increibles, Los", "Mr. Incredible", "Unglaublichen, Die"],
++  ["Incredibles, The - Rise of the Underminer", "Mr. Incredible - Kyouteki Underminer Toujou"],
++  ["Inspector Gadget - Advance Mission", "Inspector Gadget"],
++  ["Jackie Chan Adventures - Legend of the Dark Hand", "Aventures de Jackie Chan, Les - La Legende de la Main Noire"],
++  ["Jet Grind Radio", "Jet Set Radio"],
++  ["Jungle Book, The", "Jungle Book 2, The"],
++  ["Jurassic Park III - Island Attack", "Jurassic Park III - Dino Attack", "Jurassic Park III - Advanced Action"],
++  ["Jurassic Park III - Park Builder", "Jurassic Park III - Kyouryuu ni Ainiikou!"],
++  ["Jurassic Park III - The DNA Factor", "Jurassic Park III - Ushinawareta Idenshi"],
++  ["Kirby & The Amazing Mirror", "Hoshi no Kirby - Kagami no Daimeikyuu"],
++  ["Kirby - Nightmare in Dream Land", "Hoshi no Kirby - Yume no Izumi Deluxe"],
++  ["Klonoa - Empire of Dreams", "Kaze no Klonoa - Yumemiru Teikoku"],
++  ["Klonoa 2 - Dream Champ Tournament", "Kaze no Klonoa G2 - Dream Champ Tournament"],
++  ["Konami Collector's Series - Arcade Advanced", "Konami Collector's Series - Arcade Classics", "Konami Arcade Game Collection"],
++  ["Konami Krazy Racers", "Konami Wai Wai Racing Advance"],
++  ["Kong - The 8th Wonder of the World", "King Kong - The Official Game of the Movie"],
++  ["Lea - Passion Veterinaire", "Meine Tierpension", "Mijn Dierenpension"],
++  ["Legend of Zelda, The - A Link to the Past & Four Swords", "Zelda no Densetsu - Kamigami no Triforce & 4tsu no Tsurugi", "Zelda - A Link to the Past"],
++  ["Legend of Zelda, The - The Minish Cap", "Zelda no Densetsu - Fushigi no Boushi"],
++  ["Legendz - Buhwarhaneun Siryeonyi Seom", "Legendz - Yomigaeru Shiren no Shima"],
++  ["Lemony Snicket's A Series of Unfortunate Events", "Lemony Snicket - Raetselhafte Ereignisse", "Lemony Snicket - Una Serie di Sfortunati Eventi"],
++  ["Let's Ride! - Friends Forever", "Pferd & Pony - Best Friends - Mein Pferd"],
++  ["Lilo & Stitch 2 - Haemsterviel Havoc", "Lilo & Stitch 2", "Lilo & Stitch"],
++  ["Lion King 1 1-2, The", "Lion King, The"],
++  ["Lizzie McGuire - On the Go!", "Lizzie McGuire"],
++  ["Lord of the Rings, The - The Return of the King", "Lord of the Rings, The - Ou no Kikan"],
++  ["Lord of the Rings, The - The Third Age", "Lord of the Rings, The - Nakatsukuni Daisanki"],
++  ["Lord of the Rings, The - The Two Towers", "Lord of the Rings, The - Futatsu no Tou"],
++  ["Lufia - The Ruins of Lore", "Chinmoku no Iseki - Estpolis Gaiden"],
++  ["Madagascar - Operation Penguin", "Madagascar - Operacion Pinguino"],
++  ["Magical Quest Starring Mickey & Minnie", "Mickey to Minnie no Magical Quest"],
++  ["Mario & Luigi - Superstar Saga", "Mario & Luigi RPG"],
++  ["Mario Golf - Advance Tour", "Mario Golf - GBA Tour"],
++  ["Mario Kart - Super Circuit", "Mario Kart Advance"],
++  ["Mario Pinball Land", "Super Mario Ball"],
++  ["Mario Tennis - Power Tour", "Mario Power Tennis", "Mario Tennis Advance"],
++  ["Max Payne", "Max Payne Advance"],
++  ["Mech Platoon", "Kikaika Guntai - Mech Platoon"],
++  ["Medal of Honor - Infiltrator", "Medal of Honor Advance"],
++  ["Mega Man - Battle Chip Challenge", "Megaman - Battle Chip Challenge", "Rockman EXE - Battle Chip GP"],
++  ["Mega Man - Battle Network", "Megaman - Battle Network", "Battle Network - Rockman EXE"],
++  ["Mega Man - Battle Network 2", "Battle Network - Rockman EXE 2"],
++  ["Mega Man - Battle Network 3 - Blue Version", "Megaman - Battle Network 3 - Blue Version", "Battle Network - Rockman EXE 3 - Black"],
++  ["Mega Man - Battle Network 3 - White Version", "Megaman - Battle Network 3 - White Version", "Battle Network - Rockman EXE 3"],
++  ["Mega Man - Battle Network 4 - Blue Moon", "Megaman - Battle Network 4 - Blue Moon", "Rockman EXE 4 - Tournament Blue Moon"],
++  ["Mega Man - Battle Network 4 - Red Sun", "Megaman - Battle Network 4 - Red Sun", "Rockman EXE 4 - Tournament Red Sun"],
++  ["Mega Man - Battle Network 5 - Team Colonel", "Megaman - Battle Network 5 - Team Colonel", "Rockman EXE 5 - Team of Colonel"],
++  ["Mega Man - Battle Network 5 - Team Protoman", "Megaman - Battle Network 5 - Team Protoman", "Rockman EXE 5 - Team of Blues"],
++  ["Mega Man - Battle Network 6 - Cybeast Falzar", "Megaman - Battle Network 6 - Cybeast Falzar", "Rockman EXE 6 - Dennoujuu Falzar"],
++  ["Mega Man - Battle Network 6 - Cybeast Gregar", "Megaman - Battle Network 6 - Cybeast Gregar", "Rockman EXE 6 - Dennoujuu Gregar"],
++  ["Mega Man Zero", "Rockman Zero", "Megaman Zero 1"],
++  ["Mega Man Zero 2", "Megaman Zero 2", "Rockman Zero 2"],
++  ["Mega Man Zero 3", "Megaman Zero 3", "Rockman Zero 3"],
++  ["Mega Man Zero 4", "Megaman Zero 4", "Rockman Zero 4"],
++  ["Metroid - Zero Mission", "Miteluode - Lingdian Renwu"],
++  ["Metroid Fusion", "Miteluode Ronghe"],
++  ["Mobile Suit Gundam SEED - Battle Assault", "Kidou Senshi Gundam SEED - Tomo to Kimi to Koko de."],
++  ["Monster Rancher Advance", "Monster Farm Advance"],
++  ["Monster Rancher Advance 2", "Monster Farm Advance 2"],
++  ["Monsters, Inc.", "Monster AG, Die"],
++  ["Motocross Maniacs Advance", "Maniac Racers Advance"],
++  ["Naruto - Ninja Council", "Naruto - Ninjutsu Zenkai! Saikyou Ninja Daikesshuu"],
++  ["Naruto - Ninja Council 2", "Naruto - Saikyou Ninja Daikesshuu 2"],
++  ["Nicktoons - Attack of the Toybots", "SpongeBob and Friends - Attack of the Toybots"],
++  ["Nicktoons - Battle for Volcano Island", "SpongeBob SquarePants and Friends - Battle for Volcano Island"],
++  ["Nicktoons - Freeze Frame Frenzy", "SpongeBob SquarePants and Friends in Freeze Frame Frenzy"],
++  ["Nicktoons Unite!", "SpongeBob SquarePants and Friends Unite!"],
++  ["Ninja Five-O", "Ninja Cop"],
++  ["Over the Hedge", "Ab durch die Hecke", "Gang del Bosco, La", "Nos Voisins, les Hommes", "Over the Hedge - Beesten bij de Buren", "Vecinos Invasores"],
++  ["Paws & Claws - Best Friends - Dogs & Cats", "Best Friends - Hunde & Katzen"],
++  ["Paws & Claws - Pet Vet", "Meine Tierarztpraxis", "Mijn Dierenpraktijk"],
++  ["Penny Racers", "Choro Q Advance"],
++  ["Petz - Hamsterz Life 2", "Hamster Club 3"],
++  ["Petz Vet", "Himawari Doubutsu Byouin - Pet no Oishasan Ikusei Game"],
++  ["Pinobee - Wings of Adventure", "Pinobee no Daibouken"],
++  ["Pippa Funnell - Stable Adventure", "Paard & Pony - Mijn Manege", "Pferd & Pony - Mein Pferdehof"],
++  ["Pippa Funnell 2", "Paard & Pony - Paard in Galop", "Pferd & Pony - Lass Uns Reiten 2"],
++  ["Pitfall - The Lost Expedition", "Pitfall - L'Expedition Perdue"],
++  ["Pocket Dogs", "Poke Inu"],
++  ["Pokemon - Emerald Version", "Pocket Monsters - Emerald", "Pokemon - Edicion Esmeralda", "Pokemon - Smaragd-Edition", "Pokemon - Version Emeraude", "Pokemon - Versione Smeraldo"],
++  ["Pokemon - FireRed Version", "Pocket Monsters - FireRed", "Pokemon - Edicion Rojo Fuego", "Pokemon - Feuerrote Edition", "Pokemon - Version Rouge Feu", "Pokemon - Versione Rosso Fuoco"],
++  ["Pokemon - LeafGreen Version", "Pocket Monsters - LeafGreen", "Pokemon - Blattgruene Edition", "Pokemon - Edicion Verde Hoja", "Pokemon - Version Vert Feuille", "Pokemon - Versione Verde Foglia"],
++  ["Pokemon - Ruby Version", "Pocket Monsters - Ruby", "Pokemon - Edicion Rubi", "Pokemon - Rubin-Edition", "Pokemon - Version Rubis", "Pokemon - Versione Rubino", "Pokemon Rubi"],
++  ["Pokemon - Sapphire Version", "Pocket Monsters - Sapphire", "Pokemon - Edicion Zafiro", "Pokemon - Saphir-Edition", "Pokemon - Version Saphir", "Pokemon - Versione Zaffiro", "PokВmon Zafiro"],
++  ["Pokemon Mystery Dungeon - Red Rescue Team", "Pokemon Fushigi no Dungeon - Aka no Kyuujotai"],
++  ["Polarium Advance", "Tsuukin Hitofude"],
++  ["Power Rangers - Time Force", "Power Rangers - La Force du Temps"],
++  ["Puyo Pop", "Minna de Puyo Puyo"],
++  ["Puyo Pop Fever", "Puyo Puyo Fever"],
++  ["Rayman - Hoodlum's Revenge", "Rayman - Hoodlums' Revenge"],
++  ["Razor Freestyle Scooter", "Freestyle Scooter"],
++  ["River City Ransom EX", "Downtown - Nekketsu Monogatari EX"],
++  ["Riviera - The Promised Land", "Riviera - Yakusoku no Chi Riviera"],
++  ["Robopon 2 - Cross Version", "Robot Poncots 2 - Cross Version"],
++  ["Robopon 2 - Ring Version", "Robot Poncots 2 - Ring Version"],
++  ["Rocket Power - Dream Scheme", "Rocket Power - Le Cauchemar d'Otto"],
++  ["Rugrats - Castle Capers", "Razmoket, Les - Voler N'Est Pas Jouer", "Rugrats - Travesuras en el Castillo"],
++  ["Rugrats - Go Wild", "Razmoket Rencontrent les Delajungle, Les"],
++  ["Rugrats - I Gotta Go Party", "Razmoket, Les - A Moi la Fiesta"],
++  ["Scrabble Blast!", "Scrabble Scramble!"],
++  ["Shining Force - Resurrection of the Dark Dragon", "Shining Force - Kuroki Ryuu no Fukkatsu"],
++  ["Space Invaders", "Space Invaders EX"],
++  ["Spider-Man - Mysterio's Menace", "Spider-Man - Mysterio no Kyoui"],
++  ["Spirit - Stallion of the Cimarron - Search for Homeland", "Spirit - Der Wilde Mustang - Auf der Suche nach Homeland", "Spirit - L'Etalon des Plaines - A la Recherche de la Terre Natale"],
++  ["Spirits & Spells", "Castleween", "Mahou no Pumpkin - Ann to Greg no Daibouken"],
++  ["Spyro - Attack of the Rhynocs", "Spyro Adventure"],
++  ["Spyro Orange - The Cortex Conspiracy", "Spyro Fusion"],
++  ["Steel Empire", "Koutetsu Teikoku"],
++  ["Strawberry Shortcake - Summertime Adventure", "Strawberry Shortcake - Ice Cream Island - Riding Camp"],
++  ["Street Fighter Alpha 3", "Street Fighter Zero 3 Upper"],
++  ["Summon Night - Swordcraft Story", "Summon Night - Craft Sword Monogatari"],
++  ["Summon Night - Swordcraft Story 2", "Summon Night - Craft Sword Monogatari 2"],
++  ["Super Army War", "Essence of War, The - Glory Days"],
++  ["Super Bust-A-Move", "Super Puzzle Bobble Advance"],
++  ["Super Dodge Ball Advance", "Bakunetsu Dodge Ball Fighters"],
++  ["Super Mario Advance", "Chaoji Maliou 2", "Super Mario Advance - Super Mario USA + Mario Brothers"],
++  ["Super Mario Advance 2 - Super Mario World", "Chaoji Maliou Shijie", "Super Mario Advance 2 - Super Mario World + Mario Brothers"],
++  ["Super Mario Advance 3 - Yoshi's Island", "Super Mario Advance 3 - Yoshi's Island + Mario Brothers", "Yaoxi Dao"],
++  ["Super Mario Advance 4 - Super Mario Bros. 3", "Super Mario Advance 4 - Super Mario 3 + Mario Brothers"],
++  ["Super Street Fighter II Turbo - Revival", "Super Street Fighter II X - Revival"],
++  ["Sword of Mana", "Shinyaku Seiken Densetsu"],
++  ["TMNT", "TMNT - Teenage Mutant Ninja Turtles"],
++  ["Tactics Ogre - The Knight of Lodis", "Tactics Ogre Gaiden - The Knight of Lodis"],
++  ["Tarzan - Return to the Jungle", "Tarzan - L'Appel de la Jungle", "Tarzan - Rueckkehr in den Dschungel"],
++  ["Tiny Toon Adventures - Scary Dreams", "Tiny Toon Adventures - Buster's Bad Dream"],
++  ["Tony Hawk's Pro Skater 2", "SK8 - Tony Hawk's Pro Skater 2"],
++  ["Top Gear GT Championship", "GT Championship"],
++  ["Top Gear Rally", "TG Rally"],
++  ["Total Soccer 2002", "Total Soccer Advance"],
++  ["Tweety and the Magic Gems", "Titi et les Bijoux Magiques"],
++  ["Ultimate Beach Soccer", "Pro Beach Soccer"],
++  ["Ultimate Muscle - The Kinnikuman Legacy - The Path of the Superhero", "Kinnikuman II-Sei - Seigi Choujin e no Michi"],
++  ["WTA Tour Tennis", "Pro Tennis WTA Tour"],
++  ["Wario Land 4", "Waliou Xunbao Ji", "Wario Land Advance - Youki no Otakara"],
++  ["WarioWare - Twisted!", "Mawaru - Made in Wario"],
++  ["WarioWare, Inc. - Mega Microgame$!", "WarioWare, Inc. - Minigame Mania", "Made in Wario", "Waliou Zhizao"],
++  ["Who Wants to Be a Millionaire", "Chi Vuol Essere Milionario", "Qui Veut Gagner des Millions", "Quiere Ser Millonario", "Weekend Miljonairs", "Wer Wird Millionaer"],
++  ["Wild Thornberrys Movie, The", "Famille Delajungle, La - Le Film"],
++  ["Wild Thornberrys, The - Chimp Chase", "Expedition der Stachelbeeren - Zoff im Zoo", "Famille Delajungle, La - A la Poursuite de Darwin"],
++  ["Woody Woodpecker in Crazy Castle 5", "Woody Woodpecker - Crazy Castle 5"],
++  ["X2 - Wolverine's Revenge", "X-Men 2 - La Vengeance de Wolverine"],
++  ["Yoshi Topsy-Turvy", "Yoshi's Universal Gravitation", "Yoshi no Banyuuinryoku"],
++  ["Yu-Gi-Oh! - Reshef of Destruction", "Yu-Gi-Oh! Duel Monsters 8 - Hametsu no Daijashin"],
++  ["Yu-Gi-Oh! - The Eternal Duelist Soul", "Yu-Gi-Oh! Duel Monsters 5 Expert 1"],
++  ["Yu-Gi-Oh! - The Sacred Cards", "Yu-Gi-Oh! Duel Monsters 7 - Kettou Toshi Densetsu"],
++  ["Yu-Gi-Oh! - Ultimate Masters - World Championship Tournament 2006", "Yu-Gi-Oh! - Ultimate Masters Edition - World Championship Tournament 2006", "Yu-Gi-Oh! Duel Monsters Expert 2006"],
++  ["Yu-Gi-Oh! - Worldwide Edition - Stairway to the Destined Duel", "Yu-Gi-Oh! Duel Monsters International - Worldwide Edition"],
++  ["Yu-Gi-Oh! GX - Duel Academy", "Yu-Gi-Oh! Duel Monsters GX - Mezase Duel King!"],
++  ["Zapper - One Wicked Cricket!", "Zapper"],
++  ["Zatchbell! - Electric Arena", "Konjiki no Gashbell!! - Unare! Yuujou no Zakeru"],
++  ["Zoids - Legacy", "Zoids Saga II"],
++  ["Zone of the Enders - The Fist of Mars", "Z.O.E. 2173 - Testament"],
++  ["Zooo - Action Puzzle Game", "Minna no Soft Series - Zooo"],
++  ["e-Reader", "Card e-Reader+"]
++]
 diff --git a/static/datasets/MegaDrive/codes.json b/static/datasets/MegaDrive/codes.json
 new file mode 100644
 index 0000000..286f7fd
@@ -5668,6 +5986,88 @@ index 0000000..dbf2073
 +["YuYu Hakusho - Sunset Fighters", "Yu Yu Hakusho - Makyou Toitsusen"],
 +["Zombies Ate My Neighbors", "Zombies"],
 +["Zool - Ninja of the 'Nth' Dimension", "Zool"]
++]
+diff --git a/static/datasets/N64/names.json b/static/datasets/N64/names.json
+new file mode 100644
+index 0000000..74b54be
+--- /dev/null
++++ b/static/datasets/N64/names.json
+@@ -0,0 +1,76 @@
++[
++  ["AeroFighters Assault", "Sonic Wings Assault"],
++  ["Airboarder 64", "Air Boarder 64"],
++  ["All Star Tennis 99", "All Star Tennis '99"],
++  ["Automobili Lamborghini", "Super Speed Race 64"],
++  ["Banjo-Kazooie", "Banjo to Kazooie no Daibouken"],
++  ["Banjo-Tooie", "Banjo to Kazooie no Daibouken 2"],
++  ["Batman Beyond - Return of the Joker", "Batman of the Future - Return of the Joker"],
++  ["Beetle Adventure Racing!", "HSV Adventure Racing!"],
++  ["Blast Corps", "Blastdozer"],
++  ["Bomberman 64", "Baku Bomberman"],
++  ["Bomberman 64 - The Second Attack!", "Baku Bomberman 2"],
++  ["Bomberman Hero", "Bomberman Hero - Mirian Oujo o Sukue!"],
++  ["Bust-A-Move '99", "Bust-A-Move 3 DX"],
++  ["Castlevania", "Akumajou Dracula Mokushiroku - Real Action Adventure"],
++  ["Castlevania - Legacy of Darkness", "Akumajou Dracula Mokushiroku Gaiden - Legend of Cornell"],
++  ["Centre Court Tennis", "Let's Smash"],
++  ["Dark Rift", "Space Dynamites"],
++  ["Deadly Arts", "G.A.S.P!! Fighters' NEXTream"],
++  ["Donald Duck - Goin' Quackers", "Donald Duck - Quack Attack"],
++  ["Duck Dodgers Starring Daffy Duck", "Daffy Duck Starring as Duck Dodgers"],
++  ["F1 Pole Position 64", "Human Grand Prix - The New Generation"],
++  ["FIFA - Road to World Cup 98", "FIFA - Road to World Cup 98 - World Cup e no Michi"],
++  ["FIFA Soccer 64", "FIFA 64"],
++  ["Fighters Destiny", "Fighting Cup"],
++  ["Forsaken 64", "Forsaken"],
++  ["Goemon's Great Adventure", "Mystical Ninja 2 Starring Goemon"],
++  ["GoldenEye 007", "007 - GoldenEye"],
++  ["Harvest Moon 64", "Bokujou Monogatari 2"],
++  ["Hey You, Pikachu!", "Pikachuu Genki de Chuu"],
++  ["Iggy's Reckin' Balls", "Iggy-kun no Bura Bura Poyon"],
++  ["International Superstar Soccer '98", "Jikkyou World Soccer - World Cup France '98"],
++  ["International Superstar Soccer 64", "Jikkyou J.League Perfect Striker"],
++  ["International Track & Field 2000", "International Track & Field - Summer Games", "Ganbare! Nippon! Olympics 2000"],
++  ["Jet Force Gemini", "Star Twins"],
++  ["Kirby 64 - The Crystal Shards", "Hoshi no Kirby 64"],
++  ["Legend of Zelda, The - Majora's Mask", "Zelda no Densetsu - Mujura no Kamen"],
++  ["Legend of Zelda, The - Ocarina of Time", "Zelda no Densetsu - Toki no Ocarina", "Zelda no Densetsu - Toki no Ocarina GC"],
++  ["Legend of Zelda, The - Ocarina of Time - Master Quest", "Zelda no Densetsu - Toki no Ocarina GC Ura"],
++  ["Magical Tetris Challenge", "Defi au Tetris Magique", "Magical Tetris Challenge featuring Mickey"],
++  ["Mario Golf", "Mario Golf 64"],
++  ["Mario Tennis", "Mario Tennis 64"],
++  ["Michael Owen's WLS 2000", "RTL World League Soccer 2000", "Telefoot Soccer 2000"],
++  ["Mickey's Speedway USA", "Mickey no Racing Challenge USA"],
++  ["Mischief Makers", "Yuke Yuke!! Trouble Makers"],
++  ["Monaco Grand Prix", "Monaco Grand Prix - Racing Simulation 2", "Racing Simulation 2"],
++  ["Mystical Ninja Starring Goemon", "Ganbare Goemon - Neo Momoyama Bakufu no Odori"],
++  ["NBA in the Zone '98", "NBA Pro 98"],
++  ["NBA in the Zone '99", "NBA Pro 99", "NBA in the Zone 2"],
++  ["NHL Blades of Steel '99", "NHL Pro 99"],
++  ["Nagano Winter Olympics '98", "Hyper Olympics in Nagano 64"],
++  ["PGA European Tour", "PGA European Tour Golf"],
++  ["Paper Mario", "Mario Story"],
++  ["Penny Racers", "Choro Q 64"],
++  ["Pokemon Stadium 2", "Pokemon Stadium Kin Gin"],
++  ["Quest 64", "Holy Magic Century", "Eltale Monsters"],
++  ["Rat Attack!", "Rat Attack"],
++  ["Rugrats - Scavenger Hunt", "Rugrats - Treasure Hunt", "Razmoket, Les - La Chasse aux Tresors", "Rugrats - Die grosse Schatzsuche"],
++  ["Snowboard Kids", "Snobo Kids"],
++  ["Snowboard Kids 2", "Chou Snobo Kids"],
++  ["Star Fox 64", "Lylatwars", "Lylat Wars"],
++  ["Star Wars - Rogue Squadron", "Star Wars - Shutsugeki! Rogue Chuutai"],
++  ["Star Wars - Shadows of the Empire", "Star Wars - Teikoku no Kage"],
++  ["Super Smash Bros.", "Nintendo All-Star! Dairantou Smash Brothers"],
++  ["Superman - The New Superman Aventures", "Superman"],
++  ["Tony Hawk's Pro Skater", "Tony Hawk's Skateboarding"],
++  ["Top Gear Hyper-Bike", "Top Gear Hyper Bike"],
++  ["Top Gear Rally 2", "TG Rally 2"],
++  ["Toy Story 2 - Buzz Lightyear to the Rescue!", "Toy Story 2 - Buzz l'Eclair a la Rescousse!", "Toy Story 2 - Captain Buzz Lightyear auf Rettungsmission!"],
++  ["Turok - Dinosaur Hunter", "Jikuu Senshi Turok"],
++  ["Turok - Rage Wars", "Turok - Legenden des Verlorenen Landes"],
++  ["Turok 2 - Seeds of Evil", "Violence Killer - Turok New Generation"],
++  ["Twisted Edge - Extreme Snowboarding", "Twisted Edge - Snowboarding", "King Hill 64 - Extreme Snowboarding"],
++  ["WinBack - Covert Operations", "Operation WinBack", "WinBack"],
++  ["Yoshi's Story", "Yoshi Story"]
 +]
 diff --git a/static/datasets/NES/headers.json b/static/datasets/NES/headers.json
 new file mode 100644

@@ -140,13 +140,14 @@ def snes_slot():
     return 1 if max(dates) >= '20250707' else 0
 
 
-def snes_game(name):
-    """Where a game is in games/SNES: loose, or in the zip that Mistry made."""
-    folder = '/media/fat/games/SNES'
-    if os.path.exists(folder + '/' + name):
-        return name
+def game(system, *names):
+    """Where a game is in the folder of its system: loose, or in the zip that Mistry made."""
+    folder = '/media/fat/games/' + system
+    loose = next((name for name in names if os.path.exists(folder + '/' + name)), None)
+    if loose:
+        return loose
     with zipfile.ZipFile(folder + '/Originals.zip') as made:
-        return 'Originals.zip/' + min((n for n in made.namelist() if n.split('/')[-1] == name), key=len)
+        return 'Originals.zip/' + min((n for n in made.namelist() if n.split('/')[-1] in names), key=len)
 
 
 def start(system, delay, index, path, wait):
@@ -158,7 +159,7 @@ def start(system, delay, index, path, wait):
 
 
 def start_snes():
-    start('SNES', 2, snes_slot(), snes_game('F-Zero (USA).sfc'), 12)
+    start('SNES', 2, snes_slot(), game('SNES', 'F-Zero (USA).sfc'), 12)
     return check('SNES runs on the Mistry build', core() + ' ' + main_exe(), 'SNES', 'mistry')
 
 
@@ -363,12 +364,12 @@ def states(system, delay, index, path, boot, later, slot=2):
 
 
 def state_snes():
-    states('SNES', 2, snes_slot(), snes_game('Super Mario World (USA).sfc'), 12, 12)
+    states('SNES', 2, snes_slot(), game('SNES', 'Super Mario World (USA).sfc'), 12, 12)
 
 
 def state_n64():
     """The core reserves the memory but cannot save (2026-07-26), so nothing is offered."""
-    start('N64', 1, 1, 'Super Mario 64 (USA).n64', 14)
+    start('N64', 1, 1, game('N64', 'Super Mario 64 (USA).n64', 'Super Mario 64 (USA).v64'), 14)
     check('the game runs on the Mistry build', core() + ' ' + main_exe(), 'N64', 'mistry')
     kb = Keyboard()
     try:
