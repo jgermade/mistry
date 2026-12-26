@@ -1,5 +1,6 @@
 //! What is inside a zip, the CRC32 that catalogues know a game by, and writing zips.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -60,7 +61,8 @@ pub fn crc_after(whole: u32, head: &[u8], rest: u64) -> u32 {
     whole ^ moved
 }
 
-/// How a catalogue may know a file: as it is, or without the header some tools put before the game.
+/// How a catalogue may know a file: as it is, or without what some tools did to the game: a header
+/// before it or, in Mega Drive, its bytes out of place.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sums {
     pub crc: u32,
@@ -82,6 +84,26 @@ fn header_length(name: &str, size: u64) -> usize {
         "smc" | "sfc" | "pce" | "sgx" | "sms" | "gg" if size % 1024 == 512 => 512,
         _ => 0,
     }
+}
+
+/// Some copiers wrote Mega Drive games in blocks, after a header: first the odd bytes of each one, and
+/// then the even ones. The core cannot read them.
+const BLOCK: usize = 16 << 10;
+
+/// Whether a file with this name and size could be one of those, so its beginning has to be looked at.
+pub fn may_be_swapped(name: &str, size: u64) -> bool {
+    let extension = name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    let known = ["smd", "md", "gen", "bin"].contains(&extension.as_str());
+    known && (BLOCK as u64..=MOST).contains(&size) && size % BLOCK as u64 == HEAD as u64
+}
+
+/// The game as it was in its cartridge. None when it is not one of those.
+fn in_place(data: &[u8]) -> Option<Vec<u8>> {
+    let swapped = data.get(8..10) == Some(&[0xAA, 0xBB]) && data.len() % BLOCK == HEAD;
+    swapped.then(|| {
+        let blocks = data[HEAD..].as_chunks::<BLOCK>().0.iter().map(|block| block.split_at(BLOCK / 2));
+        blocks.flat_map(|(odd, even)| even.iter().zip(odd).flat_map(|(even, odd)| [*even, *odd])).collect()
+    })
 }
 
 impl Sums {
@@ -193,6 +215,12 @@ impl Zip {
     }
 
     pub fn sums(&mut self, index: usize) -> Sums {
+        let Member { crc, size, ref name, .. } = self.members[index];
+        if may_be_swapped(name, size) {
+            let marked = self.head(index, HEAD).is_some_and(|head| head.get(8..10) == Some(&[0xAA, 0xBB]));
+            let game = if marked { self.packed(index).and_then(|packed| packed.in_place()) } else { None };
+            return Sums { crc, bare: game.map(|game| game.crc) };
+        }
         let length = header_length(&self.members[index].name, self.members[index].size);
         let head = if length > 0 { self.head(index, length).unwrap_or_default() } else { Vec::new() };
         let member = &self.members[index];
@@ -216,14 +244,24 @@ impl Packed {
         Packed { crc: crc_of(&data), size: data.len() as u64, method: 0, data }
     }
 
+    /// What it has inside, if it is what its CRC32 says.
+    fn unpacked(&self) -> Option<Cow<'_, [u8]>> {
+        let data = match self.method {
+            0 => Cow::Borrowed(&self.data[..]),
+            8 if self.size <= MOST => Cow::Owned(inflate(&self.data, self.size as usize)?),
+            _ => return None,
+        };
+        (data.len() as u64 == self.size && crc_of(&data) == self.crc).then_some(data)
+    }
+
     /// Whether it unpacks to what its CRC32 says.
     pub fn is_whole(&self) -> bool {
-        let right = |data: &[u8]| data.len() as u64 == self.size && crc_of(data) == self.crc;
-        match self.method {
-            0 => right(&self.data),
-            8 if self.size <= MOST => inflate(&self.data, self.size as usize).is_some_and(|data| right(&data)),
-            _ => false,
-        }
+        self.unpacked().is_some()
+    }
+
+    /// The same game with its bytes in place, when they are not.
+    pub fn in_place(&self) -> Option<Packed> {
+        in_place(&self.unpacked()?).map(Packed::plain)
     }
 }
 
@@ -278,6 +316,11 @@ impl<W: Write> Writer<W> {
 /// The same for a file by itself, which has to be read whole.
 pub fn sums_of(path: &Path) -> io::Result<Sums> {
     let mut file = fs::File::open(path)?;
+    if may_be_swapped(&path.to_string_lossy(), file.metadata()?.len()) {
+        let mut data = Vec::new();
+        file.take(MOST).read_to_end(&mut data)?;
+        return Ok(Sums { crc: crc_of(&data), bare: in_place(&data).map(|game| crc_of(&game)) });
+    }
     let (mut crc, mut size, mut head) = (Crc::new(), 0, Vec::new());
     let mut chunk = vec![0; 256 << 10];
     loop {
@@ -445,6 +488,36 @@ mod tests {
         assert_eq!(sums, Sums { crc: crc_of(&nes), bare: Some(crc_of(&game)) });
         assert_eq!(Sums::of("a.nes", 1, 9, b"no header").bare, None);
         assert_eq!(Sums::of("a.sfc", 1, 1024, &[0; HEAD]).bare, None);
+    }
+
+    #[test]
+    fn puts_the_bytes_of_a_game_in_place() {
+        let game: Vec<u8> = (0..3 * BLOCK as u32).map(|i| (i.wrapping_mul(i) >> 7) as u8).collect();
+        let mut file = vec![0; HEAD];
+        file[8..10].copy_from_slice(&[0xAA, 0xBB]);
+        for block in game.chunks(BLOCK) {
+            file.extend(block.iter().skip(1).step_by(2));
+            file.extend(block.iter().step_by(2));
+        }
+        assert!(may_be_swapped("a.SMD", file.len() as u64) && !may_be_swapped("a.md", game.len() as u64));
+        assert!(!may_be_swapped("a.sfc", file.len() as u64) && !may_be_swapped("a.bin", 512));
+        assert!(in_place(&file).unwrap() == game && in_place(&game).is_none());
+
+        let folder = std::env::temp_dir().join(format!("mistry-swapped-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("a.bin"), &file).unwrap();
+        // One with the same size, but only with something else before the game.
+        file[8] = 0;
+        fs::write(folder.join("b.bin"), &file).unwrap();
+        let mut make = Command::new("zip");
+        assert!(make.args(["-q", "a.zip", "a.bin", "b.bin"]).current_dir(&folder).status().unwrap().success());
+        let mut zip = Zip::open(&folder.join("a.zip")).unwrap();
+        for (i, name, bare) in [(0, "a.bin", Some(crc_of(&game))), (1, "b.bin", None)] {
+            assert_eq!(zip.sums(i).bare, bare);
+            assert_eq!(sums_of(&folder.join(name)).unwrap(), zip.sums(i));
+            assert_eq!(zip.packed(i).unwrap().in_place().map(|game| game.crc), bare);
+        }
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     /// With the zips that others make, in every way of packing.

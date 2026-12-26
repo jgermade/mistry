@@ -358,10 +358,16 @@ struct ZipIndex {
     changed: bool,
 }
 
+/// The first line of an index. Before it, nothing told the games with their bytes out of place.
+const INDEX: &str = "# 2";
+
 impl ZipIndex {
     fn open(root: &Path, system: &System) -> ZipIndex {
         let file = root.join("mistry/index").join(system.id);
-        let text = fs::read_to_string(&file).unwrap_or_default();
+        let mut text = fs::read_to_string(&file).unwrap_or_default();
+        if system.entry("a.smd").is_some() && !text.starts_with(INDEX) {
+            text.clear();
+        }
         let known = text
             .lines()
             .filter_map(|line| {
@@ -408,7 +414,7 @@ impl ZipIndex {
         if !self.changed {
             return;
         }
-        let mut text = String::new();
+        let mut text = format!("{INDEX}\n");
         for (path, (stamp, inside)) in self.known {
             text += &format!("{path}\t{stamp}");
             for (rom, Sums { crc, bare }) in inside {

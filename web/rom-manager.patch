@@ -248,10 +248,10 @@ index 0000000..62e563c
 +}
 diff --git a/src/helpers/mister-plan.test.ts b/src/helpers/mister-plan.test.ts
 new file mode 100644
-index 0000000..b9b7889
+index 0000000..98d5613
 --- /dev/null
 +++ b/src/helpers/mister-plan.test.ts
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,129 @@
 +import { describe, expect, it } from 'vitest';
 +import type { MisterGame } from './mister-library';
 +import { DEFAULT_LAYOUT, parseLayout, planOf, planText, zipsOf, zipsToMake, type Known, type Layout, type Plan } from './mister-plan';
@@ -298,6 +298,17 @@ index 0000000..b9b7889
 +    expect(plan.originals[0].files).toEqual([{ from: 'p.zip/ghouls.pce', to: 'Daimakaimura (Japan).sgx', sure: true, crc: 'D1' }]);
 +    const there = 'Originals.zip/Daimakaimura (Japan).pce';
 +    expect(planOf([game(there, 'H1', 'D1'), game('p.zip/ghouls.pce', 'D1')], daimakaimura).originals[0].files[0].from).toBe(there);
++  });
++
++  it('puts in place the bytes of the Mega Drive games that a copier moved', () => {
++    const known = (it: MisterGame) => (it.bare === 'R1' ? { game: 'Ristar', official: 'Ristar (Europe).md' } : { game: 'Pulseman' });
++    const files = (games: MisterGame[]) => planOf(games, known).originals.flatMap((zip) => zip.files.map(({ from, to, crc }) => [from, to, crc]));
++    const loose = [game('Ristar.smd', 'X1', 'R1'), game('pulseman.bin', 'X2', 'P1'), game('hack.bin', 'X3')];
++    expect(files(loose)).toEqual([['hack.bin', 'hack.bin', 'X3'], ['pulseman.bin', 'pulseman.md', 'P1'], ['Ristar.smd', 'Ristar (Europe).md', 'R1']]);
++    // One that was put there as it was has to be made again.
++    const there = planOf([game('Originals.zip/Ristar (Europe).smd', 'X1', 'R1')], known);
++    expect(zipsToMake(there, DEFAULT_LAYOUT)[0].files).toMatchObject([{ to: 'Ristar (Europe).md', crc: 'R1' }]);
++    expect(zipsToMake(planOf([loose[0], game('Originals.zip/Ristar (Europe).md', 'R1')], known), DEFAULT_LAYOUT)).toEqual([]);
 +  });
 +
 +  it('never gives two files the same name', () => {
@@ -372,10 +383,10 @@ index 0000000..b9b7889
 +});
 diff --git a/src/helpers/mister-plan.ts b/src/helpers/mister-plan.ts
 new file mode 100644
-index 0000000..8ac00f7
+index 0000000..5d0536f
 --- /dev/null
 +++ b/src/helpers/mister-plan.ts
-@@ -0,0 +1,238 @@
+@@ -0,0 +1,242 @@
 +/**
 + * How the games of a system would be put in order: one zip per game with all its versions, the
 + * ones of its time in a folder and the ones made later in another. It only says so: nothing here
@@ -400,7 +411,7 @@ index 0000000..8ac00f7
 +  to: string;
 +  /** False when only its name tells what it is, such as a hack or a translation. */
 +  sure: boolean;
-+  /** Of the file as it is. Without it, it cannot be put anywhere. */
++  /** Of the file as it will be in the zip. Without it, it cannot be put anywhere. */
 +  crc: string | null;
 +}
 +
@@ -438,6 +449,9 @@ index 0000000..8ac00f7
 +const baseOf = (path: string) => path.slice(path.lastIndexOf('/') + 1);
 +const stemOf = (name: string) => name.replace(/\.\w+$/, '');
 +
++/** With its bytes out of place, as some copiers of Mega Drive games left them. The MiSTer puts them back in the zip. */
++const isSwapped = (game: MisterGame) => Boolean(game.bare) && /\.(?:smd|md|gen|bin)$/i.test(game.path);
++
 +/** Discs jump around in their files, which cannot be done inside a zip. */
 +export const isDisc = (path: string) => /\.(?:cue|chd)$/i.test(path);
 +
@@ -449,7 +463,7 @@ index 0000000..8ac00f7
 +function betterFirst(official: string | undefined) {
 +  const rank = (game: MisterGame) => {
 +    const name = baseOf(game.path);
-+    const stuck = official && game.bare && extensionOf(name).toLowerCase() !== extensionOf(official).toLowerCase();
++    const stuck = official && game.bare && !isSwapped(game) && extensionOf(name).toLowerCase() !== extensionOf(official).toLowerCase();
 +    return (isInOrder(game.path) ? 0 : 8) + (stuck ? 4 : 0) + (official && stemOf(name) === stemOf(official) ? 0 : 2) + (/\.zip\//i.test(game.path) ? 1 : 0);
 +  };
 +  return (a: MisterGame, b: MisterGame) => rank(a) - rank(b);
@@ -512,12 +526,13 @@ index 0000000..8ac00f7
 +    const { game, official } = known;
 +    const own = baseOf(kept.path).replace(/^\.+/, '');
 +    // With a header it is not quite the catalogue's file, and the extension may say so.
-+    const extension = official && !kept.bare ? extensionOf(official) : extensionOf(own);
-+    const to = official ? `${stemOf(official)}${extension}` : own;
++    const swapped = isSwapped(kept);
++    const extension = official && (swapped || !kept.bare) ? extensionOf(official) : swapped ? '.md' : extensionOf(own);
++    const to = `${stemOf(official ?? own)}${extension}`;
 +    const kind = MODERN.test(official ?? own) ? 'modern' : 'originals';
 +    const name = `${sanitizeName(game).replace(/^\.+/, '')}.zip`;
 +    const zip = zips[kind].get(name.toLowerCase()) ?? { name, files: [] };
-+    zip.files.push({ from: kept.path, to, sure: Boolean(official), crc: kept.crc });
++    zip.files.push({ from: kept.path, to, sure: Boolean(official), crc: swapped ? kept.bare! : kept.crc });
 +    zips[kind].set(name.toLowerCase(), zip);
 +  }
 +

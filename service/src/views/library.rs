@@ -162,7 +162,7 @@ pub fn nodes(v: &Library, w: i32, h: i32, cover: impl Fn(&Game) -> Option<Arc<Im
     }
 
     let name = match v.games.get(v.selected) {
-        Some(game) if v.versions > 1 => format!("{}  \u{b7}  {} versions", game.short_title(), v.versions),
+        Some(game) if v.versions > 1 => format!("{}  \u{b7}  {} versions", game.title, v.versions),
         Some(game) => game.title.clone(),
         None => v.empty.to_string(),
     };
@@ -173,7 +173,10 @@ pub fn nodes(v: &Library, w: i32, h: i32, cover: impl Fn(&Game) -> Option<Arc<Im
         hints(&mut out, w, h, &[("A", "games"), ("LEFT / RIGHT", "system"), menu]);
     } else {
         let back = ("B", if v.home { "systems" } else { "back" });
-        hints(&mut out, w, h, &[("A", "play"), back, ("X", "favourite"), ("L / R", "system"), menu]);
+        let mut keys = vec![("A", "play"), back, ("X", "favourite")];
+        keys.extend((v.versions > 1).then_some(VERSIONS));
+        keys.extend([("L / R", "system"), menu]);
+        hints(&mut out, w, h, &keys);
     }
     out
 }

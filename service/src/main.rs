@@ -86,6 +86,7 @@ fn key(name: &str) -> Option<Key> {
         "previous" => Key::Previous,
         "next" => Key::Next,
         "mark" => Key::Mark,
+        "versions" => Key::Versions,
         _ => return None,
     })
 }

@@ -6,7 +6,7 @@ import fcntl, glob, mmap, os, signal, struct, subprocess, sys, time
 import urllib.error, urllib.request
 
 UP, LEFT, RIGHT, DOWN, ENTER, ESC, F12 = 103, 105, 106, 108, 28, 1, 88
-PREVIOUS, NEXT, TAB = 12, 13, 15  # what L, R and X of a gamepad become
+PREVIOUS, NEXT, TAB, BACKSPACE = 12, 13, 15, 14  # what L, R, X and Y of a gamepad become
 SERVICE = '/media/fat/mistry/mistry'
 THEME = '/media/fat/mistry/theme'
 FAVOURITES = '/media/fat/mistry/favourites'
@@ -99,7 +99,7 @@ class Keyboard:
     def __init__(self):
         self.fd = os.open('/dev/uinput', os.O_WRONLY | os.O_NONBLOCK)
         fcntl.ioctl(self.fd, 0x40045564, 1)
-        for code in (UP, DOWN, LEFT, RIGHT, ENTER, ESC, F12, PREVIOUS, NEXT, TAB):
+        for code in (UP, DOWN, LEFT, RIGHT, ENTER, ESC, F12, PREVIOUS, NEXT, TAB, BACKSPACE):
             fcntl.ioctl(self.fd, 0x40045565, code)
         os.write(self.fd, struct.pack('80sHHHHI', b'Mistry test keyboard', 3, 0x1234, 0x5678, 1, 0) + b'\0' * 1024)
         fcntl.ioctl(self.fd, 0x5501)
@@ -210,10 +210,11 @@ def pause():
         select_item(kb, 'Change game')
         kb.tap(ENTER, wait=0.8)
         kb.hold(RIGHT, 1.2)
-        kb.tap(ENTER, wait=0.5)
+        kb.tap(BACKSPACE, wait=0.5)
         if 'version=' in dump('versions'):
-            kb.tap(ENTER)
-        time.sleep(11)
+            kb.tap(BACKSPACE, wait=0.5)
+            check('Y closes the versions', dump('versions-closed'), 'focus=Games query=')
+        kb.tap(ENTER, wait=11)
         check('launches another game', core() + ' ' + state(), 'SNES', 'main=none')
         dump('launched')
     finally:

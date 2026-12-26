@@ -31,6 +31,8 @@ pub enum Key {
     Next,
     /// Adds to or takes from the favourites.
     Mark,
+    /// Opens the versions of a game. Goes back where there is no game.
+    Versions,
 }
 
 pub enum Input {
@@ -421,7 +423,7 @@ impl App {
             match key {
                 Key::Menu => return self.close(Effect::Close),
                 Key::Select => return self.use_slot(action),
-                Key::Back => self.asking = false,
+                Key::Back | Key::Versions => self.asking = false,
                 _ => return Vec::new(),
             }
             return self.show();
@@ -429,7 +431,7 @@ impl App {
         match key {
             Key::Up => self.item = (self.item + n - 1) % n,
             Key::Down => self.item = (self.item + 1) % n,
-            Key::Back | Key::Menu => return self.close(Effect::Close),
+            Key::Back | Key::Versions | Key::Menu => return self.close(Effect::Close),
             Key::Previous | Key::Next | Key::Mark => return Vec::new(),
             Key::Left if on_slot => self.slot = (self.slot + SLOTS - 1) % SLOTS,
             Key::Right if on_slot => self.slot = (self.slot + 1) % SLOTS,
@@ -631,7 +633,8 @@ impl App {
         match key {
             Key::Up if self.tab > 0 => return self.change_tab(self.tab - 1),
             Key::Down => return self.change_tab(self.tab + 1),
-            Key::Select => return self.launch(),
+            Key::Select => return self.launch(self.games.get(self.game).cloned()),
+            Key::Versions => return self.choose_version(),
             Key::Left => self.game = self.game.saturating_sub(1),
             Key::Right => self.game = (self.game + 1).min(last),
             Key::Next => {
@@ -660,11 +663,10 @@ impl App {
     }
 
     /// The versions of the game under the cursor and which one to offer: the last one played,
-    /// or the main one. What is in the list of recent games is a version already.
+    /// or the main one.
     fn versions(&self) -> (&[Game], usize) {
         let Some(game) = self.games.get(self.game) else { return (&[], 0) };
-        let title = if self.tabs[self.tab] == Tab::Recent { None } else { self.title_of(game) };
-        let Some(title) = title else { return (std::slice::from_ref(game), 0) };
+        let Some(title) = self.title_of(game) else { return (std::slice::from_ref(game), 0) };
         let place = |played: &Game| title.versions.iter().position(|v| v == played);
         (&title.versions, self.recents.iter().find_map(place).unwrap_or(0))
     }
@@ -674,21 +676,24 @@ impl App {
         self.version = match key {
             Key::Up => Some((version + count - 1) % count.max(1)),
             Key::Down => Some((version + 1) % count.max(1)),
-            Key::Back => None,
-            Key::Select => return self.launch(),
+            Key::Back | Key::Versions => None,
+            Key::Select => return self.launch(self.versions().0.get(version).cloned()),
             _ => return Vec::new(),
         };
         self.show()
     }
 
-    /// Starts the game, or asks which of its versions.
-    fn launch(&mut self) -> Vec<Effect> {
+    fn choose_version(&mut self) -> Vec<Effect> {
         let (versions, offered) = self.versions();
-        if self.version.is_none() && versions.len() > 1 {
-            self.version = Some(offered);
-            return self.show();
+        if versions.len() < 2 {
+            return Vec::new();
         }
-        let Some(game) = versions.get(self.version.unwrap_or(0)).cloned() else { return Vec::new() };
+        self.version = Some(offered);
+        self.show()
+    }
+
+    fn launch(&mut self, game: Option<Game>) -> Vec<Effect> {
+        let Some(game) = game else { return Vec::new() };
         let path = match game.launcher(&self.root, &std::env::temp_dir().join("mistry.mgl")) {
             Ok(path) => path,
             Err(e) => {
@@ -732,6 +737,8 @@ impl App {
         }
         let rows = self.theme == Theme::Rows;
         let searching = self.tabs[self.tab] == Tab::Search;
+        let on_game = self.focus == Focus::Games && !matches!(self.tabs[self.tab], Tab::Web | Tab::Theme);
+        let key = if key == Key::Versions && !on_game { Key::Back } else { key };
         let columns = if searching { 1 } else { Grid::new(self.size.0, self.size.1).columns };
         let (count, last) = (self.tabs.len(), self.games.len().saturating_sub(1));
         match (key, self.focus) {
@@ -740,6 +747,7 @@ impl App {
             (Key::Previous, _) | (Key::Left, Focus::Tabs) => return self.change_tab((self.tab + count - 1) % count),
             (Key::Next, _) | (Key::Right, Focus::Tabs) => return self.change_tab((self.tab + 1) % count),
             (Key::Mark, _) => self.mark(),
+            (Key::Versions, _) => return self.choose_version(),
 
             (Key::Back, Focus::Letters) if !self.query.is_empty() => {
                 self.query.pop();
@@ -777,7 +785,7 @@ impl App {
                 None => {}
             },
 
-            (Key::Select, _) => return self.launch(),
+            (Key::Select, _) => return self.launch(self.games.get(self.game).cloned()),
             (Key::Left, _) if searching => self.focus = Focus::Letters,
             (Key::Right, _) if searching => {}
             (Key::Left, _) => self.game = self.game.saturating_sub(1),
@@ -968,8 +976,7 @@ impl App {
 
     /// The used save states of the chosen game. Asks for the pictures that were never asked for.
     fn saved_states(&mut self, (w, h): (i32, i32), effects: &mut Vec<Effect>) -> Vec<rows::State> {
-        let (versions, offered) = self.versions();
-        let Some(game) = versions.get(offered).cloned() else { return Vec::new() };
+        let Some(game) = self.games.get(self.game).cloned() else { return Vec::new() };
         let name = game.state_name();
         if self.saved.as_ref().is_none_or(|(known, _)| *known != game) {
             self.saved = Some((game, states::slots(&self.root, &name)));
@@ -1293,23 +1300,30 @@ mod tests {
         d.handle(Input::Home { w: 1280, h: 720 });
         d.keys(&[Key::Down, Key::Down, Key::Down, Key::Right, Key::Right]);
         d.has("games=13 game=Zelda (Europe)");
-        assert!(matches!(d.keys(&[Key::Select])[..], [Effect::Screen(_)]));
+        assert!(matches!(d.keys(&[Key::Versions])[..], [Effect::Screen(_)]));
         d.has("focus=Games version=1");
         d.keys(&[Key::Up, Key::Back]);
         d.has("focus=Games query= games=13 game=Zelda (Europe)");
-        d.keys(&[Key::Select, Key::Down]);
+        d.keys(&[Key::Versions, Key::Versions]);
+        d.has("focus=Games query= games=13 game=Zelda (Europe)");
+        d.keys(&[Key::Versions, Key::Down]);
         d.has("version=2");
         assert!(matches!(d.keys(&[Key::Select])[..], [Effect::Load(_)]));
         assert_eq!(List::Recent.read(&d.root)[0].title, "Zelda (USA)");
 
-        // Next time that is the one offered, and from the recent games it starts at once.
+        // That one is the recent game, and the one offered next time.
         d.handle(Input::Home { w: 1280, h: 720 });
         d.has("tab=Recent focus=Games query= games=1 game=Zelda (USA)");
+        d.keys(&[Key::Versions]);
+        d.has("version=2");
+        d.keys(&[Key::Back]);
         assert!(matches!(d.keys(&[Key::Select])[..], [Effect::Load(_)]));
+        assert_eq!(List::Recent.read(&d.root)[0].title, "Zelda (USA)");
         d.handle(Input::Home { w: 1280, h: 720 });
-        d.keys(&[Key::Next]);
+        d.keys(&[Key::Next, Key::Versions]);
+        d.has("focus=Games query= games=13 game=Game 00 (USA)");
         d.keys(&[Key::Down, Key::Down, Key::Down, Key::Right, Key::Right]);
-        d.keys(&[Key::Mark, Key::Select]);
+        d.keys(&[Key::Mark, Key::Versions]);
         d.has("version=2 query= games=13 game=Zelda (Europe)");
         assert_eq!(d.keys(&[Key::Menu]), [Effect::Classic]);
         // One mark for all of them, whichever it was put on.
@@ -1322,6 +1336,10 @@ mod tests {
         assert!(d.app.starred().iter().any(|g| g.title == "Zelda (Europe)"));
         d.keys(&[Key::Mark]);
         assert!(List::Favourites.read(&d.root).is_empty());
+
+        // Without choosing, the main one starts.
+        assert!(matches!(d.keys(&[Key::Select])[..], [Effect::Load(_)]));
+        assert_eq!(List::Recent.read(&d.root)[0].title, "Zelda (Europe)");
 
         // A game in progress is found by the title of any version.
         let states = String::new();

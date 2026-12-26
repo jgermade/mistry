@@ -248,13 +248,10 @@ fn details(out: &mut Vec<Node>, v: &Rows, l: &Layout, w: i32, h: i32) {
                     out.push(Node::text(l.margin, y, m.title, WHITE, line));
                     y += title.line;
                 }
-                let mut about = vec![game.system.name];
                 let versions = format!("{} versions", v.versions);
-                if v.versions > 1 {
-                    about.push(&versions);
-                } else {
-                    about.extend(tags(&game.title));
-                }
+                let mut about = vec![game.system.name];
+                about.extend((v.versions > 1).then_some(versions.as_str()));
+                about.extend(tags(&game.title));
                 let line = small.fit(&about.join("  \u{b7}  "), space);
                 y += m.pad / 4;
                 out.push(Node::text(l.margin, y, m.small, SOFT, line));
@@ -296,11 +293,9 @@ fn details(out: &mut Vec<Node>, v: &Rows, l: &Layout, w: i32, h: i32) {
                     x += step;
                 }
                 let marked = v.favourites.contains(game);
-                keys.extend([
-                    ("A", "play"),
-                    ("X", if marked { "not favourite" } else { "favourite" }),
-                    ("L / R", "letter"),
-                ]);
+                keys.extend([("A", "play"), ("X", if marked { "not favourite" } else { "favourite" })]);
+                keys.extend((v.versions > 1).then_some(VERSIONS));
+                keys.push(("L / R", "letter"));
             }
         }
     }

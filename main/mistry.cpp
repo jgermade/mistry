@@ -297,10 +297,10 @@ static const char *key_name(uint32_t key)
 	case KEY_SPACE:
 	case KEY_KPENTER: return "select";
 	case KEY_ESC | UPSTROKE:
-	case KEY_BACK | UPSTROKE:
-	case KEY_BACKSPACE | UPSTROKE: return "back";
+	case KEY_BACK | UPSTROKE: return "back";
 	case KEY_F12 | UPSTROKE: return "menu";
-	// What L, R and X of a gamepad send while a menu is open.
+	// What Y, L, R and X of a gamepad send while a menu is open.
+	case KEY_BACKSPACE | UPSTROKE: return "versions";
 	case KEY_MINUS: return "previous";
 	case KEY_EQUAL: return "next";
 	case KEY_TAB: return "mark";

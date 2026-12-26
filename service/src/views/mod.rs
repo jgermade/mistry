@@ -50,6 +50,9 @@ pub fn frame(out: &mut Vec<Node>, r: Rect, t: i32, colour: u32) {
 }
 
 /// The line of buttons at the bottom: their names in yellow, what they do in grey.
+/// The button for a game with more than one.
+pub const VERSIONS: (&str, &str) = ("Y", "versions");
+
 pub fn hints(out: &mut Vec<Node>, w: i32, h: i32, list: &[(&str, &str)]) {
     let m = metrics(h);
     let f = font(m.small);

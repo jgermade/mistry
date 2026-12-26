@@ -8,7 +8,7 @@ use std::io::{self, Read};
 use std::path::{Component, Path};
 
 use crate::library::{self, System};
-use crate::zip::{Packed, Writer, Zip, MOST};
+use crate::zip::{may_be_swapped, Member, Packed, Writer, Zip, HEAD, MOST};
 
 /// Where the games of its time go, and later ones: a zip, or a folder with zips.
 const PLACES: [&str; 2] = ["Originals", "Modern"];
@@ -25,6 +25,7 @@ const SPARE: u64 = 64 << 20;
 
 /// A file that has to be in the zip.
 pub struct Wanted {
+    /// Of what will be in the zip: the file as it is, or with its bytes put in place.
     pub crc: u32,
     /// From the folder of the system; may point inside a zip.
     pub from: String,
@@ -97,7 +98,8 @@ impl Sources<'_> {
         }
         let zip = self.zips.entry(path.to_string()).or_insert_with(|| Zip::open(&place)).as_mut();
         let zip = zip.ok_or_else(|| refused(&file.from, "its zip cannot be read"))?;
-        let index = zip.members.iter().position(|m| m.crc == file.crc && m.name == name);
+        let find = |right: &dyn Fn(&Member) -> bool| zip.members.iter().position(|m| m.name == name && right(m));
+        let index = find(&|m| m.crc == file.crc).or_else(|| find(&|m| may_be_swapped(name, m.size)));
         let index = index.ok_or_else(|| refused(&file.from, "it is not in its zip any more"))?;
         Ok(Some((zip, index)))
     }
@@ -105,7 +107,9 @@ impl Sources<'_> {
     /// How much it takes in the new zip.
     fn size(&mut self, file: &Wanted) -> io::Result<u64> {
         let size = match self.zipped(file)? {
-            Some((zip, index)) => zip.members[index].packed,
+            Some((zip, index)) if zip.members[index].crc == file.crc => zip.members[index].packed,
+            // It will not be packed.
+            Some((zip, index)) => zip.members[index].size,
             None => fs::metadata(self.folder.join(&file.from))?.len(),
         };
         // Its name goes twice, each time after a header.
@@ -125,10 +129,11 @@ impl Sources<'_> {
         if packed.size > MOST {
             return Err(refused(&file.from, "it is too big"));
         }
-        if packed.crc != file.crc {
-            return Err(refused(&file.from, "it is not what it was"));
+        if packed.crc == file.crc {
+            return Ok(packed);
         }
-        Ok(packed)
+        let changed = || refused(&file.from, "it is not what it was");
+        packed.in_place().filter(|game| game.crc == file.crc).ok_or_else(changed)
     }
 }
 
@@ -140,6 +145,16 @@ fn has_all(zip: &Zip, wanted: &[Wanted]) -> bool {
 /// What tells a game from another, whatever its name.
 fn contents(zip: &Zip) -> impl Iterator<Item = (u32, u64)> + '_ {
     zip.members.iter().map(|m| (m.crc, m.size))
+}
+
+/// Whether every game of a zip is among these, even if there it has its bytes in place and here not.
+fn all_in(zip: &mut Zip, games: &HashSet<(u32, u64)>) -> bool {
+    (0..zip.members.len()).all(|i| {
+        let Member { crc, size, ref name, .. } = zip.members[i];
+        let swapped = may_be_swapped(name, size);
+        let bare = |zip: &mut Zip| zip.sums(i).bare.is_some_and(|bare| games.contains(&(bare, size - HEAD as u64)));
+        games.contains(&(crc, size)) || swapped && bare(zip)
+    })
 }
 
 /// The next reading comes from the card, not from memory.
@@ -170,7 +185,7 @@ fn gather(sources: &mut Sources, order: &Order, step: &mut dyn FnMut()) -> io::R
     let Order { path, files } = order;
     let to = sources.folder.join(path);
     let there = || io::Error::new(io::ErrorKind::AlreadyExists, format!("{path}: there is another one already"));
-    let before = if to.exists() { Some(Zip::open(&to).ok_or_else(there)?) } else { None };
+    let mut before = if to.exists() { Some(Zip::open(&to).ok_or_else(there)?) } else { None };
     if let Some(zip) = &before {
         if has_all(zip, files) {
             files.iter().for_each(|_| (0..2).for_each(|_| step()));
@@ -208,10 +223,9 @@ fn gather(sources: &mut Sources, order: &Order, step: &mut dyn FnMut()) -> io::R
             }
             step();
         }
-        match &before {
+        match &mut before {
             Some(old) => {
-                let new: HashSet<_> = contents(&zip).collect();
-                if !contents(old).all(|one| new.contains(&one)) {
+                if !all_in(old, &contents(&zip).collect()) {
                     return Err(refused(path, "the one there has games that the new one would not"));
                 }
             }
@@ -242,8 +256,8 @@ fn retire(folder: &Path, orders: &[Order]) -> io::Result<()> {
         let inside = fs::read_dir(folder.join(place)).into_iter().flatten().flatten();
         let old = inside.filter_map(|entry| Some(format!("{place}/{}", entry.file_name().to_str()?))).chain([one]);
         for path in old.filter(|path| !new.iter().any(|order| order.path.eq_ignore_ascii_case(path))) {
-            let useless = Zip::open(&folder.join(&path))
-                .is_some_and(|zip| zip.comment == MARK && contents(&zip).all(|one| games.contains(&one)));
+            let useless =
+                Zip::open(&folder.join(&path)).is_some_and(|mut zip| zip.comment == MARK && all_in(&mut zip, &games));
             if useless {
                 fs::remove_file(folder.join(&path))?;
             }
@@ -436,6 +450,38 @@ mod tests {
         fs::write(folder.join(PART), b"x").unwrap();
         clean(&root);
         assert_eq!(files(&folder), ["Modern.zip", "Originals", "Pack.zip", "old"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn puts_the_bytes_of_mega_drive_games_in_place() {
+        let root = std::env::temp_dir().join(format!("mistry-arrange-swapped-{}", std::process::id()));
+        let folder = root.join("games/MegaDrive");
+        fs::create_dir_all(&folder).unwrap();
+        let game = game(77)[..2 * 16384].to_vec();
+        let mut swapped = vec![0; HEAD];
+        swapped[8..10].copy_from_slice(&[0xAA, 0xBB]);
+        for block in game.chunks(16384) {
+            swapped.extend(block.iter().skip(1).step_by(2).chain(block.iter().step_by(2)));
+        }
+        fs::write(folder.join("a.smd"), &swapped).unwrap();
+        let system = library::system("MegaDrive").unwrap();
+        let make = |crc: u32, from: &str, to: &str| {
+            let progress = RefCell::new(Progress::default());
+            let orders = orders(&format!("Originals.zip\t{crc:08X}\t{from}\t{to}"), system).unwrap();
+            run(&root, system, &orders, &|change| change(&mut progress.borrow_mut()));
+            let Progress { made, refused, failed, .. } = progress.into_inner();
+            assert_eq!(failed, None);
+            (made, refused.len())
+        };
+        let good = Packed::plain(game.clone()).crc;
+        // As it was made before, and then from there.
+        assert_eq!(make(Packed::plain(swapped.clone()).crc, "a.smd", "A.smd"), (1, 0));
+        assert_eq!(make(good ^ 1, "a.smd", "A.md"), (0, 1));
+        assert_eq!(make(good, "Originals.zip/A.smd", "A.md"), (1, 0));
+        assert_eq!(make(good, "a.smd", "A.md"), (0, 0));
+        let read = Command::new("unzip").arg("-p").arg(folder.join("Originals.zip")).output().unwrap().stdout;
+        assert!(read == game && fs::read(folder.join("a.smd")).unwrap() == swapped);
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -117,7 +117,12 @@ pub fn nodes(v: &Library, s: &Search, w: i32, h: i32) -> Vec<Node> {
             hints(&mut out, w, h, &keys)
         }
         None if v.on_tabs => hints(&mut out, w, h, &[("A", "write"), ("LEFT / RIGHT", "system"), menu]),
-        None => hints(&mut out, w, h, &[("A", "play"), ("B", "letters"), ("X", "favourite"), menu]),
+        None => {
+            let mut keys = vec![("A", "play"), ("B", "letters"), ("X", "favourite")];
+            keys.extend((v.versions > 1).then_some(VERSIONS));
+            keys.push(menu);
+            hints(&mut out, w, h, &keys)
+        }
     }
     out
 }
