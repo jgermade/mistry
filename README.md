@@ -10,7 +10,7 @@ makes zips with each game and its versions, leaving the files they come from as 
 
 ## Install
 
-There is only a [test version](https://github.com/jgermade/mistry/releases/tag/v0.1.3) for now.
+There is only a [test version](https://github.com/jgermade/mistry/releases/tag/v0.1.4) for now.
 
 1. Copy the `downloader_mistry.ini` of that page to the root of the SD card, next to `downloader.ini`.
 2. Run `update_all` or `update` from the Scripts menu. Nothing changes yet: Mistry is installed, but off.
