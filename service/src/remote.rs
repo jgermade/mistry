@@ -374,10 +374,24 @@ impl Private {
     fn new(name: &str) -> io::Result<Private> {
         static COUNT: AtomicU64 = AtomicU64::new(0);
         let count = COUNT.fetch_add(1, Ordering::Relaxed);
+        sweep(&std::env::temp_dir(), name, |pid| {
+            Path::new("/proc/self").exists() && !Path::new("/proc").join(pid).exists()
+        });
         let path = std::env::temp_dir().join(format!("mistry-{name}-{}-{count}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Private(path))
+    }
+}
+
+/// Takes away the folders of programs that ended without time to do it.
+fn sweep(folder: &Path, name: &str, gone: impl Fn(&str) -> bool) {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let file = entry.file_name();
+        let pid = file.to_str().and_then(|f| f.strip_prefix(&format!("mistry-{name}-"))?.split('-').next());
+        if pid.is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) && gone(pid)) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
     }
 }
 
@@ -426,6 +440,19 @@ fn field(json: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_left_behind_are_swept() {
+        let root = std::env::temp_dir().join(format!("mistry-sweep-{}", std::process::id()));
+        for name in ["mistry-ssh-10-1", "mistry-ssh-11-2", "mistry-ssh-x-1", "mistry-sshd-10-1", "other"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+        }
+        sweep(&root, "ssh", |pid| pid == "10");
+        let mut left: Vec<_> = fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["mistry-ssh-11-2", "mistry-ssh-x-1", "mistry-sshd-10-1", "other"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn addresses() {
