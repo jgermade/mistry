@@ -70,7 +70,7 @@ pub struct Sums {
     pub inner: Option<Inner>,
 }
 
-/// What a Mega Drive game says of itself, which a changed one usually keeps: its code, and its title.
+/// What a game says of itself, which a changed one usually keeps: its title and, in Mega Drive, its code.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Inner {
     pub code: String,
@@ -79,7 +79,7 @@ pub struct Inner {
 
 impl Inner {
     /// From the first bytes of a game, with them in place.
-    fn read(head: &[u8]) -> Option<Inner> {
+    fn mega_drive(head: &[u8]) -> Option<Inner> {
         let console = head.get(0x100..0x110)?;
         if !console.windows(4).any(|word| word == b"SEGA") {
             return None;
@@ -93,10 +93,54 @@ impl Inner {
         let title = Some(text(0x150, 0x180)).filter(|title| !title.is_empty()).unwrap_or_else(|| text(0x120, 0x150));
         Some(Inner { code: text(0x180, 0x18E), title })
     }
+
+    /// From the first 64 KB of a Super Nintendo game, without the header of a copier. What it says is at the
+    /// end of the first 32 KB, or of the first 64, and nothing marks which.
+    fn super_nintendo(head: &[u8]) -> Option<Inner> {
+        let read = |at: usize, wide: u8| {
+            let about = head.get(at..at + 32)?;
+            let (title, mode) = (&about[..21], about[21]);
+            // The sum of the game is there twice, once upside down.
+            let summed = (28..30).all(|i| about[i] ^ about[i + 2] == 0xFF);
+            let mapped = mode & 0xE0 == 0x20 && mode & 1 == wide;
+            let last = title.iter().rposition(|b| !b" \0\xFF".contains(b))?;
+            // The upper half has the Japanese letters, half as wide.
+            let letter = |b: &u8| match *b {
+                b if b.is_ascii_alphanumeric() || b"-&'.!".contains(&b) => Some(b as char),
+                b' '..=b'~' => Some(' '),
+                b @ 0xA1..=0xDF => char::from_u32(0xFF61 + (b - 0xA1) as u32),
+                _ => None,
+            };
+            let text = title[..=last].iter().map(letter).collect::<Option<String>>()?;
+            let title = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let sure = 2 * summed as u8 + mapped as u8;
+            (sure > 0 && !title.is_empty()).then_some((sure, title))
+        };
+        let (low, high) = (read(0x7FC0, 0), read(0xFFC0, 1));
+        let best = if high.as_ref().map(|h| h.0) > low.as_ref().map(|l| l.0) { high } else { low };
+        best.map(|(_, title)| Inner { code: String::new(), title })
+    }
+
+    fn read(name: &str, size: u64, head: &[u8]) -> Option<Inner> {
+        let console = if may_be_mega_drive(name) { Inner::mega_drive(head) } else { None };
+        console.or_else(|| {
+            let copied = size % 1024 == HEAD as u64;
+            may_be_super_nintendo(name).then(|| Inner::super_nintendo(head.get(if copied { HEAD } else { 0 }..)?))?
+        })
+    }
 }
 
-/// How much of the beginning `Sums::of` needs.
+/// The header of a copier, and also what is read of a Mega Drive game.
 pub const HEAD: usize = 512;
+
+/// How much of the beginning `Sums::of` needs.
+fn head_length(name: &str, size: u64) -> usize {
+    match header_length(name, size) {
+        _ if may_be_super_nintendo(name) => HEAD + (64 << 10),
+        _ if may_be_mega_drive(name) => HEAD,
+        length => length,
+    }
+}
 
 /// How long the header of a file with this name and size would be. Most games never have one, and
 /// then there is no need to read them.
@@ -126,9 +170,19 @@ fn may_be_mega_drive(name: &str) -> bool {
     ["smd", "md", "gen", "bin"].contains(&extension.as_str())
 }
 
+fn may_be_super_nintendo(name: &str) -> bool {
+    let extension = name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    ["sfc", "smc", "bin"].contains(&extension.as_str())
+}
+
+/// How the header of such a file starts. The ones of Super Nintendo have a 4 after this, and nothing out of place.
+fn is_swapped(head: &[u8]) -> bool {
+    head.get(8..10) == Some(&[0xAA, 0xBB]) && head.get(10) != Some(&4)
+}
+
 /// The game as it was in its cartridge. None when it is not one of those.
 fn in_place(data: &[u8]) -> Option<Vec<u8>> {
-    let swapped = data.get(8..10) == Some(&[0xAA, 0xBB]) && data.len() % BLOCK == HEAD;
+    let swapped = is_swapped(data) && data.len() % BLOCK == HEAD;
     swapped.then(|| {
         let blocks = data[HEAD..].as_chunks::<BLOCK>().0.iter().map(|block| block.split_at(BLOCK / 2));
         blocks.flat_map(|(odd, even)| even.iter().zip(odd).flat_map(|(even, odd)| [*even, *odd])).collect()
@@ -145,7 +199,7 @@ impl Sums {
             _ => true,
         };
         let bare = head.get(..length).filter(|_| marked && length > 0 && size > length as u64);
-        let inner = if may_be_mega_drive(name) { Inner::read(head) } else { None };
+        let inner = Inner::read(name, size, head);
         Sums { crc, bare: bare.map(|head| crc_after(crc, head, size - length as u64)), inner }
     }
 }
@@ -234,8 +288,8 @@ impl Zip {
 
     /// The first bytes of a file inside, up to `length`.
     fn head(&mut self, index: usize, length: usize) -> Option<Vec<u8>> {
-        // The tables of the packing come first; they and this little fit in far less.
-        let mut data = self.stored(index, 8192)?;
+        // The tables of the packing come first, and what cannot be packed takes a little more than it is.
+        let mut data = self.stored(index, 8192 + length as u64 * 9 / 8)?;
         match self.members[index].method {
             0 => data.truncate(length),
             8 => data = inflate(&data, length)?,
@@ -247,13 +301,13 @@ impl Zip {
     pub fn sums(&mut self, index: usize) -> Sums {
         let Member { crc, size, ref name, .. } = self.members[index];
         if may_be_swapped(name, size) {
-            let marked = self.head(index, HEAD).is_some_and(|head| head.get(8..10) == Some(&[0xAA, 0xBB]));
+            let marked = self.head(index, HEAD).is_some_and(|head| is_swapped(&head));
             if let Some(game) = if marked { self.packed(index).and_then(|packed| packed.in_place()) } else { None } {
-                return Sums { crc, bare: Some(game.crc), inner: Inner::read(&game.data) };
+                return Sums { crc, bare: Some(game.crc), inner: Inner::mega_drive(&game.data) };
             }
         }
         let Member { size, ref name, .. } = self.members[index];
-        let length = if may_be_mega_drive(name) { HEAD } else { header_length(name, size) };
+        let length = head_length(name, size);
         let head = if length > 0 { self.head(index, length).unwrap_or_default() } else { Vec::new() };
         let member = &self.members[index];
         Sums::of(&member.name, member.crc, member.size, &head)
@@ -352,9 +406,10 @@ pub fn sums_of(path: &Path) -> io::Result<Sums> {
         let mut data = Vec::new();
         file.take(MOST).read_to_end(&mut data)?;
         let game = in_place(&data);
-        let inner = Inner::read(game.as_deref().unwrap_or(&data));
+        let inner = Inner::mega_drive(game.as_deref().unwrap_or(&data));
         return Ok(Sums { crc: crc_of(&data), bare: game.map(|game| crc_of(&game)), inner });
     }
+    let length = head_length(&path.to_string_lossy(), file.metadata()?.len());
     let (mut crc, mut size, mut head) = (Crc::new(), 0, Vec::new());
     let mut chunk = vec![0; 256 << 10];
     loop {
@@ -362,8 +417,8 @@ pub fn sums_of(path: &Path) -> io::Result<Sums> {
         if n == 0 {
             return Ok(Sums::of(&path.to_string_lossy(), crc.value(), size, &head));
         }
-        if head.len() < HEAD {
-            head.extend_from_slice(&chunk[..n.min(HEAD - head.len())]);
+        if head.len() < length {
+            head.extend_from_slice(&chunk[..n.min(length - head.len())]);
         }
         crc.add(&chunk[..n]);
         size += n as u64;
@@ -536,6 +591,9 @@ mod tests {
         assert!(may_be_swapped("a.SMD", file.len() as u64) && !may_be_swapped("a.md", game.len() as u64));
         assert!(!may_be_swapped("a.sfc", file.len() as u64) && !may_be_swapped("a.bin", 512));
         assert!(in_place(&file).unwrap() == game && in_place(&game).is_none());
+        file[10] = 4;
+        assert!(in_place(&file).is_none(), "from a copier of Super Nintendo games");
+        file[10] = 6;
 
         let folder = std::env::temp_dir().join(format!("mistry-swapped-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
@@ -568,6 +626,49 @@ mod tests {
         game[0x100] = b'-';
         assert_eq!(Sums::of("a.bin", 1, 1024, &game).inner, None);
         assert_eq!(Sums::of("a.bin", 1, 16, &game[..16]).inner, None);
+    }
+
+    #[test]
+    fn reads_the_title_of_a_super_nintendo_game() {
+        // It does not pack well.
+        let mut random = 1u32;
+        let mut next = || {
+            random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+            (random >> 24) as u8
+        };
+        let mut game: Vec<u8> = (0..128 << 10).map(|_| next()).collect();
+        let mut put = |at: usize, title: &[u8; 21], mode: u8, sum: u16| {
+            game[at..at + 21].copy_from_slice(title);
+            game[at + 21] = mode;
+            game[at + 28..at + 30].copy_from_slice(&(!sum).to_le_bytes());
+            game[at + 30..at + 32].copy_from_slice(&sum.to_le_bytes());
+        };
+        put(0x7FC0, b"SUPER MARIOWORLD     ", 0x20, 0xA0DA);
+        put(0xFFC0, b"\xCB\xBC \"X\"               ", 0x21, 0x1234);
+        let title = |name: &str, game: &[u8]| Sums::of(name, 1, game.len() as u64, game).inner.map(|i| i.title);
+        assert_eq!(title("a.sfc", &game).unwrap(), "SUPER MARIOWORLD");
+        assert_eq!(title("a.smc", &[&[0; HEAD][..], &game].concat()).unwrap(), "SUPER MARIOWORLD");
+        assert_eq!(title("a.bin", &game).unwrap(), "SUPER MARIOWORLD");
+        assert_eq!(title("a.sms", &game), None);
+        // Its sum is wrong, and the other one is right.
+        game[0x7FDC] ^= 1;
+        assert_eq!(title("a.sfc", &game).unwrap(), "ﾋｼ X");
+        game[0xFFC0] = 3;
+        assert_eq!(title("a.sfc", &game).unwrap(), "SUPER MARIOWORLD");
+        game[0x7FD5] = 0;
+        assert_eq!(title("a.sfc", &game), None);
+        assert_eq!(title("a.sfc", &game[..1024]), None);
+
+        let file = std::env::temp_dir().join(format!("mistry-title-{}.sfc", std::process::id()));
+        game[0x7FD5] = 0x20;
+        fs::write(&file, &game).unwrap();
+        let sums = sums_of(&file).unwrap();
+        assert_eq!(sums.inner.as_ref().unwrap().title, "SUPER MARIOWORLD");
+        let packed = file.with_extension("zip");
+        assert!(Command::new("zip").arg("-qj").args([&packed, &file]).status().unwrap().success());
+        assert_eq!(Zip::open(&packed).unwrap().sums(0), sums);
+        fs::remove_file(&packed).unwrap();
+        fs::remove_file(&file).unwrap();
     }
 
     /// With the zips that others make, in every way of packing.

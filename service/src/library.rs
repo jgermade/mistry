@@ -60,7 +60,7 @@ const fn renamed(system: System) -> System {
 /// Entry numbers come from the CONF_STR of each core: the digit after F or S, or 0.
 pub static SYSTEMS: &[System] = &[
     system_of("NES", "NES", "_Console/NES", 0x7A2A2A, &[rom(0, &["nes", "fds"])]),
-    system_of("SNES", "SNES", "_Console/SNES", 0x4A3F7F, &[rom(1, &["sfc", "smc"])]),
+    system_of("SNES", "SNES", "_Console/SNES", 0x4A3F7F, &[rom(1, &["sfc", "smc", "bin"])]),
     system_of("N64", "Nintendo 64", "_Console/N64", 0x23604A, &[rom(1, &["n64", "z64", "v64"])]),
     system_of("GAMEBOY", "Game Boy", "_Console/Gameboy", 0x56662E, &[rom(1, &["gb", "gbc"])]),
     renamed(system_of("GBC", "Game Boy Color", "_Console/Gameboy", 0x5D3B80, &[rom(1, &["gbc", "gb"])])),
@@ -369,14 +369,15 @@ struct ZipIndex {
     changed: bool,
 }
 
-/// The first line of an index. In older ones the Mega Drive games are without what they say of themselves.
-const INDEX: &str = "# 3";
+/// The first line of an index. In older ones the games are without what they say of themselves.
+const INDEX: &str = "# 5";
 
 impl ZipIndex {
     fn open(root: &Path, system: &System) -> ZipIndex {
         let file = root.join("mistry/index").join(system.id);
         let mut text = fs::read_to_string(&file).unwrap_or_default();
-        if system.entry("a.smd").is_some() && !text.starts_with(INDEX) {
+        // Mega Drive and Super Nintendo.
+        if ["a.smd", "a.sfc"].iter().any(|name| system.entry(name).is_some()) && !text.starts_with(INDEX) {
             text.clear();
         }
         let known = text

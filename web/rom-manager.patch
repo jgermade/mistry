@@ -998,10 +998,10 @@ index 0000000..8f6c83f
 +}
 diff --git a/src/lib/MisterCovers.test.ts b/src/lib/MisterCovers.test.ts
 new file mode 100644
-index 0000000..dfb8f97
+index 0000000..bcbd591
 --- /dev/null
 +++ b/src/lib/MisterCovers.test.ts
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,115 @@
 +import { describe, expect, it } from 'vitest';
 +import type { MisterGame } from '../helpers/mister-library';
 +import { groupDatGames } from '../helpers/rom-grouping';
@@ -1084,9 +1084,22 @@ index 0000000..dfb8f97
 +    const find = gameFinder(groupDatGames([dat('Greendog - The Beached Surfer Dude! (USA)', 'A1'), dat('Tetris (USA)', 'A2'), dat('Tetris Plus (USA)', 'A3')]));
 +    const game = (title: string, crc: string): MisterGame => ({ title, crc, group: '', path: title, cover: null, facts: ['', '', '', ''] });
 +    const same = namesakes([game('Greendog (U)', 'A1'), game('Greendog (U) [b1]', 'FF'), game('Blocks', 'A2'), game('Blocks (J)', 'A3')], find);
-+    expect(same('Greendog (U) [b1]')?.group.title).toBe('Greendog - The Beached Surfer Dude!');
-+    expect(same('Blocks [h1]')).toBeUndefined();
-+    expect(same('Another')).toBeUndefined();
++    expect(same(game('Greendog (U) [b1]', 'FF'))?.group.title).toBe('Greendog - The Beached Surfer Dude!');
++    expect(same(game('Blocks [h1]', 'FF'))).toBeUndefined();
++    expect(same(game('Another', 'FF'))).toBeUndefined();
++  });
++
++  it('are also known by the title inside', () => {
++    const find = gameFinder(groupDatGames([dat('Super Mario World (USA)', 'A1'), dat('Super Mario World - Super Mario Bros. 4 (Japan)', 'A2'), dat('Soul & Sword (Japan)', 'A3'), dat('Super Famista (Japan)', 'A4'), dat('King Arthur & The Knights of Justice (USA)', 'A5')]));
++    const game = (title: string, crc: string, inner: string): MisterGame => ({ title, crc, group: '', path: title, cover: null, facts: ['', '', '', ''], inner: ['', inner] });
++    const games = [game('a', 'A1', 'SUPER MARIOWORLD'), game('b', 'A2', 'SUPER MARIOWORLD'), game('c', 'A3', 'SS'), game('d', 'A4', 'SS')];
++    const hack = game('SMW Pants World', 'FF', 'SUPER MARIOWORLD');
++    expect(namesakes(games, find, [['Super Mario World', 'Super Mario World - Super Mario Bros. 4']])(hack)).toMatchObject({ coded: true, group: { title: 'Super Mario World' } });
++    expect(namesakes(games, find)(hack)).toBeUndefined();
++    expect(namesakes(games, find)(game('x', 'FF', 'SS'))).toBeUndefined();
++    // By the catalogue, though the title inside has no room for more.
++    expect(find(game('SNK-KING', 'FF', 'King Arthur And The K'))?.group.title).toBe('King Arthur & The Knights of Justice');
++    expect(find(game('Super Famista PAL-to-NTSC Patched (Europe) v2', 'FF', 'x'))?.group.title).toBe('Super Famista');
 +  });
 +});
 +
@@ -1106,10 +1119,10 @@ index 0000000..dfb8f97
 +});
 diff --git a/src/lib/MisterCovers.ts b/src/lib/MisterCovers.ts
 new file mode 100644
-index 0000000..bd1ddac
+index 0000000..2ffe880
 --- /dev/null
 +++ b/src/lib/MisterCovers.ts
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,311 @@
 +import { coverFileNameOf, coverKeyOf, coversOf, pickCover, storableCoversOf, type PublishedCover } from '../helpers/rom-covers';
 +import { normalizeRomanNumerals, parseGameName, type DatGame, type GameGroup, type GameVariant } from '../helpers/rom-grouping';
 +import { regionsOf, type Region } from '../helpers/rom-regions';
@@ -1121,9 +1134,9 @@ index 0000000..bd1ddac
 +
 +const DOWNLOADS = 4;
 +
-+/** Titles as people write them: no accents, articles, punctuation or tags. */
++/** Titles as people write them: no accents, articles, punctuation or tags, nor what was done to them. */
 +function looseTitle(name: string): string {
-+  const title = name.replace(/[([].*$/, '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
++  const title = name.replace(/[([].*$| PAL-to-\S*NTSC.*$/, '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 +  return title.replace(/&/g, ' and ').replace(/\b(the|a|an)\b/g, ' ').replace(/[^\p{L}\p{N}]+/gu, '');
 +}
 +
@@ -1183,13 +1196,13 @@ index 0000000..bd1ddac
 +
 +/** The games sold with another name in some countries, which their checksums and codes do not always tell. */
 +export async function namesFor(system: string): Promise<readonly (readonly string[])[]> {
-+  if (system !== 'MegaDrive') return [];
++  if (!['MegaDrive', 'SNES'].includes(system)) return [];
 +  const response = await fetch(`${import.meta.env.BASE_URL}datasets/${system}/names.json`).catch(() => undefined);
 +  return response?.ok ? ((await response.json()) as string[][]) : [];
 +}
 +
 +/** Music put in a ROM with a tool, which is named after the game it is from. */
-+export const isMusic = (game: Pick<MisterGame, 'inner'>) => /^VGM PLAYER/i.test(game.inner?.[1] ?? '');
++const isMusic = (game: Pick<MisterGame, 'inner'>) => /^VGM PLAYER/i.test(game.inner?.[1] ?? '');
 +
 +/**
 + * Finds what a file is: by its checksum when it has one the catalogue knows, else by its name, else by the code inside.
@@ -1233,26 +1246,53 @@ index 0000000..bd1ddac
 +    const [best] = groups.map((group) => ({ group, length: alike(group) })).sort((a, b) => b.length - a.length);
 +    return best.length > 2 ? { group: best.group, coded: true } : undefined;
 +  };
++  const groups = catalogue.flatMap((group) => group.title.split(/ [~/_] /).map((name) => ({ name: tightTitle(name), group })));
++  const byStated = new Map<string, Match | undefined>();
++  // The title inside a Super Nintendo game, which has 21 letters at most.
++  const byInner = ({ inner }: Pick<MisterGame, 'inner'>): Match | undefined => {
++    if (!inner || codeKey(inner[0])) return undefined;
++    if (byStated.has(inner[1])) return byStated.get(inner[1]);
++    const said = tightTitle(inner[1]);
++    const whole = byTight.get(said)?.group;
++    const cut = !whole && inner[1].length >= 19 ? new Set(groups.filter((one) => one.name.startsWith(said)).map((one) => one.group)) : [];
++    const [group] = whole ? [whole] : [...cut].slice(0, new Set(cut).size === 1 ? 1 : 0);
++    const match = group && { group, coded: true };
++    byStated.set(inner[1], match);
++    return match;
++  };
 +  return (game: Pick<MisterGame, 'title' | 'crc' | 'bare' | 'inner'>): Match | undefined => {
 +    const known = (game.crc ? byCRC.get(game.crc) : undefined) ?? (game.bare ? byCRC.get(game.bare) : undefined);
 +    if (known || isMusic(game)) return known;
 +    const title = looseTitle(game.title);
-+    return byTitle.get(title) ?? byTight.get(tightTitle(game.title)) ?? byCode(game) ?? byStart.get(title);
++    return byTitle.get(title) ?? byTight.get(tightTitle(game.title)) ?? byCode(game) ?? byInner(game) ?? byStart.get(title);
 +  };
 +}
 +
 +/**
 + * For the games nothing else tells, as bad dumps: "Greendog (U) [b1]" is the same as "Greendog (U)", which its
-+ * checksum tells. By title, unless files with it are of several games.
++ * checksum tells. By title, or by the one inside, unless files with it are of several games. `names` are the ones of
++ * a game in several countries.
 + */
-+export function namesakes(games: readonly MisterGame[], find: (game: MisterGame) => Match | undefined): (title: string) => Match | undefined {
-+  const known = new Map<string, Match | undefined>();
++export function namesakes(games: readonly MisterGame[], find: (game: MisterGame) => Match | undefined, names: readonly (readonly string[])[] = []) {
++  const first = new Map(names.flatMap((all) => all.map((name) => [name, all[0]] as const)));
++  const idOf = (group: GameGroup) => first.get(group.title) ?? group.title;
++  const outer = new Map<string, Match | undefined>();
++  const inner = new Map<string, Match | undefined>();
++  const add = (known: Map<string, Match | undefined>, title: string, match: Match) => {
++    if (!title) return;
++    const other = known.get(title);
++    if (!known.has(title)) known.set(title, match);
++    else if (other && idOf(other.group) !== idOf(match.group)) known.set(title, undefined);
++  };
++  // A code says more than this title.
++  const stated = (game: MisterGame) => (game.inner && !codeKey(game.inner[0]) ? tightTitle(game.inner[1]) : '');
 +  for (const game of games) {
 +    const match = find(game);
-+    const title = looseTitle(game.title);
-+    if (match?.file && title) known.set(title, known.has(title) && known.get(title)?.group !== match.group ? undefined : { group: match.group, titled: true });
++    if (!match?.file) continue;
++    add(outer, looseTitle(game.title), { group: match.group, titled: true });
++    add(inner, stated(game), { group: match.group, coded: true });
 +  }
-+  return (title) => known.get(looseTitle(title));
++  return (game: MisterGame): Match | undefined => (isMusic(game) ? undefined : (outer.get(looseTitle(game.title)) ?? inner.get(stated(game))));
 +}
 +
 +/** The regions a name states, also in the short form of the old collections. */
@@ -1347,7 +1387,9 @@ index 0000000..bd1ddac
 +  onProgress: (done: number, total: number) => void,
 +): Promise<{ found: number; total: number }> {
 +  const [games, catalogues, codes] = await Promise.all([node.misterGames(system), cataloguesFor(system), codesFor(system)]);
-+  const find = gameFinder(catalogues.flatMap((one) => one.catalogue), codes);
++  const found = gameFinder(catalogues.flatMap((one) => one.catalogue), codes);
++  const namesake = namesakes(games, found, await namesFor(system));
++  const find = (game: MisterGame) => found(game) ?? namesake(game);
 +  const fallbacks = await Promise.all(catalogues.map((one) => GameCatalogService.coversOf(one.system)));
 +  const boxes = await boxesOf(catalogues.flatMap((one) => one.catalogue));
 +  const factsBySystem = await Promise.all(catalogues.map((one) => factsOf(one.catalogue)));
@@ -1394,7 +1436,7 @@ index 0000000..bd1ddac
 +}
 diff --git a/src/lib/MisterPlans.ts b/src/lib/MisterPlans.ts
 new file mode 100644
-index 0000000..4ef4510
+index 0000000..0c6ce00
 --- /dev/null
 +++ b/src/lib/MisterPlans.ts
 @@ -0,0 +1,70 @@
@@ -1402,7 +1444,7 @@ index 0000000..4ef4510
 +import type { MisterGame } from '../helpers/mister-library';
 +import type { Region } from '../helpers/rom-regions';
 +import type { Arranging } from './MisterAdapter';
-+import { cataloguesFor, codesFor, gameFinder, isMusic, namesakes, namesFor, type Match } from './MisterCovers';
++import { cataloguesFor, codesFor, gameFinder, namesakes, namesFor, type Match } from './MisterCovers';
 +import type { StorageNode } from './StorageService';
 +
 +/** Works out the order for a system of a MiSTer. Files by themselves are read once to know what they are. */
@@ -1418,11 +1460,11 @@ index 0000000..4ef4510
 +  }
 +  if (unread.length > 0) games = await node.misterGames(system);
 +  const find = gameFinder((await catalogues).flatMap((one) => one.catalogue), await codes);
-+  const namesake = namesakes(games, find);
++  const namesake = namesakes(games, find, await names);
 +  const sure = (match: Match | undefined) => (match?.file || match?.titled || match?.coded ? match : undefined);
 +  const first = new Map((await names).flatMap((all) => all.map((name) => [name, all[0]] as const)));
 +  const know = (game: MisterGame): Known | undefined => {
-+    const match = sure(find(game)) ?? (isMusic(game) ? undefined : namesake(game.title));
++    const match = sure(find(game)) ?? namesake(game);
 +    if (!match) return undefined;
 +    const releases = match.group.variants.flatMap((variant) => variant.files.map((file) => file.fileName ?? file.name));
 +    return {
@@ -5282,6 +5324,117 @@ index 0000000..dbf2073
 +["YuYu Hakusho - Sunset Fighters", "Yu Yu Hakusho - Makyou Toitsusen"],
 +["Zombies Ate My Neighbors", "Zombies"],
 +["Zool - Ninja of the 'Nth' Dimension", "Zool"]
++]
+diff --git a/static/datasets/SNES/names.json b/static/datasets/SNES/names.json
+new file mode 100644
+index 0000000..0bb1aa4
+--- /dev/null
++++ b/static/datasets/SNES/names.json
+@@ -0,0 +1,105 @@
++[
++["Actraiser", "ActRaiser"],
++["ActRaiser 2", "ActRaiser 2 - Chinmoku e no Seisen", "Actraiser 2"],
++["Another World", "Out of This World", "Outer World"],
++["Art of Fighting", "Ryuuko no Ken"],
++["Blackthorne", "Blackhawk", "Blackthorne - Fukushuu no Kuroki Toge"],
++["Brawl Brothers", "Rushing Beat Ran - Fukusei Toshi"],
++["Breath of Fire", "Breath of Fire - Ryuu no Senshi"],
++["Breath of Fire II", "Breath of Fire II - Shimei no Ko"],
++["Castlevania - Dracula X", "Castlevania - Vampire's Kiss", "Akumajou Dracula XX"],
++["Contra III - The Alien Wars", "Contra IV - The Alien Wars", "Super Probotector - Alien Rebels", "Contra Spirits"],
++["Demon's Crest", "Demon's Blazon - Makaimura Monshou Hen"],
++["Donkey Kong Country", "Super Donkey Kong"],
++["Donkey Kong Country 2 - Diddy's Kong Quest", "Super Donkey Kong 2 - Dixie & Diddy"],
++["Donkey Kong Country 3 - Dixie Kong's Double Trouble!", "Super Donkey Kong 3 - Nazo no Kremis-tou"],
++["E.V.O. - Search for Eden", "46 Okunen Monogatari - Harukanaru Eden e"],
++["EarthBound", "Mother 2 - Gyiyg no Gyakushuu"],
++["Fatal Fury", "Garou Densetsu - Shukumei no Tatakai"],
++["Fatal Fury 2", "Garou Densetsu 2 - Aratanaru Tatakai"],
++["Fatal Fury Special", "Garou Densetsu Special"],
++["Final Fantasy - Mystic Quest", "Mystic Quest Legend", "Final Fantasy USA - Mystic Quest"],
++["Final Fantasy II", "Final Fantasy IV"],
++["Final Fantasy III", "Final Fantasy VI"],
++["Final Fight 3", "Final Fight Tough"],
++["Flashback - The Quest for Identity", "Flashback"],
++["Great Circus Mystery Starring Mickey & Minnie, The", "Mickey to Minnie - Magical Adventure 2"],
++["Harvest Moon", "Bokujou Monogatari"],
++["Illusion of Gaia", "Illusion of Time", "Gaia Gensouki"],
++["Joe & Mac", "Joe & Mac - Caveman Ninja", "Joe & Mac - Tatakae Genshijin"],
++["Joe & Mac 2 - Lost in the Tropics", "Joe & Mac 3 - Lost in the Tropics", "Tatakae Genshijin 3 - Shuyaku wa Yappari Joe & Mac"],
++["Kirby Super Star", "Kirby's Fun Pak", "Hoshi no Kirby Super Deluxe"],
++["Kirby's Avalanche", "Kirby's Ghost Trap"],
++["Kirby's Dream Course", "Kirby Bowl"],
++["Kirby's Dream Land 3", "Hoshi no Kirby 3"],
++["Legend of the Mystical Ninja, The", "Ganbare Goemon - Yuki Hime Kyuushutsu Emaki"],
++["Legend of Zelda, The - A Link to the Past", "Zelda no Densetsu - Kamigami no Triforce"],
++["Lufia & the Fortress of Doom", "Estpolis Denki"],
++["Lufia II - Rise of the Sinistrals", "Lufia", "Estpolis Denki II"],
++["Magical Quest Starring Mickey Mouse, The", "Mickey no Magical Adventure"],
++["Mega Man 7", "Rockman 7 - Shukumei no Taiketsu!"],
++["Mega Man Soccer", "Rockman's Soccer"],
++["Mega Man X", "Rockman X"],
++["Mega Man X2", "Rockman X2"],
++["Mega Man X3", "Rockman X3"],
++["Parodius", "Parodius Da! - Shinwa kara Owarai e"],
++["Peace Keepers, The", "Rushing Beat Shura"],
++["Pocky & Rocky", "Kiki Kaikai - Nazo no Kuro Manteau"],
++["Pocky & Rocky 2", "Kiki Kaikai - Tsukiyo Soushi"],
++["Pop'n TwinBee - Rainbow Bell Adventures", "TwinBee - Rainbow Bell Adventure"],
++["Rival Turf!", "Rushing Beat"],
++["Robotrek", "Slap Stick"],
++["Samurai Shodown", "Samurai Spirits"],
++["Saturday Night Slam Masters", "Muscle Bomber - The Body Explosion"],
++["Secret of Mana", "Seiken Densetsu 2"],
++["Shien's Revenge", "Shien - The Blade Chaser"],
++["SimAnt - The Electronic Ant Colony", "SimAnt"],
++["Simpsons, The - Bart's Nightmare", "Simpsons, The - Bart no Fushigi na Yume no Daibouken"],
++["Smart Ball", "Jerry Boy"],
++["Smash Tennis", "Super Family Tennis"],
++["SOS", "Septentrion"],
++["Soul Blazer", "Soul Blader"],
++["Space Invaders - The Original Game", "Space Invaders"],
++["Space Megaforce", "Super Aleste"],
++["Speedy Gonzales - Los Gatos Bandidos", "Speedy Gonzales in Los Gatos Bandidos"],
++["Spider-Man and the X-Men in Arcade's Revenge", "Spider-Man - X-Men - Arcade's Revenge"],
++["Star Fox", "Starwing"],
++["Starwing - Competition", "Super Star Fox Weekend"],
++["Street Fighter Alpha 2", "Street Fighter Zero 2"],
++["Stunt Race FX", "Wild Trax"],
++["Super Adventure Island", "Takahashi Meijin no Daibouken-jima"],
++["Super Adventure Island II", "Takahashi Meijin no Daibouken-jima II"],
++["Super Air Diver", "Lock On"],
++["Super Baseball Simulator 1.000", "Super Ultra Baseball"],
++["Super Bases Loaded", "Super Professional Baseball"],
++["Super Battletank", "Garry Kitchen's Super Battletank - War in the Gulf"],
++["Super Bonk", "Super B.C. Kid", "Super Genjin"],
++["Super Buster Bros.", "Super Pang"],
++["Super Casino - Caesars Palace", "Super Caesars Palace"],
++["Super Castlevania IV", "Akumajou Dracula"],
++["Super Drift Out", "Super Drift Out - World Rally Championships"],
++["Super Fire Pro Wrestling III - Final Bout", "Super Fire Pro Wrestling 3"],
++["Super Ghouls 'N Ghosts", "Chou Makaimura"],
++["Super James Pond", "Super James Pond II"],
++["Super Mario All-Stars", "Super Mario Collection"],
++["Super Mario RPG - Legend of the Seven Stars", "Super Mario RPG"],
++["Super Mario World", "Super Mario World - Super Mario Bros. 4"],
++["Super Mario World 2 - Yoshi's Island", "Super Mario - Yoshi Island"],
++["Super Ninja Boy", "Super Chinese World"],
++["Super Off Road - The Baja", "Super 4WD - The Baja"],
++["Super Putty", "Putty Moon"],
++["Super Puyo Puyo Tsuu", "Super Puyo Puyo 2"],
++["Super Shanghai - Dragon's Eye", "Shanghai II - Dragon's Eye"],
++["Super Smash T.V.", "Smash T.V."],
++["Super Soccer", "Super Formation Soccer"],
++["Super Star Wars - Return of the Jedi", "Super Star Wars - Jedi no Fukushuu"],
++["Super Star Wars - The Empire Strikes Back", "Super Star Wars - Teikoku no Gyakushuu"],
++["Super Street Fighter II", "Super Street Fighter II - The New Challengers"],
++["Super Strike Gunner", "Strike Gunner S.T.G"],
++["Super Tennis", "Super Tennis - World Circuit"],
++["Super Troll Islands", "Super Troll Islands - Shiawase o Ageru"],
++["Teenage Mutant Ninja Turtles - Tournament Fighters", "Teenage Mutant Hero Turtles - Tournament Fighters", "Teenage Mutant Ninja Turtles - Mutant Warriors"],
++["Teenage Mutant Ninja Turtles IV - Turtles in Time", "Teenage Mutant Hero Turtles IV - Turtles in Time", "Teenage Mutant Ninja Turtles - Turtles in Time"],
++["U.N. Squadron", "Area 88"],
++["Zombies Ate My Neighbors", "Zombies"]
 +]
 diff --git a/static/datasets/TGFX16/dataset.json b/static/datasets/TGFX16/dataset.json
 index a01e2fb..e4f9d26 100644
