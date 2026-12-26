@@ -248,10 +248,10 @@ index 0000000..62e563c
 +}
 diff --git a/src/helpers/mister-plan.test.ts b/src/helpers/mister-plan.test.ts
 new file mode 100644
-index 0000000..ff81308
+index 0000000..b9b7889
 --- /dev/null
 +++ b/src/helpers/mister-plan.test.ts
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,118 @@
 +import { describe, expect, it } from 'vitest';
 +import type { MisterGame } from './mister-library';
 +import { DEFAULT_LAYOUT, parseLayout, planOf, planText, zipsOf, zipsToMake, type Known, type Layout, type Plan } from './mister-plan';
@@ -290,6 +290,14 @@ index 0000000..ff81308
 +    expect(plan.originals[0].files).toEqual([{ from: 'Mario (USA).nes', to: 'Mario (USA).nes', sure: true, crc: 'X1' }]);
 +    expect(plan.repeated).toEqual([{ path: 'p.zip/m.nes', same: 'Mario (USA).nes' }, { path: 'q.zip/odd2.nes', same: 'odd.nes' }]);
 +    expect(plan.left).toEqual(['CD/Mario.cue', 'new.nes', 'odd.nes']);
++  });
++
++  it('takes the copy that can have the extension of the catalogue', () => {
++    const daimakaimura = () => ({ game: 'Daimakaimura', official: 'Daimakaimura (Japan).sgx' });
++    const plan = planOf([game('Daimakaimura (Japan).pce', 'H1', 'D1'), game('p.zip/ghouls.pce', 'D1')], daimakaimura);
++    expect(plan.originals[0].files).toEqual([{ from: 'p.zip/ghouls.pce', to: 'Daimakaimura (Japan).sgx', sure: true, crc: 'D1' }]);
++    const there = 'Originals.zip/Daimakaimura (Japan).pce';
++    expect(planOf([game(there, 'H1', 'D1'), game('p.zip/ghouls.pce', 'D1')], daimakaimura).originals[0].files[0].from).toBe(there);
 +  });
 +
 +  it('never gives two files the same name', () => {
@@ -364,10 +372,10 @@ index 0000000..ff81308
 +});
 diff --git a/src/helpers/mister-plan.ts b/src/helpers/mister-plan.ts
 new file mode 100644
-index 0000000..069a7e8
+index 0000000..8ac00f7
 --- /dev/null
 +++ b/src/helpers/mister-plan.ts
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,238 @@
 +/**
 + * How the games of a system would be put in order: one zip per game with all its versions, the
 + * ones of its time in a folder and the ones made later in another. It only says so: nothing here
@@ -433,9 +441,17 @@ index 0000000..069a7e8
 +/** Discs jump around in their files, which cannot be done inside a zip. */
 +export const isDisc = (path: string) => /\.(?:cue|chd)$/i.test(path);
 +
-+/** The one to keep of several copies: in its place already, named as in the catalogue, not inside another zip. */
++/**
++ * The one to keep of several copies: in its place already, named as in the catalogue, not inside another zip.
++ * One with a header keeps its extension, so it goes last when that is not the catalogue's: it may choose another mode of
++ * the core, as with SuperGrafx.
++ */
 +function betterFirst(official: string | undefined) {
-+  const rank = (game: MisterGame) => (isInOrder(game.path) ? 0 : 4) + (official && stemOf(baseOf(game.path)) === stemOf(official) ? 0 : 2) + (/\.zip\//i.test(game.path) ? 1 : 0);
++  const rank = (game: MisterGame) => {
++    const name = baseOf(game.path);
++    const stuck = official && game.bare && extensionOf(name).toLowerCase() !== extensionOf(official).toLowerCase();
++    return (isInOrder(game.path) ? 0 : 8) + (stuck ? 4 : 0) + (official && stemOf(name) === stemOf(official) ? 0 : 2) + (/\.zip\//i.test(game.path) ? 1 : 0);
++  };
 +  return (a: MisterGame, b: MisterGame) => rank(a) - rank(b);
 +}
 +
@@ -990,10 +1006,10 @@ index 0000000..fb05382
 +});
 diff --git a/src/lib/MisterCovers.ts b/src/lib/MisterCovers.ts
 new file mode 100644
-index 0000000..b84dcb4
+index 0000000..9274812
 --- /dev/null
 +++ b/src/lib/MisterCovers.ts
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,185 @@
 +import { coverFileNameOf, coverKeyOf, coversOf, pickCover, storableCoversOf } from '../helpers/rom-covers';
 +import { normalizeRomanNumerals, parseGameName, type DatGame, type GameGroup, type GameVariant } from '../helpers/rom-grouping';
 +import { regionsOf, type Region } from '../helpers/rom-regions';
@@ -1108,16 +1124,20 @@ index 0000000..b84dcb4
 + * What cannot be had is left out.
 + */
 +async function factsOf(catalogue: readonly GameGroup[]): Promise<Map<string, string>[]> {
-+  const cover = catalogue.flatMap((group) => group.variants).flatMap((one) => one.files).find((file) => file.cover)?.cover;
-+  const name = cover && /\/libretro-thumbnails\/([^/]+)\//.exec(cover)?.[1];
-+  if (!name) return [];
-+  const file = encodeURIComponent(decodeURIComponent(name).replace(/_/g, ' '));
++  const files = catalogue.flatMap((group) => group.variants).flatMap((one) => one.files);
++  // A folder may hold two systems: PC Engine and SuperGrafx.
++  const names = new Set(files.flatMap((file) => /\/libretro-thumbnails\/([^/]+)\//.exec(file.cover ?? '')?.[1] ?? []));
 +  return Promise.all(
-+    FACTS.map((fact) =>
-+      fetch(`${DATABASE}/${fact}/${file}.dat`)
-+        .then(async (response) => parseFacts(response.ok ? await response.text() : ''))
-+        .catch(() => new Map<string, string>()),
-+    ),
++    FACTS.map(async (fact) => {
++      const found = await Promise.all(
++        [...names].map((name) =>
++          fetch(`${DATABASE}/${fact}/${encodeURIComponent(decodeURIComponent(name).replace(/_/g, ' '))}.dat`)
++            .then(async (response) => parseFacts(response.ok ? await response.text() : ''))
++            .catch(() => new Map<string, string>()),
++        ),
++      );
++      return new Map(found.flatMap((facts) => [...facts]));
++    }),
 +  );
 +}
 +
@@ -3574,3 +3594,122 @@ index 762a002..b369071 100644
    <div class="system-description-box">
      <h4>{{ t('system.about') }}</h4>
      <p class="system-description">{{ info.description }}</p>
+diff --git a/static/datasets/TGFX16/dataset.json b/static/datasets/TGFX16/dataset.json
+index a01e2fb..e4f9d26 100644
+--- a/static/datasets/TGFX16/dataset.json
++++ b/static/datasets/TGFX16/dataset.json
+@@ -1,15 +1,26 @@
+ {
+   "meta": {
+     "source": "source.dat",
+-    "totalGames": 447,
+-    "totalFiles": 447,
+-    "totalCovers": 441,
++    "totalGames": 452,
++    "totalFiles": 452,
++    "totalCovers": 446,
+     "totalGameCovers": 0,
+     "totalGameCoverUrls": 0,
+     "generated": "2026-07-31T18:55:29.114Z"
+   },
+   "covers": {},
+   "list": [
++    {
++      "name": "1941 - Counter Attack (Japan)",
++      "fileName": "1941 - Counter Attack (Japan).sgx",
++      "size": 1048576,
++      "crc": "8C4588E2",
++      "md5": "30686DBA4795521174658DE2492E0046",
++      "sha1": "66873B0E0CC699AA75DAF06A3F74C0508037E605",
++      "region": "Japan",
++      "videoStandard": "NTSC",
++      "cover": "https://raw.githubusercontent.com/libretro-thumbnails/NEC_-_PC_Engine_SuperGrafx/HEAD/Named_Boxarts/1941%20-%20Counter%20Attack%20(Japan).png"
++    },
+     {
+       "name": "1943 Kai (Japan)",
+       "description": "1943 Kai (Japan)",
+@@ -117,6 +128,17 @@
+       "videoStandard": "PAL, NTSC",
+       "cover": "https://raw.githubusercontent.com/libretro-thumbnails/NEC_-_PC_Engine_-_TurboGrafx_16/HEAD/Named_Boxarts/Air%20Zonk%20(USA%2C%20Europe)%20(Wii%20U%20Virtual%20Console).png"
+     },
++    {
++      "name": "Aldynes - The Misson Code for Rage Crisis (Japan) (En)",
++      "fileName": "Aldynes - The Misson Code for Rage Crisis (Japan) (En).sgx",
++      "size": 1048576,
++      "crc": "4C2126B0",
++      "md5": "8CE21667658EF9C025AD007F65147C6D",
++      "sha1": "D876248EE1B80AD11633FD4BE8AA21A187B52193",
++      "region": "Japan",
++      "videoStandard": "NTSC",
++      "cover": "https://raw.githubusercontent.com/libretro-thumbnails/NEC_-_PC_Engine_SuperGrafx/HEAD/Named_Boxarts/Aldynes%20-%20The%20Misson%20Code%20for%20Rage%20Crisis%20(Japan)%20(En).png"
++    },
+     {
+       "name": "Alien Crush (Japan)",
+       "description": "Alien Crush (Japan)",
+@@ -308,6 +330,17 @@
+       "videoStandard": "NTSC",
+       "cover": "https://raw.githubusercontent.com/libretro-thumbnails/NEC_-_PC_Engine_-_TurboGrafx_16/HEAD/Named_Boxarts/Batman%20(Japan).png"
+     },
++    {
++      "name": "Battle Ace (Japan) (En)",
++      "fileName": "Battle Ace (Japan) (En).sgx",
++      "size": 524288,
++      "crc": "3B13AF61",
++      "md5": "FC0053C0C050353B87886B1B89349168",
++      "sha1": "EDC8F7D2233C92EBD309AC804527C461851A4B63",
++      "region": "Japan",
++      "videoStandard": "NTSC",
++      "cover": "https://raw.githubusercontent.com/libretro-thumbnails/NEC_-_PC_Engine_SuperGrafx/HEAD/Named_Boxarts/Battle%20Ace%20(Japan)%20(En).png"
++    },
+     {
+       "name": "Battle Chopper (Japan)",
+       "description": "Battle Chopper (Japan)",
+@@ -1009,6 +1042,17 @@
+       "videoStandard": "NTSC",
+       "cover": "https://raw.githubusercontent.com/libretro-thumbnails/NEC_-_PC_Engine_-_TurboGrafx_16/HEAD/Named_Boxarts/Daichi-kun%20Crisis%20-%20Do%20Natural%20(Japan).png"
+     },
++    {
++      "name": "Daimakaimura (Japan) (En)",
++      "fileName": "Daimakaimura (Japan) (En).sgx",
++      "size": 1048576,
++      "crc": "B486A8ED",
++      "md5": "6D9FF6F70608166C88FD2553D44CA17A",
++      "sha1": "CAB9E4A1A8B6DA07CC2C5CC35949928199A417EE",
++      "region": "Japan",
++      "videoStandard": "NTSC",
++      "cover": "https://raw.githubusercontent.com/libretro-thumbnails/NEC_-_PC_Engine_SuperGrafx/HEAD/Named_Boxarts/Daimakaimura%20(Japan)%20(En).png"
++    },
+     {
+       "name": "Daisenpuu (Japan)",
+       "description": "Daisenpuu (Japan)",
+@@ -2526,6 +2570,17 @@
+       "videoStandard": "NTSC",
+       "cover": "https://raw.githubusercontent.com/libretro-thumbnails/NEC_-_PC_Engine_-_TurboGrafx_16/HEAD/Named_Boxarts/Lode%20Runner%20-%20Lost%20Labyrinth%20(Japan).png"
+     },
++    {
++      "name": "Madou King Granzort (Japan) (En)",
++      "fileName": "Madou King Granzort (Japan) (En).sgx",
++      "size": 524288,
++      "crc": "1F041166",
++      "md5": "7E1E489C50FC6213196E6DBB704F6671",
++      "sha1": "5ED16565753C902E14DA9A0C5361EF01FA74463B",
++      "region": "Japan",
++      "videoStandard": "NTSC",
++      "cover": "https://raw.githubusercontent.com/libretro-thumbnails/NEC_-_PC_Engine_SuperGrafx/HEAD/Named_Boxarts/Madou%20King%20Granzort%20(Japan)%20(En).png"
++    },
+     {
+       "name": "Maerchen Maze (Japan)",
+       "description": "Maerchen Maze (Japan)",
+diff --git a/static/datasets/index.json b/static/datasets/index.json
+index 26e684d..41572e9 100644
+--- a/static/datasets/index.json
++++ b/static/datasets/index.json
+@@ -88,7 +88,7 @@
+       "system": "TGFX16",
+       "media": "cartridge",
+       "path": "TGFX16/dataset.json",
+-      "crc32": "BCF75A86"
++      "crc32": "FE2C6F61"
+     },
+     {
+       "system": "TGFX16-CD",
