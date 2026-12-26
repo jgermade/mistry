@@ -1579,10 +1579,45 @@ index 9bce088..d77d73c 100644
  modal:
    confirm: 'Confirmar'
 diff --git a/src/styles/index.css b/src/styles/index.css
-index c3e278e..f5c6785 100644
+index c3e278e..c04432d 100644
 --- a/src/styles/index.css
 +++ b/src/styles/index.css
-@@ -3342,6 +3342,11 @@ code {
+@@ -250,14 +250,18 @@ code {
+   vertical-align: initial;
+ }
+ 
++/* On a phone `vh` counts the height under the address bar too, and then the end of the page is out of
++   sight: `dvh` is what can be seen. */
+ #app {
+   min-height: 100vh;
++  min-height: 100dvh;
+ }
+ 
+ .rom-explorer {
+   display: flex;
+   flex-direction: column;
+   height: 100vh;
++  height: 100dvh;
+   background-color: var(--app-bg);
+ }
+ 
+@@ -501,6 +505,7 @@ code {
+   align-items: center;
+   justify-content: center;
+   height: calc(100vh - 12.5rem);
++  height: calc(100dvh - 12.5rem);
+   color: var(--text-faint);
+   font-size: 1rem;
+   gap: 1.5rem;
+@@ -1850,6 +1855,7 @@ code {
+   align-items: center;
+   justify-content: center;
+   height: 100vh;
++  height: 100dvh;
+   font-size: 1rem;
+   color: var(--text-faint);
+ }
+@@ -3342,6 +3348,11 @@ code {
      padding-right: 0;
    }
  
@@ -1594,7 +1629,7 @@ index c3e278e..f5c6785 100644
    .explorer-title {
      font-size: 1.1rem;
    }
-@@ -3393,3 +3398,693 @@ code {
+@@ -3393,3 +3404,693 @@ code {
      padding: 0.25rem 0.75rem;
    }
  }
