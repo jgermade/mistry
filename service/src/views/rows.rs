@@ -288,7 +288,7 @@ fn details(out: &mut Vec<Node>, v: &Rows, l: &Layout, w: i32, h: i32) {
                     x += step;
                 }
                 let marked = v.favourites.contains(game);
-                keys.extend([("A", "play"), ("X", if marked { "not favourite" } else { "favourite" })]);
+                keys.extend([("A", "play"), ("X", if marked { "not favourite" } else { "favourite" }), LISTS]);
                 keys.extend((v.versions > 1).then_some(VERSIONS));
                 keys.push(("L / R", "letter"));
             }
@@ -306,13 +306,7 @@ fn details(out: &mut Vec<Node>, v: &Rows, l: &Layout, w: i32, h: i32) {
         keys.push(("B", "back"));
     }
     keys.push(("MENU", if v.home { "classic menu" } else { "continue" }));
-    let mut x = l.margin;
-    for (button, text) in keys {
-        out.push(Node::text(x, bottom, m.small, YELLOW, button));
-        x += small.width(button) + small.width(" ") + 3;
-        out.push(Node::text(x, bottom, m.small, GREY, text));
-        x += small.width(text) + m.pad;
-    }
+    super::keys(out, l.margin, bottom, m.small, m.pad, &keys);
 }
 
 #[cfg(test)]

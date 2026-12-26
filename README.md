@@ -18,8 +18,11 @@ There is only a [test version](https://github.com/jgermade/mistry/releases/tag/v
 
 The menu button goes from Home to the classic menu, then to its settings, and then back to Home.
 
-Favourites (X in Home) are in the classic menu too, in `Favourites`, by system. They are launch files in `_Favourites`,
-on the SD card, and work with Mistry off as well. Mistry only changes and deletes the ones that it wrote.
+X in Home makes a game a favourite. Held for half a second, it opens the lists of the game, where you can make your own.
+A list goes away with its last game.
+
+Both are in the classic menu too, by system, in `Favourites` and `Lists`. They are launch files in `_Favourites` and
+`_Lists`, on the SD card, and work with Mistry off as well. Mistry only changes and deletes the ones that it wrote.
 
 Turning it on adds one line to `MiSTer.ini`, `main=mistry/MiSTer_mistry`; turning it off takes it away. The stock
 program is never replaced, and starts by itself if Mistry's files are missing. Only `MiSTer.ini` is changed: the

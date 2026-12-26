@@ -609,22 +609,37 @@ fn region(title: &str) -> &'static str {
     }
 }
 
+const OWN_LISTS: &str = "mistry/lists";
+
 /// A list of games that Mistry keeps, in a file of its own.
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum List {
     Recent,
     Favourites,
+    /// Made by the player. The name is the one of its file too, so it has no dots nor what a card does not take.
+    Own(String),
 }
 
 impl List {
-    fn file(self, root: &Path) -> PathBuf {
-        root.join(match self {
-            List::Recent => "mistry/recents",
-            List::Favourites => "mistry/favourites",
-        })
+    fn file(&self, root: &Path) -> PathBuf {
+        match self {
+            List::Recent => root.join("mistry/recents"),
+            List::Favourites => root.join("mistry/favourites"),
+            List::Own(name) => root.join(OWN_LISTS).join(name),
+        }
     }
 
-    pub fn read(self, root: &Path) -> Vec<Game> {
+    /// The lists that the player made, by name.
+    pub fn own(root: &Path) -> Vec<List> {
+        let files = fs::read_dir(root.join(OWN_LISTS)).into_iter().flatten().flatten();
+        let files = files.filter(|file| file.file_type().is_ok_and(|kind| kind.is_file()));
+        let names = files.filter_map(|file| file.file_name().into_string().ok());
+        let mut names: Vec<String> = names.filter(|name| !name.contains('.')).collect();
+        names.sort_by_cached_key(|name| name.to_lowercase());
+        names.into_iter().map(List::Own).collect()
+    }
+
+    pub fn read(&self, root: &Path) -> Vec<Game> {
         let text = fs::read_to_string(self.file(root)).unwrap_or_default();
         text.lines()
             .filter_map(|line| {
@@ -635,15 +650,38 @@ impl List {
     }
 
     /// Without the games that are no longer there.
-    pub fn read_present(self, root: &Path) -> Vec<Game> {
+    pub fn read_present(&self, root: &Path) -> Vec<Game> {
         let mut games = self.read(root);
         games.retain(|g| g.exists(root));
         games
     }
 
-    pub fn write(self, root: &Path, games: &[Game]) -> std::io::Result<()> {
+    /// A list of the player is there while it has games.
+    pub fn write(&self, root: &Path, games: &[Game]) -> std::io::Result<()> {
+        let file = self.file(root);
+        if let List::Own(_) = self {
+            if games.is_empty() {
+                fs::remove_file(file)?;
+                let _ = fs::remove_dir(root.join(OWN_LISTS)); // the last one
+                return Ok(());
+            }
+            fs::create_dir_all(root.join(OWN_LISTS))?;
+        }
         let text: String = games.iter().map(|g| format!("{}\t{}\t{}\n", g.system.id, g.title, g.path)).collect();
-        fs::write(self.file(root), text)
+        crate::install::replace(&file, text.as_bytes())
+    }
+
+    /// Adds the first of these versions of a game, or takes out the ones that are there.
+    pub fn toggle(&self, root: &Path, versions: &[Game]) -> std::io::Result<()> {
+        let _alone = crate::shortcuts::alone();
+        let mut games = self.read(root);
+        let before = games.len();
+        games.retain(|g| !versions.contains(g));
+        if games.len() == before {
+            games.extend(versions.first().cloned());
+            games.sort_by_cached_key(|g| g.title.to_lowercase());
+        }
+        self.write(root, &games)
     }
 }
 
@@ -656,19 +694,6 @@ pub fn remember(root: &Path, game: &Game) -> std::io::Result<()> {
     list.insert(0, game.clone());
     list.truncate(RECENTS);
     List::Recent.write(root, &list)
-}
-
-/// Adds the first of these versions to the favourites, or takes out the ones that are there.
-pub fn toggle_favourite(root: &Path, versions: &[Game]) -> std::io::Result<()> {
-    let _alone = crate::shortcuts::alone();
-    let mut list = List::Favourites.read(root);
-    let before = list.len();
-    list.retain(|g| !versions.contains(g));
-    if list.len() == before {
-        list.extend(versions.first().cloned());
-        list.sort_by_cached_key(|g| g.title.to_lowercase());
-    }
-    List::Favourites.write(root, &list)
 }
 
 /// Lower case letters and digits without accents, and single spaces.
@@ -841,9 +866,9 @@ pub(crate) mod tests {
             remember(&root, game).unwrap();
         }
         assert_eq!(List::Recent.read_present(&root), [games[2].clone(), games[1].clone()]);
-        toggle_favourite(&root, &games[3..4]).unwrap();
-        toggle_favourite(&root, &games[1..2]).unwrap();
-        toggle_favourite(&root, &games[3..4]).unwrap();
+        List::Favourites.toggle(&root, &games[3..4]).unwrap();
+        List::Favourites.toggle(&root, &games[1..2]).unwrap();
+        List::Favourites.toggle(&root, &games[3..4]).unwrap();
         assert_eq!(List::Favourites.read(&root), [games[1].clone()]);
         fs::remove_file(dir.join("F-Zero (USA).sfc")).unwrap();
         assert_eq!(List::Recent.read_present(&root), [games[2].clone()]);

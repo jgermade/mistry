@@ -2,6 +2,7 @@
 //! The look follows the pause menu of nativemd.
 
 pub mod library;
+pub mod lists;
 pub mod pause;
 pub mod rows;
 pub mod search;
@@ -49,21 +50,28 @@ pub fn frame(out: &mut Vec<Node>, r: Rect, t: i32, colour: u32) {
     out.push(Node::Fill(Rect::new(r.x + r.w, r.y, t, r.h), colour));
 }
 
-/// The line of buttons at the bottom: their names in yellow, what they do in grey.
 /// The button for a game with more than one.
 pub const VERSIONS: (&str, &str) = ("Y", "versions");
+/// The button of the favourites, for the other lists.
+pub const LISTS: (&str, &str) = ("HOLD X", "lists");
 
+/// Buttons: their names in yellow, what they do in grey.
+pub fn keys(out: &mut Vec<Node>, mut x: i32, y: i32, px: i32, gap: i32, list: &[(&str, &str)]) {
+    let f = font(px);
+    for (button, text) in list {
+        out.push(Node::text(x, y, px, YELLOW, *button));
+        x += f.width(button) + f.width(" ") + 3;
+        out.push(Node::text(x, y, px, GREY, *text));
+        x += f.width(text) + gap;
+    }
+}
+
+/// The line of buttons at the bottom.
 pub fn hints(out: &mut Vec<Node>, w: i32, h: i32, list: &[(&str, &str)]) {
     let m = metrics(h);
     let f = font(m.small);
     let (space, gap) = (f.width(" ") + 3, m.pad);
     let total: i32 =
         list.iter().map(|(b, t)| f.width(b) + space + f.width(t)).sum::<i32>() + gap * (list.len() as i32 - 1);
-    let (mut x, y) = ((w - total) / 2, h - m.pad - f.line);
-    for (button, text) in list {
-        out.push(Node::text(x, y, m.small, YELLOW, *button));
-        x += f.width(button) + space;
-        out.push(Node::text(x, y, m.small, GREY, *text));
-        x += f.width(text) + gap;
-    }
+    keys(out, (w - total) / 2, h - m.pad - f.line, m.small, gap, list);
 }

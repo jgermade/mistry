@@ -13,6 +13,7 @@ use crate::shelf::{self, Title};
 use crate::shortcuts;
 use crate::states::{self, Slot, SLOTS};
 use crate::views::library::{Grid, Library};
+use crate::views::lists;
 use crate::views::pause::{self, Osd, Pause, Row, SlotView};
 use crate::views::rows::{self, Layout, RowView, Rows, Strip};
 use crate::views::search::{self, Search};
@@ -32,6 +33,8 @@ pub enum Key {
     Next,
     /// Adds to or takes from the favourites.
     Mark,
+    /// The same button for longer: chooses the lists that a game is in.
+    Lists,
     /// Opens the versions of a game. Goes back where there is no game.
     Versions,
 }
@@ -127,6 +130,8 @@ enum View {
 enum Tab {
     Recent,
     Favourites,
+    /// One that the player made, by its place in `App::lists`.
+    Own(usize),
     System(&'static System),
     Search,
     Web,
@@ -152,16 +157,26 @@ impl Tab {
         }
     }
 
-    fn name(self) -> &'static str {
+    /// Tabs go by kind.
+    fn kind(self) -> usize {
         match self {
-            Tab::Recent => "Recent",
-            Tab::Favourites => "Favourites",
-            Tab::System(system) => system.name,
-            Tab::Search => "Search",
-            Tab::Web => "Web",
-            Tab::Theme => "Theme",
+            Tab::Recent => 0,
+            Tab::Favourites => 1,
+            Tab::Own(_) => 2,
+            Tab::System(_) => 3,
+            Tab::Search | Tab::Web | Tab::Theme => 4,
         }
     }
+}
+
+/// The lists of a game, while they are being chosen.
+struct Picking {
+    title: String,
+    versions: Vec<Game>,
+    /// The favourites, the lists of the player and the way to make another.
+    row: usize,
+    /// The name of a new one and the letter under the cursor, while it is written.
+    name: Option<(String, usize)>,
 }
 
 /// Where the cursor of the library is.
@@ -238,8 +253,10 @@ pub struct App {
     asked: Vec<&'static str>,
     favourites: Vec<Game>,
     recents: Vec<Game>,
+    /// The ones that the player made. Those left without games stay until the library is opened again.
+    lists: Vec<(String, Vec<Game>)>,
     /// Where the cursor of each row was.
-    places: HashMap<&'static str, usize>,
+    places: Vec<(Tab, usize)>,
     /// The save states of the chosen game, for the rows theme.
     saved: Option<(Game, [Slot; SLOTS])>,
     encyclopedia: Encyclopedia,
@@ -247,6 +264,7 @@ pub struct App {
     game: usize,
     /// Which version is marked, while they are being chosen from.
     version: Option<usize>,
+    picking: Option<Picking>,
     query: String,
     letter: usize,
     web: Web,
@@ -289,12 +307,14 @@ impl App {
             asked: Vec::new(),
             favourites: Vec::new(),
             recents: Vec::new(),
-            places: HashMap::new(),
+            lists: Vec::new(),
+            places: Vec::new(),
             saved: None,
             encyclopedia: Default::default(),
             games: Vec::new(),
             game: 0,
             version: None,
+            picking: None,
             query: String::new(),
             letter: 0,
             web: Web::Off,
@@ -310,16 +330,20 @@ impl App {
     /// One line for the device tests.
     pub fn describe(&self) -> String {
         format!(
-            "view={:?} theme={:?} style={} item={} slot={}{} tab={} focus={:?}{} query={} games={} game={} screen={}",
+            "view={:?} theme={:?} style={} item={} slot={}{} tab={} focus={:?}{}{} query={} games={} game={} screen={}",
             self.view,
             self.theme,
             if self.style == Style::Osd { "osd" } else { "full" },
             self.items.get(self.item).map_or("", |i| i.label()),
             self.slot + 1,
             if self.asking { "?" } else { "" },
-            self.tabs.get(self.tab).map_or("", |t| t.name()),
+            self.tabs.get(self.tab).map_or("", |t| self.name(*t)),
             self.focus,
             self.version.map_or(String::new(), |n| format!(" version={}", n + 1)),
+            self.picking.as_ref().map_or(String::new(), |p| match &p.name {
+                Some((name, _)) => format!(" new-list={name}"),
+                None => format!(" list={}", p.row + 1),
+            }),
             self.query,
             self.games.len(),
             self.games.get(self.game).map_or("", |g| g.title.as_str()),
@@ -433,7 +457,7 @@ impl App {
             Key::Up => self.item = (self.item + n - 1) % n,
             Key::Down => self.item = (self.item + 1) % n,
             Key::Back | Key::Versions | Key::Menu => return self.close(Effect::Close),
-            Key::Previous | Key::Next | Key::Mark => return Vec::new(),
+            Key::Previous | Key::Next | Key::Mark | Key::Lists => return Vec::new(),
             Key::Left if on_slot => self.slot = (self.slot + SLOTS - 1) % SLOTS,
             Key::Right if on_slot => self.slot = (self.slot + 1) % SLOTS,
             Key::Left | Key::Right if action != Action::Style => return Vec::new(),
@@ -485,6 +509,7 @@ impl App {
     fn open_library(&mut self) -> Vec<Effect> {
         self.view = View::Library;
         self.version = None;
+        self.picking = None;
         self.asked.clear();
         self.favourites = List::Favourites.read_present(&self.root);
         self.tabs.clear();
@@ -497,6 +522,15 @@ impl App {
         }
         if !self.favourites.is_empty() {
             self.tabs.push(Tab::Favourites);
+        }
+        self.lists.clear();
+        for list in List::own(&self.root) {
+            let games = list.read_present(&self.root);
+            let List::Own(name) = list else { continue };
+            if !games.is_empty() {
+                self.tabs.push(Tab::Own(self.lists.len()));
+            }
+            self.lists.push((name, games));
         }
         self.tabs.extend(SYSTEMS.iter().filter(|s| library::has_games(&self.root, s)).map(Tab::System));
         self.tabs.extend(TOOLS);
@@ -514,12 +548,29 @@ impl App {
         effects
     }
 
+    fn name(&self, tab: Tab) -> &str {
+        match tab {
+            Tab::Recent => "Recent",
+            Tab::Favourites => "Favourites",
+            Tab::Own(list) => &self.lists[list].0,
+            Tab::System(system) => system.name,
+            Tab::Search => "Search",
+            Tab::Web => "Web",
+            Tab::Theme => "Theme",
+        }
+    }
+
+    /// Where the cursor of a row was, if it was there.
+    fn place(&self, tab: Tab) -> Option<usize> {
+        self.places.iter().find(|(t, _)| *t == tab).map(|(_, place)| *place)
+    }
+
     /// Fills the tab with what is known, and has its folders read again.
     fn open_tab(&mut self) -> Vec<Effect> {
         self.games.clear();
         self.game = 0;
         self.fill();
-        if let (Focus::Rows, Some(&place)) = (self.focus, self.places.get(self.tabs[self.tab].name())) {
+        if let (Focus::Rows, Some(place)) = (self.focus, self.place(self.tabs[self.tab])) {
             self.game = place.min(self.games.len().saturating_sub(1));
         }
         let mut wanted: Vec<&'static System> = Vec::new();
@@ -562,13 +613,16 @@ impl App {
         match tab {
             Tab::Recent => &self.recents,
             Tab::Favourites => &self.favourites,
+            Tab::Own(list) => &self.lists[list].1,
             Tab::System(system) => self.mains.get(system.id).map_or(&[], |games| games),
             Tab::Search | Tab::Web | Tab::Theme => &[],
         }
     }
 
     fn change_tab(&mut self, tab: usize) -> Vec<Effect> {
-        self.places.insert(self.tabs[self.tab].name(), self.game);
+        let here = self.tabs[self.tab];
+        self.places.retain(|(tab, _)| *tab != here);
+        self.places.push((here, self.game));
         let tools = self.tabs.len() - TOOLS.len();
         let down = tab.min(tools) as i32 - self.tab.min(tools) as i32;
         self.tab = tab;
@@ -640,6 +694,7 @@ impl App {
             Key::Down => return self.change_tab(self.tab + 1),
             Key::Select => return self.launch(self.games.get(self.game).cloned()),
             Key::Versions => return self.choose_version(),
+            Key::Lists => self.pick(),
             Key::Left => self.game = self.game.saturating_sub(1),
             Key::Right => self.game = (self.game + 1).min(last),
             Key::Next => {
@@ -712,33 +767,120 @@ impl App {
         self.close(Effect::Load(path))
     }
 
-    fn mark(&mut self) {
-        let Some(game) = self.games.get(self.game).filter(|_| matches!(self.focus, Focus::Games | Focus::Rows)) else {
-            return;
-        };
+    /// The title and the versions of the game under the cursor, if it is on one.
+    fn chosen(&self) -> Option<(String, Vec<Game>)> {
+        let game = self.games.get(self.game).filter(|_| matches!(self.focus, Focus::Games | Focus::Rows))?;
         let versions = self.title_of(game).map_or(vec![game.clone()], |title| title.all().cloned().collect());
-        if let Err(e) = library::toggle_favourite(&self.root, &versions) {
-            eprintln!("cannot save the favourites: {e}");
+        Some((game.name(), versions))
+    }
+
+    fn mark(&mut self) {
+        if let Some((_, versions)) = self.chosen() {
+            self.toggle(Tab::Favourites, &versions);
+        }
+    }
+
+    /// Opens the lists of the game under the cursor.
+    fn pick(&mut self) {
+        self.picking = self.chosen().map(|(title, versions)| Picking { title, versions, row: 0, name: None });
+    }
+
+    /// Puts a game in the list of a tab, or takes it out.
+    fn toggle(&mut self, tab: Tab, versions: &[Game]) {
+        let list = match tab {
+            Tab::Own(list) => List::Own(self.lists[list].0.clone()),
+            _ => List::Favourites,
+        };
+        if let Err(e) = list.toggle(&self.root, versions) {
+            eprintln!("cannot save the list: {e}");
         }
         if let Err(e) = shortcuts::write(&self.root) {
             eprintln!("cannot write the shortcuts: {e}");
         }
-        self.favourites = List::Favourites.read_present(&self.root);
-        // The tab itself stays until the library is opened again.
-        match self.tabs.iter().position(|t| *t == Tab::Favourites) {
-            Some(tab) if tab == self.tab => self.fill(),
-            Some(_) => {}
-            None => {
-                let at = (self.tabs[0] == Tab::Recent) as usize;
-                self.tabs.insert(at, Tab::Favourites);
-                self.tab += (self.tab >= at) as usize;
-            }
+        let games = list.read_present(&self.root);
+        match tab {
+            Tab::Own(list) => self.lists[list].1 = games,
+            _ => self.favourites = games,
         }
+        // The tab itself stays until the library is opened again.
+        if self.tabs[self.tab] == tab {
+            self.fill();
+        } else if !self.tabs.contains(&tab) {
+            let at = self.tabs.partition_point(|t| t.kind() <= tab.kind());
+            self.tabs.insert(at, tab);
+            self.tab += (self.tab >= at) as usize;
+        }
+    }
+
+    /// A key while the lists of a game are open. None when they are left.
+    fn picking_key(&mut self, mut picking: Picking, key: Key) -> Option<Picking> {
+        if let Some((mut name, letter)) = picking.name.take() {
+            picking.name = match key {
+                Key::Back => name.pop().map(|_| (name, letter)),
+                Key::Select if letter == search::LAST => return Some(self.new_list(picking, name)),
+                Key::Select => {
+                    search::press(letter, &mut name);
+                    name.truncate(lists::LONGEST);
+                    if let Some(first) = name.get_mut(..1) {
+                        first.make_ascii_uppercase();
+                    }
+                    Some((name, letter))
+                }
+                _ => Some((name, search::step(letter, key).unwrap_or(letter))),
+            };
+            return Some(picking);
+        }
+        let count = self.lists.len() + 2;
+        match key {
+            Key::Up => picking.row = (picking.row + count - 1) % count,
+            Key::Down => picking.row = (picking.row + 1) % count,
+            Key::Back | Key::Lists | Key::Mark => return None,
+            Key::Select if picking.row == count - 1 => picking.name = Some((String::new(), 0)),
+            Key::Select => {
+                let tab = picking.row.checked_sub(1).map_or(Tab::Favourites, Tab::Own);
+                self.toggle(tab, &picking.versions);
+                // The cursor goes back to a game that was put in again.
+                if let Some(place) = self.games.iter().position(|game| picking.versions.contains(game)) {
+                    self.game = place;
+                }
+            }
+            _ => {}
+        }
+        Some(picking)
+    }
+
+    /// Makes a list with the game in it. If there is one with that name, the game goes there.
+    fn new_list(&mut self, mut picking: Picking, name: String) -> Picking {
+        let name = name.trim();
+        if name.is_empty() {
+            picking.name = Some((String::new(), search::LAST));
+            return picking;
+        }
+        let names = ["Favourites"].into_iter().chain(self.lists.iter().map(|(name, _)| name.as_str()));
+        let known = names.into_iter().position(|known| known.eq_ignore_ascii_case(name));
+        picking.row = known.unwrap_or(self.lists.len() + 1);
+        if known.is_none() {
+            self.lists.push((name.to_string(), Vec::new()));
+        }
+        let (tab, games) = match picking.row.checked_sub(1) {
+            Some(list) => (Tab::Own(list), &self.lists[list].1),
+            None => (Tab::Favourites, &self.favourites),
+        };
+        if !games.iter().any(|game| picking.versions.contains(game)) {
+            self.toggle(tab, &picking.versions);
+        }
+        picking
     }
 
     fn library_key(&mut self, key: Key) -> Vec<Effect> {
         if let Some(version) = self.version.filter(|_| key != Key::Menu) {
             return self.version_key(version, key);
+        }
+        if key != Key::Menu {
+            if let Some(picking) = self.picking.take() {
+                self.picking = self.picking_key(picking, key);
+                return self.show();
+            }
         }
         if self.focus == Focus::Rows && !matches!(key, Key::Menu | Key::Back) {
             return self.rows_key(key);
@@ -755,6 +897,7 @@ impl App {
             (Key::Previous, _) | (Key::Left, Focus::Tabs) => return self.change_tab((self.tab + count - 1) % count),
             (Key::Next, _) | (Key::Right, Focus::Tabs) => return self.change_tab((self.tab + 1) % count),
             (Key::Mark, _) => self.mark(),
+            (Key::Lists, _) => self.pick(),
             (Key::Versions, _) => return self.choose_version(),
 
             (Key::Back, Focus::Letters) if !self.query.is_empty() => {
@@ -874,7 +1017,7 @@ impl App {
             // In the rows theme there are no tabs to go to from here.
             let rows = self.theme == Theme::Rows;
             let tabs = if rows { &self.tabs[self.tab..=self.tab] } else { &self.tabs[..] };
-            let tabs: Vec<&str> = tabs.iter().map(|t| t.name()).collect();
+            let tabs: Vec<&str> = tabs.iter().map(|t| self.name(*t)).collect();
             let starred = self.starred();
             let view = Library {
                 heading: if self.home { "Mistry" } else { "Change game" },
@@ -905,6 +1048,18 @@ impl App {
             nodes.extend(versions::nodes(&game.name(), self.versions().0, version, w, h));
         }
 
+        if let (View::Library, Some(picking)) = (self.view, &self.picking) {
+            nodes.extend(match &picking.name {
+                Some((name, letter)) => lists::name(name, *letter, w, h),
+                None => {
+                    let with = |games: &[Game]| games.iter().any(|game| picking.versions.contains(game));
+                    let own = self.lists.iter().map(|(name, games)| (name.as_str(), with(games)));
+                    let all: Vec<_> = [("Favourites", with(&self.favourites))].into_iter().chain(own).collect();
+                    lists::nodes(&picking.title, &all, picking.row, w, h)
+                }
+            });
+        }
+
         let frame = &self.frame;
         let compositor = self.compositor.get_or_insert_with(|| Compositor::new(backdrop(frame.as_ref(), w, h)));
         if !self.on_screen {
@@ -929,8 +1084,7 @@ impl App {
             if i == row {
                 return if i == tools { self.tab - tools } else { self.game };
             }
-            let place = self.places.get(self.tabs[i].name()).copied().unwrap_or(0);
-            place.min(self.shelf(self.tabs[i]).len().saturating_sub(1))
+            self.place(self.tabs[i]).unwrap_or(0).min(self.shelf(self.tabs[i]).len().saturating_sub(1))
         };
         let mut visible = Vec::new();
         // The chosen row first: covers arrive in the order they are asked for.
@@ -957,9 +1111,9 @@ impl App {
             _ => "Add games and covers from a phone or a computer".to_string(),
         };
         let about = ["Find a game in all the systems".to_string(), address, "Change how this looks".to_string()];
-        let tiles: Vec<(&str, String)> = TOOLS.iter().map(|t| t.name()).zip(about).collect();
+        let tiles: Vec<(&str, String)> = TOOLS.iter().map(|t| self.name(*t)).zip(about).collect();
         let view = |i: usize| RowView {
-            label: if i == tools { "Mistry" } else { self.tabs[i].name() },
+            label: if i == tools { "Mistry" } else { self.name(self.tabs[i]) },
             strip: if i == tools {
                 Strip::Tools(&tiles)
             } else {
@@ -1228,6 +1382,59 @@ mod tests {
         d.has("focus=Games");
         assert!(matches!(d.keys(&[Key::Down, Key::Select])[..], [Effect::Load(_)]));
         assert_eq!(List::Recent.read(&d.root)[0].title, "Game 01 (USA)");
+    }
+
+    #[test]
+    fn lists_of_the_player() {
+        let mut d = Device::new("lists");
+        let two = List::Own("Two".into());
+        d.handle(Input::Home { w: 1280, h: 720 });
+        d.keys(&[Key::Lists]);
+        d.has("tab=SNES focus=Games list=1 ");
+        d.keys(&[Key::Down, Key::Select]);
+        d.has("new-list= ");
+        // Nothing is made without a name, and B leaves.
+        d.keys(&[Key::Down; 6]);
+        d.keys(&[Key::Right, Key::Right, Key::Select]);
+        d.has("new-list= ");
+        assert!(!d.root.join("mistry/lists").exists());
+        d.keys(&[Key::Back]);
+        d.has("list=2 ");
+        // T, W, O. The pad is six letters wide.
+        d.keys(&[Key::Select, Key::Down, Key::Down, Key::Down, Key::Right, Key::Select]);
+        d.keys(&[Key::Right, Key::Right, Key::Right, Key::Select]);
+        d.keys(&[Key::Up, Key::Left, Key::Left, Key::Select]);
+        d.has("new-list=Two ");
+        d.keys(&[Key::Down; 5]);
+        d.keys(&[Key::Right, Key::Select]);
+        d.has("tab=SNES focus=Games list=2 query= games=12 game=Game 00");
+        assert_eq!(two.read(&d.root)[0].title, "Game 00 (USA)");
+        assert!(d.root.join("_Lists/_Two/_SNES/Game 00.mgl").exists());
+        // Another game goes in the same list, and the list has its tab.
+        d.keys(&[Key::Back, Key::Right, Key::Lists, Key::Down, Key::Select, Key::Back]);
+        d.has("tab=SNES focus=Games query= games=12 game=Game 01");
+        d.handle(Input::Home { w: 1280, h: 720 });
+        d.has("tab=Two focus=Games query= games=2 game=Game 00");
+        // Out and in again, with the cursor on the same game.
+        d.keys(&[Key::Lists, Key::Down, Key::Select]);
+        d.has("list=2 query= games=1 game=Game 01");
+        d.keys(&[Key::Select]);
+        d.has("list=2 query= games=2 game=Game 00");
+        // To write the name of one that is there puts the game in it, if it is not.
+        d.keys(&[Key::Down, Key::Select, Key::Down, Key::Down, Key::Down, Key::Right, Key::Select]);
+        d.keys(&[Key::Right, Key::Right, Key::Right, Key::Select]);
+        d.keys(&[Key::Up, Key::Left, Key::Left, Key::Select]);
+        d.keys(&[Key::Down; 5]);
+        d.keys(&[Key::Right, Key::Select]);
+        d.has("list=2 query= games=2 game=Game 00");
+        // Without games there is no list, once the library is opened again.
+        d.keys(&[Key::Select, Key::Back, Key::Lists, Key::Down, Key::Select, Key::Back]);
+        d.has("tab=Two focus=Games query= games=0");
+        assert!(List::own(&d.root).is_empty() && !d.root.join("_Lists").exists());
+        d.keys(&[Key::Lists]);
+        d.has("tab=Two focus=Games query= games=0");
+        d.handle(Input::Home { w: 1280, h: 720 });
+        d.has("tab=SNES");
     }
 
     #[test]

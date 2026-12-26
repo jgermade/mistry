@@ -1,6 +1,7 @@
-//! The favourites, for the classic menu too: `_Favourites/_<System>/<Game>.mgl` on the card.
+//! The favourites and the lists of the player, for the classic menu too: `_Favourites/_<System>/<Game>.mgl` and
+//! `_Lists/_<List>/_<System>/<Game>.mgl` on the card.
 //!
-//! The list of Mistry says what there is. `mistry/shortcuts` keeps what was written, and only that is changed or
+//! The lists of Mistry say what there is. `mistry/shortcuts` keeps what was written, and only that is changed or
 //! deleted: a file that somebody put there, or edited, stays as it is. They work with Mistry off as well.
 
 use std::collections::{HashMap, HashSet};
@@ -12,8 +13,10 @@ use crate::library::{self, Game, List, System};
 use crate::zip::Crc;
 
 /// The classic menu shows the folders that start with "_", at any depth, without it.
-const FOLDER: &str = "_Favourites";
-/// Where the main program looks for the arcade cores, next to the folder of the game that it starts.
+const FAVOURITES: &str = "_Favourites";
+/// The other lists are together here: one may be called like a folder of the MiSTer.
+const LISTS: &str = "_Lists";
+/// Where the main program looks for the arcade cores: in the first folder of the path that starts with "_".
 const CORES: &str = "cores";
 
 /// The lists of games and the shortcuts are changed by one at a time.
@@ -26,7 +29,7 @@ pub fn alone() -> MutexGuard<'static, ()> {
 /// Follows the games that were put in a zip or got another name, and then writes the shortcuts.
 pub fn refresh(root: &Path) -> io::Result<()> {
     let mut known = HashMap::new();
-    for list in [List::Recent, List::Favourites] {
+    for list in [List::Recent, List::Favourites].into_iter().chain(List::own(root)) {
         // Reading the folders takes long, and nobody waits for it.
         let moved = list.read(root).into_iter().filter_map(|game| Some((follow(root, &mut known, &game)?, game)));
         let moved: Vec<(Game, Game)> = moved.collect();
@@ -72,7 +75,7 @@ fn crc(data: &[u8]) -> u32 {
     crc.value()
 }
 
-/// What `mistry/shortcuts` says: the path of each file inside the folder, and the sum it had.
+/// What `mistry/shortcuts` says: the path of each file on the card, and the sum it had.
 fn written(root: &Path) -> HashMap<String, u32> {
     let text = fs::read_to_string(root.join("mistry/shortcuts")).unwrap_or_default();
     let line = |line: &str| {
@@ -97,73 +100,82 @@ fn remember(root: &Path, files: &HashMap<String, u32>) -> io::Result<()> {
     crate::install::replace(&list, text.as_bytes())
 }
 
-/// Path inside the folder and content of the shortcut of each favourite.
+/// Path on the card and content of the shortcut of each game of the lists.
 fn wanted(root: &Path) -> Vec<(String, Vec<u8>)> {
     let mut taken = HashSet::new();
     let mut files = Vec::new();
-    for game in List::Favourites.read_present(root) {
-        let Some((extension, content)) = shortcut(root, &game) else { continue };
-        let system: &System = game.system;
-        // Two games may be written the same without region and revision.
-        let names = [game.name(), game.full_name(), game.title.clone()].map(|name| safe(&name));
-        let paths = names.iter().filter(|name| !name.is_empty());
-        let mut paths = paths.map(|name| format!("_{}/{name}.{extension}", safe(system.name)));
-        if let Some(path) = paths.find(|path| taken.insert(path.to_lowercase())) {
-            files.push((path, content));
+    for list in [List::Favourites].into_iter().chain(List::own(root)) {
+        let (top, folder) = match &list {
+            List::Own(name) => (LISTS, format!("{LISTS}/_{}", safe(name))),
+            _ => (FAVOURITES, FAVOURITES.to_string()),
+        };
+        for game in list.read_present(root) {
+            let Some((extension, content)) = shortcut(root, top, &game) else { continue };
+            let system: &System = game.system;
+            // Two games may be written the same without region and revision.
+            let names = [game.name(), game.full_name(), game.title.clone()].map(|name| safe(&name));
+            let paths = names.iter().filter(|name| !name.is_empty());
+            let mut paths = paths.map(|name| format!("{folder}/_{}/{name}.{extension}", safe(system.name)));
+            if let Some(path) = paths.find(|path| taken.insert(path.to_lowercase())) {
+                files.push((path, content));
+            }
         }
     }
     files
 }
 
-fn shortcut(root: &Path, game: &Game) -> Option<(&'static str, Vec<u8>)> {
+fn shortcut(root: &Path, top: &str, game: &Game) -> Option<(&'static str, Vec<u8>)> {
     if !game.system.is_arcade() {
         return Some(("mgl", game.mgl(root).into_bytes()));
     }
-    // An arcade game is a launch file already, and no other can start it. It needs the cores next to its folder.
-    linked(root).ok()?;
+    // An arcade game is a launch file already, and no other can start it. It needs the cores at hand.
+    linked(root, top).ok()?;
     Some(("mra", fs::read(game.system.folder(root).join(&game.path)).ok()?))
 }
 
-fn link(root: &Path) -> PathBuf {
-    root.join(FOLDER).join(CORES)
+fn link(root: &Path, top: &str) -> PathBuf {
+    root.join(top).join(CORES)
 }
 
-fn linked(root: &Path) -> io::Result<()> {
-    if link(root).exists() {
+fn linked(root: &Path, top: &str) -> io::Result<()> {
+    if link(root, top).exists() {
         return Ok(());
     }
-    fs::create_dir_all(root.join(FOLDER))?;
-    std::os::unix::fs::symlink("../_Arcade/cores", link(root))
+    fs::create_dir_all(root.join(top))?;
+    std::os::unix::fs::symlink("../_Arcade/cores", link(root, top))
 }
 
-/// Makes the folder say what the list of favourites says.
+/// Makes the folders say what the lists say.
 pub fn write(root: &Path) -> io::Result<()> {
     let _alone = alone();
-    let folder = root.join(FOLDER);
     let (before, wanted) = (written(root), wanted(root));
-    let sum = |path: &str| fs::read(folder.join(path)).ok().map(|data| crc(&data));
+    let sum = |path: &str| fs::read(root.join(path)).ok().map(|data| crc(&data));
     let own = |path: &str| before.get(path).is_some_and(|crc| sum(path) == Some(*crc));
 
     for path in before.keys().filter(|path| own(path) && !wanted.iter().any(|(one, _)| one == *path)) {
-        fs::remove_file(folder.join(path))?;
-        // Only if nothing is left in it.
-        let _ = fs::remove_dir(folder.join(path).parent().unwrap_or(&folder));
+        fs::remove_file(root.join(path))?;
+        // The folders that it was in, up to the first one where something is left.
+        let mut folders = Path::new(path).ancestors().skip(1).filter(|folder| *folder != Path::new(""));
+        while folders.next().is_some_and(|folder| fs::remove_dir(root.join(folder)).is_ok()) {}
     }
-    let free = |path: &str| fs::symlink_metadata(folder.join(path)).is_err();
+    let free = |path: &str| fs::symlink_metadata(root.join(path)).is_err();
     let mine: Vec<_> = wanted.iter().filter(|(path, _)| own(path) || free(path)).collect();
     // First the list: after a power cut a file that is not in it would be taken for somebody else's.
     remember(root, &mine.iter().map(|(path, data)| (path.clone(), crc(data))).collect())?;
     for (path, data) in mine {
         if sum(path) != Some(crc(data)) {
-            fs::create_dir_all(folder.join(path).parent().unwrap_or(&folder))?;
-            fs::write(folder.join(path), data)?;
+            fs::create_dir_all(root.join(path).parent().unwrap_or(root))?;
+            fs::write(root.join(path), data)?;
         }
     }
-    if !wanted.iter().any(|(path, _)| path.ends_with(".mra")) {
-        if fs::read_link(link(root)).is_ok_and(|to| to == Path::new("../_Arcade/cores")) {
-            fs::remove_file(link(root))?;
+    for top in [FAVOURITES, LISTS] {
+        if wanted.iter().any(|(path, _)| path.starts_with(top) && path.ends_with(".mra")) {
+            continue;
         }
-        let _ = fs::remove_dir(&folder);
+        if fs::read_link(link(root, top)).is_ok_and(|to| to == Path::new("../_Arcade/cores")) {
+            fs::remove_file(link(root, top))?;
+        }
+        let _ = fs::remove_dir(root.join(top));
     }
     Ok(())
 }
@@ -171,7 +183,7 @@ pub fn write(root: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::{system, toggle_favourite};
+    use crate::library::system;
 
     fn card(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("mistry-short-{name}-{}", std::process::id()));
@@ -187,13 +199,21 @@ mod tests {
     }
 
     fn mark(root: &Path, id: &str, title: &str) {
+        put(root, &List::Favourites, id, title);
+    }
+
+    fn put(root: &Path, list: &List, id: &str, title: &str) {
         let games = library::scan(root, system(id).unwrap());
         let game = games.iter().find(|game| game.title == title).unwrap().clone();
-        toggle_favourite(root, &[game]).unwrap();
+        list.toggle(root, &[game]).unwrap();
         write(root).unwrap();
     }
 
     fn files(root: &Path) -> Vec<String> {
+        files_in(&root.join(FAVOURITES))
+    }
+
+    fn files_in(top: &Path) -> Vec<String> {
         fn add(folder: &Path, start: &Path, all: &mut Vec<String>) {
             for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
                 if entry.file_type().unwrap().is_dir() {
@@ -204,7 +224,7 @@ mod tests {
             }
         }
         let mut all = Vec::new();
-        add(&root.join(FOLDER), &root.join(FOLDER), &mut all);
+        add(top, top, &mut all);
         all.sort();
         all
     }
@@ -213,17 +233,17 @@ mod tests {
     fn the_folder_follows_the_list() {
         let root = card("follow");
         write(&root).unwrap();
-        assert!(!root.join(FOLDER).exists() && !root.join("mistry/shortcuts").exists());
+        assert!(!root.join(FAVOURITES).exists() && !root.join("mistry/shortcuts").exists());
         mark(&root, "SNES", "Mario & Yoshi (Europe)");
         mark(&root, "SNES", "Zelda (USA)");
         mark(&root, "SNES", "Zelda (Japan)");
         assert_eq!(files(&root), ["_SNES/Mario & Yoshi.mgl", "_SNES/Zelda (USA).mgl", "_SNES/Zelda.mgl"]);
-        let text = fs::read_to_string(root.join(FOLDER).join("_SNES/Mario & Yoshi.mgl")).unwrap();
+        let text = fs::read_to_string(root.join(FAVOURITES).join("_SNES/Mario & Yoshi.mgl")).unwrap();
         assert!(text.contains("path=\"Mario &amp; Yoshi (Europe).sfc\""));
         for title in ["Mario & Yoshi (Europe)", "Zelda (USA)", "Zelda (Japan)"] {
             mark(&root, "SNES", title);
         }
-        assert!(!root.join(FOLDER).exists() && !root.join("mistry/shortcuts").exists());
+        assert!(!root.join(FAVOURITES).exists() && !root.join("mistry/shortcuts").exists());
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -251,7 +271,7 @@ mod tests {
         assert_eq!(files(&root), ["_Arcade/1942.mra", "cores"]);
         assert!(root.join("_Favourites/cores").is_dir());
         mark(&root, "_Arcade", "1942 (Revision B)");
-        assert!(!root.join(FOLDER).exists() && root.join("_Arcade/cores").is_dir());
+        assert!(!root.join(FAVOURITES).exists() && root.join("_Arcade/cores").is_dir());
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -277,6 +297,40 @@ mod tests {
         fs::remove_dir_all(root.join("games/SNES")).unwrap();
         refresh(&root).unwrap();
         assert!(files(&root).is_empty() && List::Favourites.read(&root).len() == 2);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn each_list_of_the_player_has_its_folder() {
+        let root = card("own");
+        // Like a folder of the MiSTer, which is not touched.
+        let (two, arcade) = (List::Own("Two players".into()), List::Own("Arcade".into()));
+        put(&root, &two, "SNES", "Zelda (USA)");
+        put(&root, &two, "SNES", "Mario & Yoshi (Europe)");
+        put(&root, &arcade, "_Arcade", "1942 (Revision B)");
+        mark(&root, "SNES", "Zelda (USA)");
+        assert_eq!(List::own(&root), [arcade.clone(), two.clone()]);
+        let there = [
+            "_Arcade/_Arcade/1942.mra",
+            "_Two players/_SNES/Mario & Yoshi.mgl",
+            "_Two players/_SNES/Zelda.mgl",
+            "cores",
+        ];
+        assert_eq!(files_in(&root.join(LISTS)), there);
+        assert_eq!(files(&root), ["_SNES/Zelda.mgl"]);
+        // What was moved is followed in them too.
+        fs::create_dir_all(root.join("games/SNES/Originals")).unwrap();
+        fs::rename(root.join("games/SNES/Zelda (USA).sfc"), root.join("games/SNES/Originals/Zelda (USA).sfc")).unwrap();
+        refresh(&root).unwrap();
+        assert_eq!(two.read(&root)[1].path, "Originals/Zelda (USA).sfc");
+        // Without games there is no list.
+        put(&root, &arcade, "_Arcade", "1942 (Revision B)");
+        assert_eq!(files_in(&root.join(LISTS)), there[1..3]);
+        put(&root, &two, "SNES", "Zelda (USA)");
+        put(&root, &two, "SNES", "Mario & Yoshi (Europe)");
+        assert!(List::own(&root).is_empty() && !root.join("mistry/lists").exists());
+        assert!(!root.join(LISTS).exists() && root.join("_Arcade/1942 (Revision B).mra").exists());
+        assert_eq!(files(&root), ["_SNES/Zelda.mgl"]);
         fs::remove_dir_all(&root).unwrap();
     }
 

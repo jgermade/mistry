@@ -10,10 +10,12 @@ pub struct Search<'a> {
     pub letter: Option<usize>,
 }
 
-const COLUMNS: usize = 6;
+pub const COLUMNS: usize = 6;
 const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 /// The last row, each two columns wide.
-const ACTIONS: [&str; 3] = ["Space", "Delete", "Clear"];
+const ACTIONS: [&str; 2] = ["Space", "Delete"];
+/// The third of them, which each screen gives a use.
+pub const LAST: usize = LETTERS.len() + 2;
 
 /// What pressing a key does to the text.
 pub fn press(letter: usize, query: &mut String) {
@@ -54,6 +56,25 @@ pub fn step(letter: usize, key: Key) -> Option<usize> {
     }
 }
 
+/// The letters to write with. `last` is what the last key is called.
+pub fn pad(out: &mut Vec<Node>, (x, y): (i32, i32), key: i32, chosen: Option<usize>, m: &Metrics, last: &str) {
+    let letters = LETTERS.iter().map(|&c| ((c as char).to_string(), 1));
+    let actions = ACTIONS.into_iter().chain([last]).map(|a| (a.to_string(), 2));
+    let (mut col, mut row) = (0, 0);
+    for (i, (label, span)) in letters.chain(actions).enumerate() {
+        let r = Rect::new(x + col * key + 2, y + row * key + 2, span * key - 4, key - 4);
+        let on = chosen == Some(i);
+        out.push(Node::Fill(r, if on { BLUE } else { HOLE }));
+        let px = if span == 1 { m.base } else { m.small };
+        let y = r.y + (r.h - font(px).line) / 2;
+        out.push(Node::centred(r.x + r.w / 2, y, px, if on { INK } else { WHITE }, label));
+        col += span;
+        if col == COLUMNS as i32 {
+            (col, row) = (0, row + 1);
+        }
+    }
+}
+
 pub fn nodes(v: &Library, s: &Search, w: i32, h: i32) -> Vec<Node> {
     let (m, grid) = (metrics(h), Grid::new(w, h));
     let (base, small) = (font(m.base), font(m.small));
@@ -65,21 +86,7 @@ pub fn nodes(v: &Library, s: &Search, w: i32, h: i32) -> Vec<Node> {
     let text = if s.query.is_empty() { "Search all the games".to_string() } else { format!("{}_", s.query) };
     let colour = if s.query.is_empty() { GREY } else { YELLOW };
     out.push(Node::text(grid.left, grid.top, m.base, colour, base.fit(&text, panel)));
-    let top = grid.top + m.row;
-    let keys = LETTERS.iter().map(|&c| ((c as char).to_string(), 1)).chain(ACTIONS.map(|a| (a.to_string(), 2)));
-    let (mut col, mut row) = (0, 0);
-    for (i, (label, span)) in keys.enumerate() {
-        let r = Rect::new(grid.left + col * key + 2, top + row * key + 2, span * key - 4, key - 4);
-        let on = s.letter == Some(i);
-        out.push(Node::Fill(r, if on { BLUE } else { HOLE }));
-        let px = if span == 1 { m.base } else { m.small };
-        let y = r.y + (r.h - font(px).line) / 2;
-        out.push(Node::centred(r.x + r.w / 2, y, px, if on { INK } else { WHITE }, label));
-        col += span;
-        if col == COLUMNS as i32 {
-            (col, row) = (0, row + 1);
-        }
-    }
+    pad(&mut out, (grid.left, grid.top + m.row), key, s.letter, &m, "Clear");
 
     let left = grid.left + panel + m.pad * 2;
     let width = w - grid.left - left;
@@ -118,7 +125,7 @@ pub fn nodes(v: &Library, s: &Search, w: i32, h: i32) -> Vec<Node> {
         }
         None if v.on_tabs => hints(&mut out, w, h, &[("A", "write"), ("LEFT / RIGHT", "system"), menu]),
         None => {
-            let mut keys = vec![("A", "play"), ("B", "letters"), ("X", "favourite")];
+            let mut keys = vec![("A", "play"), ("B", "letters"), ("X", "favourite"), LISTS];
             keys.extend((v.versions > 1).then_some(VERSIONS));
             keys.push(menu);
             hints(&mut out, w, h, &keys)

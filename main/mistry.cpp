@@ -41,6 +41,7 @@ extern char last_filename[1024];
 #define KEY_TIMEOUT   3000  // ms to answer a key
 #define REPEAT_FIRST  400
 #define REPEAT_NEXT   90
+#define HOLD_TIME     500   // ms to press X for the lists
 
 enum Screen { SCREEN_NONE, SCREEN_PAUSE, SCREEN_HOME };
 
@@ -303,7 +304,6 @@ static const char *key_name(uint32_t key)
 	case KEY_BACKSPACE | UPSTROKE: return "versions";
 	case KEY_MINUS: return "previous";
 	case KEY_EQUAL: return "next";
-	case KEY_TAB: return "mark";
 	}
 	return 0;
 }
@@ -312,6 +312,22 @@ static void send_key(uint32_t key)
 {
 	static uint32_t held = 0;
 	static unsigned long repeat = 0;
+	// X has two meanings, so nothing is sent until it is released or held for long enough.
+	static bool marking = false;
+	static unsigned long long_enough = 0;
+	const char *mark = 0;
+
+	if (key == KEY_TAB)
+	{
+		if (!marking) long_enough = GetTimer(HOLD_TIME);
+		marking = !opening;
+	}
+	else if (marking && (key || CheckTimer(long_enough)))
+	{
+		marking = false;
+		if (!key) mark = "lists";
+		else if (key == (KEY_TAB | UPSTROKE)) mark = "mark";
+	}
 
 	if (key)
 	{
@@ -324,7 +340,7 @@ static void send_key(uint32_t key)
 		key = held;
 		repeat = GetTimer(REPEAT_NEXT);
 	}
-	const char *name = key_name(key);
+	const char *name = mark ? mark : key_name(key);
 	if (!name || opening) return;
 	if (!key_sent) key_sent = now_ms();
 	if (say("key\t%s", name) && !deadline) deadline = GetTimer(KEY_TIMEOUT);

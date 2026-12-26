@@ -179,7 +179,7 @@ pub fn nodes(v: &Library, w: i32, h: i32, cover: impl Fn(&Game) -> Option<Arc<Im
         hints(&mut out, w, h, &[("A", "games"), ("LEFT / RIGHT", "system"), menu]);
     } else {
         let back = ("B", if v.home { "systems" } else { "back" });
-        let mut keys = vec![("A", "play"), back, ("X", "favourite")];
+        let mut keys = vec![("A", "play"), back, ("X", "favourite"), LISTS];
         keys.extend((v.versions > 1).then_some(VERSIONS));
         keys.extend([("L / R", "system"), menu]);
         hints(&mut out, w, h, &keys);

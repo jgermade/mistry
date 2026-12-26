@@ -8,9 +8,28 @@ const ROWS: usize = 8;
 
 /// `title` is what they have in common.
 pub fn nodes(title: &str, versions: &[Game], chosen: usize, w: i32, h: i32) -> Vec<Node> {
+    let base = font(metrics(h).base);
+    panel(title, versions.len(), chosen, &[("A", "play"), ("B", "back")], w, h, |i, space| {
+        // What tells them apart is at the end, so the title goes away when there is no room.
+        let title = &versions[i].title;
+        let tags = title.strip_prefix(versions[i].short_title()).unwrap_or("").trim_start();
+        (None, if base.width(title) <= space || tags.is_empty() { title.clone() } else { tags.to_string() })
+    })
+}
+
+/// A list to choose from. `row` gives the text of each, for that much space, and whether it is ticked if it can be.
+pub fn panel(
+    title: &str,
+    count: usize,
+    chosen: usize,
+    keys: &[(&str, &str)],
+    w: i32,
+    h: i32,
+    row: impl Fn(usize, i32) -> (Option<bool>, String),
+) -> Vec<Node> {
     let m = metrics(h);
     let (big, base, small) = (font(m.title), font(m.base), font(m.small));
-    let rows = versions.len().min(ROWS);
+    let rows = count.min(ROWS);
     let first = (chosen + 1).saturating_sub(ROWS);
     let width = w * 2 / 3;
     let height = m.pad * 3 + big.line + rows as i32 * m.row + small.line;
@@ -19,32 +38,33 @@ pub fn nodes(title: &str, versions: &[Game], chosen: usize, w: i32, h: i32) -> V
 
     let mut out = vec![Node::Fill(panel, 0xFF00_0000 | HOLE)];
     frame(&mut out, panel, 2, BLUE);
-    let place = format!("{} / {}", chosen + 1, versions.len());
+    let place = format!("{} / {}", chosen + 1, count);
     let place_w = small.width(&place);
     let y = panel.y + m.pad;
     out.push(Node::text(left, y, m.title, WHITE, big.fit(title, space - place_w - m.pad)));
     out.push(Node::text(left + space - place_w, y + (big.line - small.line) / 2, m.small, GREY, place));
     let top = y + big.line + m.pad / 2;
-    for (i, game) in versions.iter().enumerate().skip(first).take(ROWS) {
+    for i in (first..count).take(ROWS) {
         let y = top + (i - first) as i32 * m.row;
         let on = i == chosen;
         if on {
             out.push(Node::Fill(Rect::new(panel.x + m.pad / 2, y, width - m.pad, m.row), BLUE));
         }
-        // What tells them apart is at the end, so the title goes away when there is no room.
-        let tags = game.title.strip_prefix(game.short_title()).unwrap_or("").trim_start();
-        let name = if base.width(&game.title) <= space || tags.is_empty() { &game.title } else { tags };
-        let y = y + (m.row - base.line) / 2;
-        out.push(Node::text(left, y, m.base, if on { INK } else { WHITE }, base.fit(name, space)));
+        let colour = if on { INK } else { WHITE };
+        let (ticked, name) = row(i, space);
+        let mut x = left;
+        if let Some(ticked) = ticked {
+            let size = base.line / 2;
+            let r = Rect::new(x + 2, y + (m.row - size) / 2, size, size);
+            frame(&mut out, r, 2, colour);
+            if ticked {
+                out.push(Node::Fill(r.grow(-3), colour));
+            }
+            x += size + m.pad;
+        }
+        out.push(Node::text(x, y + (m.row - base.line) / 2, m.base, colour, base.fit(&name, left + space - x)));
     }
-    let y = top + rows as i32 * m.row + m.pad / 2;
-    let mut x = left;
-    for (button, text) in [("A", "play"), ("B", "back")] {
-        out.push(Node::text(x, y, m.small, YELLOW, button));
-        x += small.width(button) + small.width(" ") + 3;
-        out.push(Node::text(x, y, m.small, GREY, text));
-        x += small.width(text) + m.pad;
-    }
+    super::keys(&mut out, left, top + rows as i32 * m.row + m.pad / 2, m.small, m.pad, keys);
     out
 }
 
