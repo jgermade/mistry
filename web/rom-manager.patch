@@ -40,12 +40,12 @@ index 0000000..835a41c
 +</div>
 diff --git a/src/helpers/mister-library.test.ts b/src/helpers/mister-library.test.ts
 new file mode 100644
-index 0000000..58cbc6a
+index 0000000..5362d9d
 --- /dev/null
 +++ b/src/helpers/mister-library.test.ts
-@@ -0,0 +1,113 @@
+@@ -0,0 +1,129 @@
 +import { describe, expect, it } from 'vitest';
-+import { factsOf, fileOfGame, groupGames, groupWith, plainTitle, misterGameOf, type MisterGame, readSection, readShowAll, sectionsOf, treeGameOf, withLists, writeSection, writeShowAll } from './mister-library';
++import { factsOf, fileOfGame, groupGames, groupOfFiles, groupWith, plainTitle, misterGameOf, type MisterGame, readSection, readShowAll, sectionsOf, treeGameOf, withFavourite, withLists, writeSection, writeShowAll } from './mister-library';
 +import type { WizardNode } from './wizard-tree';
 +
 +const game = (path: string, ...facts: string[]): MisterGame => ({
@@ -149,6 +149,22 @@ index 0000000..58cbc6a
 +    ]);
 +  });
 +
++  it('change with a favourite', () => {
++    const games = [game('Originals.zip/Versions/Zelda/Zelda (Japan).sfc'), game('Originals.zip/Zelda (Europe).sfc', { main: true }), game('F-Zero (USA).sfc')];
++    const marked = withFavourite(games, 'zelda', true);
++    expect(marked.map(({ favourite }) => favourite)).toEqual([undefined, true, undefined]);
++    // Whichever version had it.
++    const other = withLists(games, { favourites: [games[0].path], own: [] });
++    expect(withFavourite(other, 'zelda', false)).toEqual(games);
++  });
++
++  it('know the game of a file, but not of a zip with several', () => {
++    const games = [game('Originals.zip/Zelda (Europe).sfc'), game('Originals.zip/F-Zero (USA).sfc'), game('Goof.zip/Goof (USA).sfc'), game('Goof.zip/Goof (Japan).sfc')];
++    expect(groupOfFiles(games, 'SNES', ['SNES/Goof.zip'])?.title).toBe('Goof');
++    expect(groupOfFiles(games, 'SNES', ['SNES/Originals.zip'])).toBeUndefined();
++    expect(groupOfFiles(undefined, 'SNES', ['SNES/Goof.zip'])).toBeUndefined();
++  });
++
 +  it('remember the one being looked at', () => {
 +    const kept = new Map<string, string>();
 +    const storage = { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value) };
@@ -159,10 +175,10 @@ index 0000000..58cbc6a
 +});
 diff --git a/src/helpers/mister-library.ts b/src/helpers/mister-library.ts
 new file mode 100644
-index 0000000..0d7a556
+index 0000000..6158b7b
 --- /dev/null
 +++ b/src/helpers/mister-library.ts
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,226 @@
 +import { isModern } from './mister-plan';
 +import type { WizardGame, WizardNode } from './wizard-tree';
 +
@@ -216,6 +232,26 @@ index 0000000..0d7a556
 +  covers: string[];
 +}
 +
++/** A favourite, of any system: the main version of the game. */
++export type MisterFavourite = Pick<MisterGame, 'title' | 'path' | 'cover'> & { system: string };
++
++/** The same games once one is a favourite, or no longer. The mark goes to the main version, as on the TV. */
++export function withFavourite(games: readonly MisterGame[], group: string, on: boolean): MisterGame[] {
++  const files = games.filter((game) => game.group === group);
++  const marked = on ? (files.find((game) => game.main) ?? files[0]) : undefined;
++  return games.map((game) => {
++    if (game.group !== group) return game;
++    const { favourite: _, ...plain } = game;
++    return game === marked ? { ...plain, favourite: true } : plain;
++  });
++}
++
++/** The game that these files are, unless they hold several. */
++export function groupOfFiles(games: readonly MisterGame[] | undefined, system: string, files: readonly string[]): MisterGroup | undefined {
++  const own = games?.filter((game) => files.includes(fileOfGame(system, game))) ?? [];
++  return own.length > 0 && own.every(({ group }) => group === own[0].group) ? groupWith(games, own[0]) : undefined;
++}
++
 +/** The file of the library a game is in. Mistry's path may go on into a zip: `SNES/pack.zip/a.sfc`. */
 +export function fileOfGame(system: string, game: Pick<MisterGame, 'path'>): string {
 +  const inside = /^(.*?\.zip)\//i.exec(game.path);
@@ -256,6 +292,7 @@ index 0000000..0d7a556
 +  files: MisterGame[];
 +  /** Without counting copies. */
 +  versions: number;
++  favourite: boolean;
 +}
 +
 +const factCount = (game: MisterGame) => game.facts.filter(Boolean).length;
@@ -280,6 +317,7 @@ index 0000000..0d7a556
 +    best,
 +    files,
 +    versions: versionsIn(files),
++    favourite: files.some((file) => file.favourite),
 +  };
 +}
 +
@@ -317,7 +355,7 @@ index 0000000..0d7a556
 +  const kinds = groups.map(kindOf);
 +  const names = [...new Set(games.flatMap(({ lists }) => lists ?? []))].sort((a, b) => a.localeCompare(b));
 +  return [
-+    { key: 'favourites', kind: 'favourites', games: groups.filter(({ files }) => files.some((file) => file.favourite)) },
++    { key: 'favourites', kind: 'favourites', games: groups.filter(({ favourite }) => favourite) },
 +    ...names.map((name): MisterSection => ({ key: `list:${name}`, kind: 'list', name, games: groups.filter(({ files }) => files.some(({ lists }) => lists?.includes(name))) })),
 +    ...(['originals', 'modern', 'others'] as const).filter((kind) => kinds.includes(kind)).map((kind): MisterSection => ({ key: kind, kind, games: groups.filter((_, i) => kinds[i] === kind) })),
 +  ];
@@ -1002,12 +1040,12 @@ index 9e21ce5..3c7c83a 100644
  
 diff --git a/src/lib/MisterAdapter.ts b/src/lib/MisterAdapter.ts
 new file mode 100644
-index 0000000..a458466
+index 0000000..20181cc
 --- /dev/null
 +++ b/src/lib/MisterAdapter.ts
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,183 @@
 +import type { ByteRange, VFSAdapter, VFSListEntry, VFSStat } from '@cloudauthn/vfs-sync';
-+import { withLists, type MisterGame, type MisterLists, type MisterSystem } from '../helpers/mister-library';
++import { withLists, type MisterFavourite, type MisterGame, type MisterLists, type MisterSystem } from '../helpers/mister-library';
 +import type { NewZip } from '../helpers/mister-plan';
 +
 +/** How the MiSTer is reached from outside the home. */
@@ -1111,6 +1149,16 @@ index 0000000..a458466
 +      this.json<MisterLists>('GET', 'lists', { path: system }),
 +    ]);
 +    return withLists(games, lists);
++  }
++
++  /** The favourites of all the systems. */
++  favourites(): Promise<MisterFavourite[]> {
++    return this.json('GET', 'favourites', {});
++  }
++
++  /** As X does on the TV. The path starts with the system and is of any version of the game. */
++  async setFavourite(path: string, on: boolean): Promise<void> {
++    await this.call('POST', 'favourite', { path, on: String(on) });
 +  }
 +
 +  /** Makes zips out of games that are on the card already, which stay where they are. It goes on by itself. */
@@ -1801,7 +1849,7 @@ index 0000000..77b27bf
 +  }
 +}
 diff --git a/src/lib/StorageService.ts b/src/lib/StorageService.ts
-index fc1bf41..35e7c90 100644
+index fc1bf41..97399e9 100644
 --- a/src/lib/StorageService.ts
 +++ b/src/lib/StorageService.ts
 @@ -8,6 +8,12 @@ import {
@@ -1809,7 +1857,7 @@ index fc1bf41..35e7c90 100644
  } from '@cloudauthn/vfs-sync';
  
 +import { isMistry } from './host';
-+import type { MisterGame, MisterSystem } from '../helpers/mister-library';
++import type { MisterFavourite, MisterGame, MisterSystem } from '../helpers/mister-library';
 +import { MisterAdapter } from './MisterAdapter';
 +import type { Arranging } from './MisterAdapter';
 +import type { NewZip } from '../helpers/mister-plan';
@@ -1860,7 +1908,7 @@ index fc1bf41..35e7c90 100644
        .sort((left, right) => {
          if (left.kind !== right.kind) return left.kind === 'directory' ? -1 : 1;
          return left.name.localeCompare(right.name);
-@@ -196,6 +206,40 @@ export class StorageNode {
+@@ -196,6 +206,48 @@ export class StorageNode {
      return this.requireNode().readStream(path);
    }
  
@@ -1872,6 +1920,14 @@ index fc1bf41..35e7c90 100644
 +  /** The systems with games, when this library is on a MiSTer. */
 +  async misterSystems(): Promise<MisterSystem[]> {
 +    return this.adapter instanceof MisterAdapter ? this.adapter.systems() : [];
++  }
++
++  async misterFavourites(): Promise<MisterFavourite[]> {
++    return this.adapter instanceof MisterAdapter ? this.adapter.favourites() : [];
++  }
++
++  setMisterFavourite(path: string, on: boolean): Promise<void> {
++    return this.mister.setFavourite(path, on);
 +  }
 +
 +  private get mister(): MisterAdapter {
@@ -1918,7 +1974,7 @@ index 7926a9f..d62d7cb 100644
  /** The launcher's root, same origin: rom-manager sits at `/roms/` under it. */
  export const LAUNCHER_BASE = '/';
 diff --git a/src/lib/messages/en.yaml b/src/lib/messages/en.yaml
-index 09a2005..01f4a26 100644
+index 09a2005..5a52aa1 100644
 --- a/src/lib/messages/en.yaml
 +++ b/src/lib/messages/en.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -1937,7 +1993,7 @@ index 09a2005..01f4a26 100644
    key: 'System key'
    medium:
      disc: 'Disc System'
-@@ -402,6 +404,88 @@ mobile:
+@@ -402,6 +404,89 @@ mobile:
    versions: '{count} files'
    oneVersion: '1 file'
  
@@ -1953,6 +2009,7 @@ index 09a2005..01f4a26 100644
 +  players: '{count} players'
 +  onePlayer: '1 player'
 +  versions: '{count} versions'
++  favourite: 'Favourite'
 +  versionsTitle: 'Versions'
 +  filter:
 +    label: 'Systems to show'
@@ -1965,7 +2022,7 @@ index 09a2005..01f4a26 100644
 +    originals: 'Originals'
 +    modern: 'Modern'
 +    others: 'Others'
-+    noFavourites: 'No favourites here yet. In Mistry, on the TV, press X on a game.'
++    noFavourites: 'No favourites here yet. Mark a game with its star, or with X in Mistry, on the TV.'
 +
 +remote:
 +  title: 'Access from outside'
@@ -2026,7 +2083,7 @@ index 09a2005..01f4a26 100644
  errors:
    library: "Could not open this browser's library"
    sync: 'Could not sync with the library'
-@@ -437,6 +521,8 @@ progress:
+@@ -437,6 +522,8 @@ progress:
    copyingOf: 'Copying {file} ({done} of {total})…'
    adding: 'Adding {file}…'
    addingOf: 'Adding {file} ({done} of {total})…'
@@ -2036,7 +2093,7 @@ index 09a2005..01f4a26 100644
  modal:
    confirm: 'Confirm'
 diff --git a/src/lib/messages/es.yaml b/src/lib/messages/es.yaml
-index 9bce088..e931344 100644
+index 9bce088..77a18e5 100644
 --- a/src/lib/messages/es.yaml
 +++ b/src/lib/messages/es.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -2055,7 +2112,7 @@ index 9bce088..e931344 100644
    key: 'Clave del Sistema'
    medium:
      disc: 'Sistema de disco'
-@@ -401,6 +403,88 @@ mobile:
+@@ -401,6 +403,89 @@ mobile:
    versions: '{count} archivos'
    oneVersion: '1 archivo'
  
@@ -2071,6 +2128,7 @@ index 9bce088..e931344 100644
 +  players: '{count} jugadores'
 +  onePlayer: '1 jugador'
 +  versions: '{count} versiones'
++  favourite: 'Favorito'
 +  versionsTitle: 'Versiones'
 +  filter:
 +    label: 'Sistemas que se muestran'
@@ -2083,7 +2141,7 @@ index 9bce088..e931344 100644
 +    originals: 'Originales'
 +    modern: 'Modernos'
 +    others: 'Otros'
-+    noFavourites: 'Aún no hay favoritos aquí. En Mistry, en la tele, pulsa X sobre un juego.'
++    noFavourites: 'Aún no hay favoritos aquí. Marca un juego con su estrella, o con X en Mistry, en la tele.'
 +
 +remote:
 +  title: 'Acceso desde fuera'
@@ -2144,7 +2202,7 @@ index 9bce088..e931344 100644
  errors:
    openFolder: 'No se ha podido abrir la carpeta'
    library: 'No se ha podido abrir la biblioteca de este navegador'
-@@ -436,6 +520,8 @@ progress:
+@@ -436,6 +521,8 @@ progress:
    copyingOf: 'Copiando {file} ({done} de {total})…'
    adding: 'Añadiendo {file}…'
    addingOf: 'Añadiendo {file} ({done} de {total})…'
@@ -2154,7 +2212,7 @@ index 9bce088..e931344 100644
  modal:
    confirm: 'Confirmar'
 diff --git a/src/styles/index.css b/src/styles/index.css
-index c3e278e..e4c925b 100644
+index c3e278e..36e110c 100644
 --- a/src/styles/index.css
 +++ b/src/styles/index.css
 @@ -250,14 +250,18 @@ code {
@@ -2204,7 +2262,7 @@ index c3e278e..e4c925b 100644
    .explorer-title {
      font-size: 1.1rem;
    }
-@@ -3393,3 +3404,744 @@ code {
+@@ -3393,3 +3404,832 @@ code {
      padding: 0.25rem 0.75rem;
    }
  }
@@ -2537,6 +2595,94 @@ index c3e278e..e4c925b 100644
 +
 +.mister-band .mister-button:hover {
 +  background-color: rgba(255, 255, 255, 0.28);
++}
++
++/* On the corner of each game. Without a mouse only the favourites have it, and it is not a button. */
++.mister-games li {
++  position: relative;
++}
++
++.mister-star {
++  position: absolute;
++  top: 0.35rem;
++  right: 0.35rem;
++  width: 2rem;
++  height: 2rem;
++  padding: 0;
++  border: none;
++  border-radius: 999px;
++  background-color: rgba(0, 0, 0, 0.6);
++  color: #fff;
++  font-size: 1.1rem;
++  line-height: 2rem;
++  opacity: 0;
++  cursor: pointer;
++}
++
++.mister-star.on,
++.mister-mark.on {
++  color: #ffd54a;
++}
++
++.mister-star.on,
++.mister-star:focus-visible,
++.mister-games li:hover .mister-star {
++  opacity: 1;
++}
++
++@media (hover: none) {
++  .mister-star {
++    pointer-events: none;
++  }
++
++  .mister-games li:hover .mister-star:not(.on) {
++    opacity: 0;
++  }
++}
++
++.mister-mark.on span {
++  color: var(--text);
++}
++
++.mobile-panels-bar .mister-mark {
++  flex: none;
++  padding: 0.35rem 0.7rem;
++}
++
++.mister-favourites {
++  margin-bottom: 1.5rem;
++}
++
++.mister-favourites h3 {
++  margin: 0 0 0.75rem;
++  font-size: 1.15rem;
++}
++
++.mister-favourites ul {
++  display: flex;
++  gap: 1rem;
++  margin: 0;
++  padding: 0 0 0.5rem;
++  overflow-x: auto;
++  list-style: none;
++}
++
++.mister-favourites li {
++  flex: none;
++  width: 8.5rem;
++}
++
++.mister-favourite-box {
++  display: flex;
++  align-items: flex-end;
++  height: 7rem;
++  margin-bottom: 0.5rem;
++}
++
++.mister-favourite-box img {
++  max-width: 100%;
++  max-height: 100%;
++  object-fit: contain;
 +}
 +
 +/* Stays at hand: a system may have a thousand games. */
@@ -3193,24 +3339,28 @@ index 0000000..4e6d236
 +</div>
 diff --git a/src/views/MisterHome.html b/src/views/MisterHome.html
 new file mode 100644
-index 0000000..036c259
+index 0000000..283b63b
 --- /dev/null
 +++ b/src/views/MisterHome.html
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,82 @@
 +<!--
 +  The first thing seen on a MiSTer: its systems, each with some of its covers standing on a
-+  shelf. `systems` is undefined while they are read; `others` are the folders without games,
-+  when those are wanted too.
++  shelf. Before them, the favourites of all. `systems` is undefined while they are read;
++  `others` are the folders without games, when those are wanted too.
 +
-+  Events: pick-system (id), fetch-covers.
++  Events: pick-system (id), pick-favourite (MisterFavourite), fetch-covers.
 +-->
-+<script :setup="{ systems = undefined, others = [], coversReady = false, coversNotice = undefined }" lang="ts">
-+  const [SystemLogo, { pictureUrl }, { getSystemInfo }, { t }] = await $importAll([
++<script :setup="{ systems = undefined, others = [], favourites = [], coversReady = false, coversNotice = undefined }" lang="ts">
++  const [SystemLogo, { pictureUrl }, { getSystemInfo }, { t }, { plainTitle }] = await $importAll([
 +    '../components/SystemLogo.html',
 +    '../lib/MisterAdapter',
 +    '../helpers/system-info',
 +    '../lib/ui-state',
++    '../helpers/mister-library',
 +  ])
++
++  $: byId = new Map((systems ?? []).map((system: any) => [system.id, system]))
++  $: starred = favourites.filter((game: any) => byId.has(game.system))
 +
 +  $: total = (systems ?? []).reduce((sum: number, system: any) => sum + system.games, 0)
 +  const count = (games: number) => (games === 1 ? t('mister.oneGame') : t('mobile.gameCount', { count: games }))
@@ -3228,6 +3378,22 @@ index 0000000..036c259
 +    <span :if="coversNotice" class="mister-notice" role="status">{{ coversNotice }}</span>
 +    <button :elseif="coversReady && total > 0" class="mister-button" @click="$emit('fetch-covers')">{{ t('library.covers') }}</button>
 +  </header>
++
++  <section :if="starred.length > 0" class="mister-favourites">
++    <h3>{{ t('mister.sections.favourites') }}</h3>
++    <ul>
++      <li :each="game in starred" :key="`${game.system}/${game.path}`" :style="`--tint: ${byId.get(game.system).colour}`">
++        <button class="mister-game" @click="$emit('pick-favourite', game)" :title="game.title">
++          <span class="mister-favourite-box">
++            <img :if="game.cover" :src="pictureUrl(game.cover)" alt="" loading="lazy" />
++            <span :else class="mister-box-blank">{{ plainTitle(game.title) }}</span>
++          </span>
++          <strong>{{ plainTitle(game.title) }}</strong>
++          <small>{{ byId.get(game.system).name }}</small>
++        </button>
++      </li>
++    </ul>
++  </section>
 +
 +  <p :if="!systems" class="mister-empty">{{ t('mobile.reading') }}</p>
 +  <p :elseif="systems.length === 0" class="mister-empty">{{ t('mobile.noSystems') }}</p>
@@ -3457,16 +3623,16 @@ index 0000000..496d08a
 +</section>
 diff --git a/src/views/MisterSystem.html b/src/views/MisterSystem.html
 new file mode 100644
-index 0000000..d3abbe7
+index 0000000..56ad17e
 --- /dev/null
 +++ b/src/views/MisterSystem.html
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,73 @@
 +<!--
 +  A system of a MiSTer that has games: what it is in one low band, and below, its games: the
 +  favourites, the lists of the player, the originals, the modern ones and the rest, each part
 +  under its name. The buttons above show only one of them. `games` is undefined while they are read.
 +
-+  Events: pick-game (MisterGame), fetch-covers, plan.
++  Events: pick-game (MisterGame), star (MisterGame), fetch-covers, plan.
 +-->
 +<script :setup="{ system, games = undefined, coversReady = false, coversNotice = undefined, canPlan = false }" lang="ts">
 +  const [SystemLogo, { pictureUrl }, { getSystemInfo }, { systemAspectRatio }, { t }, { sectionsOf, readSection, writeSection }] = await $importAll([
@@ -3529,12 +3695,13 @@ index 0000000..d3abbe7
 +        <strong>{{ game.title }}</strong>
 +        <small>{{ lineOf(game) }}</small>
 +      </button>
++      <button :class="`mister-star ${game.favourite ? 'on' : ''}`" tabindex="-1" :aria-pressed="game.favourite ? 'true' : 'false'" :aria-label="t('mister.favourite')" :title="t('mister.favourite')" @click="$emit('star', game.best)">{{ game.favourite ? '★' : '☆' }}</button>
 +    </li>
 +  </ul>
 +  </section>
 +</div>
 diff --git a/src/views/MobilePanels.html b/src/views/MobilePanels.html
-index 945a4cb..f47d0b4 100644
+index 945a4cb..d8bb7c5 100644
 --- a/src/views/MobilePanels.html
 +++ b/src/views/MobilePanels.html
 @@ -8,18 +8,26 @@
@@ -3543,14 +3710,14 @@ index 945a4cb..f47d0b4 100644
  
 -  Events: grouping-needed (path), pick-game (WizardGame | undefined).
 +  Events: grouping-needed (path), pick-game (WizardGame | undefined). On a MiSTer also
-+  games-needed (system), show-all (boolean), plan (system, or undefined to close it).
++  games-needed (system), star ({ system, game }), show-all (boolean), plan (system, or undefined to close it).
  -->
 -<script :setup="{ node, refreshToken = 0, knownSystems = [], groupedRows, regionOrder = [] }" lang="ts">
-+<script :setup="{ node, refreshToken = 0, knownSystems = [], groupedRows, regionOrder = [], coversReady = false, coversNotice = undefined, misterSystems = undefined, misterOthers = [], misterGames = new Map(), showAll = false, ordering = undefined, unordered = [] }" lang="ts">
++<script :setup="{ node, refreshToken = 0, knownSystems = [], groupedRows, regionOrder = [], coversReady = false, coversNotice = undefined, misterSystems = undefined, misterOthers = [], misterGames = new Map(), misterFavourites = [], showAll = false, ordering = undefined, unordered = [] }" lang="ts">
    import type { WizardGame } from '../helpers/wizard-tree'
  
 -  const [Icon, SystemLogo, { PANELS, panelOf, readPanelState, writePanelState }, { getSystemInfo }, { pickCover }, { t }] = await $importAll([
-+  const [Icon, SystemLogo, { PANELS, panelOf, readPanelState, writePanelState }, { getSystemInfo }, { pickCover }, { t }, MisterHome, MisterSystem, MisterPlan, MisterGame, SystemsFilter, { factsOf, fileOfGame, groupWith, treeGameOf }, { isMistry }] = await $importAll([
++  const [Icon, SystemLogo, { PANELS, panelOf, readPanelState, writePanelState }, { getSystemInfo }, { pickCover }, { t }, MisterHome, MisterSystem, MisterPlan, MisterGame, SystemsFilter, { factsOf, fileOfGame, groupOfFiles, groupWith, treeGameOf }, { isMistry }] = await $importAll([
      '../components/Icon.html',
      '../components/SystemLogo.html',
      '../helpers/mobile-panels',
@@ -3567,7 +3734,7 @@ index 945a4cb..f47d0b4 100644
    ])
  
    let state = readPanelState(location.search)
-@@ -47,7 +55,23 @@
+@@ -47,7 +55,25 @@
    $: listSystems(refreshToken, knownSystems)
  
    // The chosen system's games are read the way the tree reads a folder.
@@ -3582,6 +3749,8 @@ index 945a4cb..f47d0b4 100644
 +  $: lone = !game && misterSystem ? own?.find((it: any) => state.game === `${state.system}/${it.path}`) : undefined
 +  $: loneGroup = lone ? groupWith(own, lone) : undefined
 +  $: loneRow = lone ? treeGameOf(groupedRows.get(misterSystem.id), fileOfGame(misterSystem.id, lone)) : undefined
++  $: marked = loneGroup ?? (misterSystem && game ? groupOfFiles(own, misterSystem.id, game.paths) : undefined)
++  const star = (picked: any) => $emit('star', { system: misterSystem.id, game: picked })
 +  const pickMisterGame = (picked: any) => {
 +    // With more than one version, the page that lists them comes first.
 +    const alone = groupWith(own, picked).files.length === 1
@@ -3592,7 +3761,7 @@ index 945a4cb..f47d0b4 100644
  
    // The game in the URL is loaded once its system's rows are there (or dropped when gone).
    const reported = (() => {
-@@ -78,6 +102,12 @@
+@@ -78,6 +104,12 @@
      // After the panel's content is there, so it slides onto something.
      requestAnimationFrame(() => scrollTo(panelOf(next)))
    }
@@ -3605,7 +3774,7 @@ index 945a4cb..f47d0b4 100644
    const pickSystem = (system: string) => go({ system })
    const pickGame = (row: WizardGame) => go({ system: state.system, game: row.id })
  
-@@ -94,10 +124,10 @@
+@@ -94,10 +126,10 @@
  
    $: title =
      current === 'game'
@@ -3618,7 +3787,15 @@ index 945a4cb..f47d0b4 100644
            : t('mobile.games')
          : t('mobile.systems')
  
-@@ -165,7 +195,18 @@
+@@ -149,6 +181,7 @@
+       <Icon name="arrow-left" />
+     </button>
+     <h2 class="mobile-panels-title">{{ title }}</h2>
++    <button :if="marked && current === 'game'" :class="`mister-button mister-mark ${marked.favourite ? 'on' : ''}`" :aria-pressed="marked.favourite ? 'true' : 'false'" @click="star(marked.best)">{{ marked.favourite ? '★' : '☆' }} <span>{{ t('mister.favourite') }}</span></button>
+     <div class="mobile-dots" role="tablist">
+       <button
+         :each="panel in PANELS"
+@@ -165,7 +198,20 @@
  
    <div class="mobile-panels">
      <section class="mobile-panel" data-panel="systems">
@@ -3630,6 +3807,8 @@ index 945a4cb..f47d0b4 100644
 +          :others="showAll ? misterOthers : []"
 +          :covers-ready="coversReady"
 +          :covers-notice="coversNotice"
++          :favourites="misterFavourites"
++          @pick-favourite="go({ system: $event.detail.system, game: `${$event.detail.system}/${$event.detail.path}` })"
 +          @pick-system="pickSystem($event.detail)"
 +          @fetch-covers="$emit('fetch-covers')"
 +        />
@@ -3638,7 +3817,7 @@ index 945a4cb..f47d0b4 100644
        <p :elseif="systems.length === 0" class="mobile-empty">{{ t('mobile.noSystems') }}</p>
        <ul :else class="mobile-list">
          <li :each="system in systems" :key="system">
-@@ -182,6 +223,31 @@
+@@ -182,6 +228,32 @@
  
      <section class="mobile-panel" data-panel="games">
        <p :if="!state.system" class="mobile-empty">{{ t('mobile.pickSystem') }}</p>
@@ -3664,13 +3843,14 @@ index 945a4cb..f47d0b4 100644
 +        :covers-ready="coversReady"
 +        :covers-notice="coversNotice"
 +        @pick-game="pickMisterGame($event.detail)"
++        @star="star($event.detail)"
 +        @fetch-covers="$emit('fetch-covers', misterSystem.id)"
 +      />
 +      <p :elseif="isMistry" class="mobile-empty">{{ misterSystems ? t('mobile.noGames') : t('mobile.reading') }}</p>
        <p :elseif="!groupedRows.has(state.system)" class="mobile-empty">{{ t('mobile.reading') }}</p>
        <p :elseif="games.length === 0" class="mobile-empty">{{ t('mobile.noGames') }}</p>
        <ul :else class="mobile-list">
-@@ -202,6 +268,7 @@
+@@ -202,6 +274,7 @@
  
      <section class="mobile-panel" data-panel="game">
        <slot :if="game"></slot>
@@ -3712,14 +3892,14 @@ index f71f274..4a2576e 100644
        <div :if="storage?.usage != null && storage.quota != null" class="prefs-storage-meter" aria-hidden="true">
          <span :style="`width: ${Math.min(100, (storage.usage / storage.quota) * 100)}%`"></span>
 diff --git a/src/views/ROMExplorer.html b/src/views/ROMExplorer.html
-index 975da44..9bc560f 100644
+index 975da44..299df8e 100644
 --- a/src/views/ROMExplorer.html
 +++ b/src/views/ROMExplorer.html
 @@ -14,13 +14,17 @@
    import type { DropDecision, DropTarget } from '../lib/drop'
    import type { ModRecord } from '../helpers/library-index'
    import type { ModImportResult } from '../lib/ModService'
-+  import type { MisterGame, MisterSystem as SystemWithGames } from '../helpers/mister-library'
++  import type { MisterFavourite, MisterGame, MisterSystem as SystemWithGames } from '../helpers/mister-library'
 +  import type { Layout, Plan } from '../helpers/mister-plan'
 +  import type { Arranging } from '../lib/MisterAdapter'
  
@@ -3730,7 +3910,7 @@ index 975da44..9bc560f 100644
      { buildWizardTree }, { isSharedCover, pickCover }, { imageExtensionOf, isImageName, regionOfScope }, { filterPlanForPath }, { storeService }, { ui, t },
 -    { LibraryIndexService }, { ModService }, { gameIdOf }, { isPatchName }, { isPlayGermade, LAUNCHER_BASE }, { PlayGermadeMigration },
 +    { LibraryIndexService }, { ModService }, { gameIdOf }, { isPatchName }, { isPlayGermade, isMistry, LAUNCHER_BASE }, { PlayGermadeMigration },
-+    Icon, MisterHome, MisterSystem, MisterPlan, MisterGameView, { factsOf, fileOfGame, groupWith, misterGameOf, readShowAll, treeGameOf, writeShowAll },
++    Icon, MisterHome, MisterSystem, MisterPlan, MisterGameView, { factsOf, fileOfGame, groupWith, groupOfFiles, withFavourite, misterGameOf, readShowAll, treeGameOf, writeShowAll },
    ] = await $importAll([
      './Header.html', './WelcomePanel.html', './FileTree.html', './RomDetails.html', './MobilePanels.html',
      './PreferencesModal.html', './MediaDropModal.html', './RomIntakeModal.html', './OrganizePanel.html', '../components/ConfirmModal.html',
@@ -3753,7 +3933,7 @@ index 975da44..9bc560f 100644
      /** Object URLs minted for local covers, revoked when they are replaced. */
      objectUrls: string[] = []
      /** Persisted handles restored from IndexedDB on startup. */
-@@ -215,6 +224,235 @@
+@@ -215,6 +224,276 @@
    }
    $: cacheCovers(activeNode, game, records)
  
@@ -3796,6 +3976,7 @@ index 975da44..9bc560f 100644
 +  /** Folders of systems without a game. */
 +  let misterOthers: string[] = []
 +  let misterGames: Map<string, MisterGame[]> = new Map()
++  let misterFavourites: MisterFavourite[] = []
 +  let showAll = readShowAll()
 +  const changeShowAll = (all: boolean) => {
 +    showAll = all
@@ -3809,12 +3990,13 @@ index 975da44..9bc560f 100644
 +      if (!isMistry || !node) return
 +      queueMicrotask(async () => {
 +        try {
-+          const [systems, entries] = await Promise.all([node.misterSystems(), node.list('')])
++          const [systems, entries, favourites] = await Promise.all([node.misterSystems(), node.list(''), node.misterFavourites()])
 +          if (mine !== token) return
 +          const withGames = new Set(systems.map((it: SystemWithGames) => it.id))
 +          const read = [...$toRaw(misterGames).keys()].filter((id) => withGames.has(id))
 +          $batch(() => {
 +            misterSystems = systems
++            misterFavourites = favourites
 +            misterOthers = entries.filter((it: StorageEntry) => it.kind === 'directory' && !withGames.has(it.name)).map((it: StorageEntry) => it.name)
 +          })
 +          // The lists already on screen stay until the new ones are here.
@@ -3844,9 +4026,40 @@ index 975da44..9bc560f 100644
 +    }
 +  }
 +
++  const loadFavourites = async () => {
++    try {
++      const favourites = await activeNode?.misterFavourites()
++      if (favourites && JSON.stringify(favourites) !== JSON.stringify($toRaw(misterFavourites))) misterFavourites = favourites
++    } catch (err) {
++      storeService.setError(err instanceof Error ? err.message : String(err))
++    }
++  }
++
++  /** Makes a favourite of a game, or stops it being one. It is shown before the MiSTer answers. */
++  const starGame = async (system: string, picked: MisterGame) => {
++    const node = activeNode
++    const games = $toRaw($toRaw(misterGames).get(system))
++    if (!node || !games) return
++    const on = !groupWith(games, picked).favourite
++    const show = (it: boolean) => {
++      const now = $toRaw($toRaw(misterGames).get(system)) ?? games
++      misterGames = new Map($toRaw(misterGames)).set(system, withFavourite(now, picked.group, it))
++    }
++    show(on)
++    try {
++      await node.setMisterFavourite(`${system}/${picked.path}`, on)
++      await loadFavourites()
++    } catch (err) {
++      show(!on)
++      storeService.setError(err instanceof Error ? err.message : String(err))
++    }
++  }
++
 +  // Somebody may have marked a favourite on the TV meanwhile.
 +  const onVisible = () => {
-+    if (document.visibilityState === 'visible') for (const id of $toRaw(misterGames).keys()) void loadGames(id, true)
++    if (document.visibilityState !== 'visible') return
++    void loadFavourites()
++    for (const id of $toRaw(misterGames).keys()) void loadGames(id, true)
 +  }
 +  if (isMistry) document.addEventListener('visibilitychange', onVisible)
 +  $destroyed(() => document.removeEventListener('visibilitychange', onVisible))
@@ -3950,6 +4163,14 @@ index 975da44..9bc560f 100644
 +    folder = id
 +    void selectionChange([id])
 +  }
++  $: markedGroup = isMistry ? (loneGroup ?? (misterPlace && game && !folder ? groupOfFiles(misterGames.get(misterPlace.id), misterPlace.id, game.paths) : undefined)) : undefined
++  const openFavourite = async ({ system, path }: MisterFavourite) => {
++    await loadGames(system)
++    const games = $toRaw($toRaw(misterGames).get(system))
++    const found = games?.find((it: MisterGame) => it.path === path)
++    if (found) openMisterGame(system, groupWith(games, found).best)
++    else openSystem(system)
++  }
 +  const backToSystem = (id: string) => {
 +    ordering = undefined
 +    openSystem(id)
@@ -3989,7 +4210,7 @@ index 975da44..9bc560f 100644
    const releaseCovers = () => {
      for (const url of book.objectUrls) URL.revokeObjectURL(url)
      book.objectUrls = []
-@@ -966,7 +1204,8 @@
+@@ -966,7 +1245,8 @@
        editing = false
        notice = undefined
        organize = undefined
@@ -3999,7 +4220,7 @@ index 975da44..9bc560f 100644
      })
  
    /** A game picked in the phone panels: loaded the way the tree loads one. */
-@@ -1022,8 +1261,13 @@
+@@ -1022,8 +1302,13 @@
        const node = storageService.createNodeInstance()
        await node.initializeLibrary()
        storageNodes = new Map(storageNodes).set(LIBRARY_ORIGIN_ID, node)
@@ -4014,7 +4235,7 @@ index 975da44..9bc560f 100644
      } catch (err) {
        storeService.setError(err instanceof Error ? err.message : t('errors.library'))
      }
-@@ -1095,6 +1339,20 @@
+@@ -1095,6 +1380,22 @@
        :known-systems="ui.knownSystems"
        :grouped-rows="groupedRows"
        :region-order="regionOrder"
@@ -4023,6 +4244,8 @@ index 975da44..9bc560f 100644
 +      :mister-systems="misterSystems"
 +      :mister-others="misterOthers"
 +      :mister-games="misterGames"
++      :mister-favourites="misterFavourites"
++      @star="starGame($event.detail.system, $event.detail.game)"
 +      :show-all="showAll"
 +      @show-all="changeShowAll($event.detail)"
 +      :ordering="ordering"
@@ -4035,7 +4258,7 @@ index 975da44..9bc560f 100644
        @grouping-needed="groupingNeeded($event.detail)"
        @pick-game="panelGame($event.detail)"
      >
-@@ -1103,6 +1361,8 @@
+@@ -1103,6 +1404,8 @@
          :game="detailsGame"
          :folder="folder"
          :wizard-folder="wizardFolder"
@@ -4044,7 +4267,7 @@ index 975da44..9bc560f 100644
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1111,9 +1371,10 @@
+@@ -1111,9 +1414,10 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"
@@ -4057,7 +4280,7 @@ index 975da44..9bc560f 100644
          :mods="gameMods?.mods ?? []"
          :mod-actions="modActions"
          @edit="editing = true"
-@@ -1135,10 +1396,13 @@
+@@ -1135,10 +1439,13 @@
        :can-group="canGroup"
        :is-grouped="isGrouped"
        :grouped-rows="groupedRows"
@@ -4074,7 +4297,7 @@ index 975da44..9bc560f 100644
        @game-change="gameChange($event.detail)"
        @folder-change="folder = $event.detail ?? undefined"
        @visible-change="visibleChange($event.detail)"
-@@ -1150,12 +1414,48 @@
+@@ -1150,12 +1457,53 @@
      />
  
      <!-- The pane takes files from outside: an image for the game on screen, or anything for the folder picked. -->
@@ -4090,6 +4313,8 @@ index 975da44..9bc560f 100644
 +      <nav :if="isMistry && placePath && !gameFile" class="mister-way">
 +        <button @click="goHome()"><Icon name="arrow-left" /> {{ t('mister.home') }}</button>
 +        <button :if="misterPlace && (!atSystem || ordering)" @click="backToSystem(misterPlace.id)">{{ misterPlace.name }}</button>
++        <span class="mister-push"></span>
++        <button :if="markedGroup && !atSystem" :class="`mister-button mister-mark ${markedGroup.favourite ? 'on' : ''}`" :aria-pressed="markedGroup.favourite ? 'true' : 'false'" @click="starGame(misterPlace.id, markedGroup.best)">{{ markedGroup.favourite ? '★' : '☆' }} <span>{{ t('mister.favourite') }}</span></button>
 +      </nav>
 +      <MisterHome
 +        :if="atHome"
@@ -4097,6 +4322,8 @@ index 975da44..9bc560f 100644
 +        :others="showAll ? misterOthers : []"
 +        :covers-ready="!coversBusy"
 +        :covers-notice="coversNotice"
++        :favourites="misterFavourites"
++        @pick-favourite="openFavourite($event.detail)"
 +        @pick-system="openSystem($event.detail)"
 +        @fetch-covers="fetchCovers()"
 +      />
@@ -4107,6 +4334,7 @@ index 975da44..9bc560f 100644
 +        :covers-ready="!coversBusy"
 +        :covers-notice="coversNotice"
 +        @pick-game="openMisterGame(misterPlace.id, $event.detail)"
++        @star="starGame(misterPlace.id, $event.detail)"
 +        :can-plan="!DISCS.includes(misterPlace.id)"
 +        @plan="showPlan(misterPlace.id)"
 +        @fetch-covers="fetchCovers(misterPlace.id)"
@@ -4124,7 +4352,7 @@ index 975da44..9bc560f 100644
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1164,9 +1464,10 @@
+@@ -1164,9 +1512,10 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"

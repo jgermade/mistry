@@ -100,12 +100,15 @@ enum Event {
     Gone,
     Cover(CoverId, Option<Image>),
     Games(&'static System, Vec<Title>),
+    /// Changed on the web page.
+    Favourites,
 }
 
 struct Workers {
     covers: Sender<CoverJob>,
     library: Sender<&'static System>,
     web: Option<web::Server>,
+    events: Sender<Event>,
     turn: u64,
 }
 
@@ -117,7 +120,9 @@ impl Workers {
             if !Path::new(ROOT).join("mistry/web/index.html").exists() {
                 return Err(io::Error::other("The web manager is not installed"));
             }
-            self.web = Some(web::Server::start(Path::new(ROOT), web::PORT)?);
+            let events = self.events.clone();
+            let marked = move || drop(events.send(Event::Favourites));
+            self.web = Some(web::Server::start(Path::new(ROOT), web::PORT, Box::new(marked))?);
             fs::write(mark, "")?;
         } else if !on {
             self.web = None;
@@ -243,8 +248,13 @@ fn serve() -> io::Result<()> {
     let device = Device::open()?;
     let (events, from) = mpsc::channel();
     let mut inbox = Inbox { from, waiting: VecDeque::new() };
-    let mut workers =
-        Workers { covers: cover_loader(events.clone()), library: librarian(events.clone()), web: None, turn: 0 };
+    let mut workers = Workers {
+        covers: cover_loader(events.clone()),
+        library: librarian(events.clone()),
+        web: None,
+        events: events.clone(),
+        turn: 0,
+    };
     if Path::new(ROOT).join("mistry/web_enabled").exists() {
         if let Err(e) = workers.set_web(true) {
             eprintln!("cannot start the web manager: {e}");
@@ -300,6 +310,7 @@ fn session(
             }
             Event::Cover(id, image) => ("cover".to_string(), Input::Cover(id, image)),
             Event::Games(system, games) => (format!("games {}", system.id), Input::Games(system, games)),
+            Event::Favourites => ("favourites".to_string(), Input::Favourites),
             Event::Message(message) => {
                 let fields: Vec<&str> = message.splitn(6, '\t').collect();
                 let input = match fields[..] {
@@ -329,7 +340,7 @@ fn session(
         if matches!(input, Input::Pause { .. } | Input::Home { .. } | Input::Closed) {
             (top, reach) = (0, 0);
         }
-        let mut from_main = !matches!(input, Input::Cover(..) | Input::Games(..));
+        let mut from_main = !matches!(input, Input::Cover(..) | Input::Games(..) | Input::Favourites);
         workers.turn += 1;
         let mut effects = VecDeque::from(app.handle(input));
         while let Some(effect) = effects.pop_front() {

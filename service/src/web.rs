@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use crate::arrange::{self, Progress};
-use crate::library::{self, Covers, Encyclopedia, List, System, SYSTEMS};
+use crate::library::{self, Covers, Encyclopedia, Game, List, System, SYSTEMS};
 use crate::remote::{Address, Remote};
 use crate::shelf::{mains, same_games};
 use crate::shortcuts;
@@ -43,7 +43,11 @@ struct Site {
     index: Mutex<Index>,
     /// The system being put in order, or the last one. One at a time: the card is slow.
     arranging: Arc<Mutex<Progress>>,
+    /// Told when the favourites change here.
+    marked: Marked,
 }
+
+pub type Marked = Box<dyn Fn() + Send + Sync>;
 
 /// What is known of the systems, ready to send.
 struct Index {
@@ -55,6 +59,15 @@ struct Listed {
     games: String,
     /// Of the list of systems, if it has games.
     entry: Option<String>,
+    each: Vec<Known>,
+}
+
+/// A game with all its versions.
+struct Known {
+    /// The main one first.
+    versions: Vec<Game>,
+    /// As the page asks for it.
+    cover: Option<String>,
 }
 
 /// Which way a visitor came.
@@ -147,7 +160,7 @@ pub fn pin(root: &Path) -> io::Result<String> {
 }
 
 pub fn serve(root: &Path, port: u16) -> io::Result<()> {
-    let site = Arc::new(Site::open(root, Duration::from_secs(1))?);
+    let site = Arc::new(Site::open(root, Duration::from_secs(1), Box::new(|| ()))?);
     let listener = TcpListener::bind(("0.0.0.0", port))?;
     eprintln!("web ROM manager on port {port}");
     site.open_remote(&Arc::new(AtomicBool::new(false)))?;
@@ -163,8 +176,8 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn start(root: &Path, port: u16) -> io::Result<Server> {
-        let site = Arc::new(Site::open(root, Duration::from_secs(1))?);
+    pub fn start(root: &Path, port: u16, marked: Marked) -> io::Result<Server> {
+        let site = Arc::new(Site::open(root, Duration::from_secs(1), marked)?);
         let listener = TcpListener::bind(("0.0.0.0", port))?;
         let stop = Arc::new(AtomicBool::new(false));
         let remote_port = site.open_remote(&stop)?;
@@ -196,7 +209,7 @@ pub fn address() -> Option<String> {
 }
 
 impl Site {
-    fn open(root: &Path, delay: Duration) -> io::Result<Site> {
+    fn open(root: &Path, delay: Duration, marked: Marked) -> io::Result<Site> {
         arrange::clean(root);
         Ok(Site {
             root: root.to_path_buf(),
@@ -209,6 +222,7 @@ impl Site {
             remote: Remote::new(root, random_hex(16)?),
             index: Mutex::new(Index { watch: Watch::new(root.join("games")), known: HashMap::new() }),
             arranging: Arc::default(),
+            marked,
         })
     }
 
@@ -310,6 +324,8 @@ impl Site {
             ("GET", "crc32") => self.crc32(path),
             ("GET", "games") => self.games(path, &request.headers),
             ("GET", "lists") => self.lists(path, &request.headers),
+            ("GET", "favourites") => Ok(self.favourites(&request.headers)),
+            ("POST", "favourite") => self.mark(path, request.query.get("on").is_some_and(|on| on == "true")),
             ("GET", "zip") => self.zip(path),
             ("GET", "remote") => self.remote_state(door),
             ("POST", "remote") => {
@@ -422,6 +438,39 @@ impl Site {
         Ok(unless_known(format!("{{\"favourites\":[{}],\"own\":[{own}]}}", paths(&List::Favourites)), headers))
     }
 
+    /// The favourites of all the systems.
+    fn favourites(&self, headers: &HashMap<String, String>) -> Reply {
+        let games = List::Favourites.read(&self.root).into_iter().filter(|game| shown(game.system.id));
+        let games = games.filter_map(|game| {
+            let listed = self.listed(game.system);
+            let known = listed.each.iter().find(|known| known.versions.contains(&game))?;
+            let main = &known.versions[0];
+            Some(format!(
+                "{{\"system\":\"{}\",\"title\":{},\"path\":{},\"cover\":{}}}",
+                game.system.id,
+                quoted(&main.title),
+                quoted(&main.path),
+                known.cover.as_deref().unwrap_or("null")
+            ))
+        });
+        unless_known(format!("[{}]", games.collect::<Vec<_>>().join(",")), headers)
+    }
+
+    /// Makes a favourite of a game, by the path of any of its versions, or stops it being one. As X does on the TV.
+    fn mark(&self, path: &str, on: bool) -> Result<Reply, Reply> {
+        let unknown = || Reply::error(404, "not a game");
+        let (system, path) = path.split_once('/').ok_or_else(unknown)?;
+        let system = SYSTEMS.iter().find(|s| s.id == system).ok_or_else(unknown)?;
+        let listed = self.listed(system);
+        let known = listed.each.iter().find(|known| known.versions.iter().any(|game| game.path == path));
+        List::Favourites.put(&self.root, &known.ok_or_else(unknown)?.versions, on)?;
+        if let Err(e) = shortcuts::write(&self.root) {
+            eprintln!("cannot write the shortcuts: {e}");
+        }
+        (self.marked)();
+        Ok(Reply::json("true"))
+    }
+
     fn remote_state(&self, door: Door) -> Result<Reply, Reply> {
         let domain = self.remote.address().map_or(String::new(), |a| a.host);
         Ok(Reply::json(format!(
@@ -473,7 +522,7 @@ impl Site {
     fn read_system(&self, system: &'static System) -> Listed {
         let games = library::catalogue(&self.root, system);
         if games.is_empty() {
-            return Listed { games: "[]".into(), entry: None };
+            return Listed { games: "[]".into(), entry: None, each: Vec::new() };
         }
         let covers = Covers::open(&self.root, system);
         let mut known = Encyclopedia::default();
@@ -481,7 +530,7 @@ impl Site {
         let mut paths = Vec::with_capacity(games.len());
         let names = same_games(&games);
         let mains = mains(&games, &names);
-        let list = games.iter().zip(names.iter().zip(mains)).map(|((game, sums), (group, main))| {
+        let list = games.iter().zip(names.iter().zip(&mains)).map(|((game, sums), (group, main))| {
             let sum = |crc: Option<u32>| crc.map_or("null".to_string(), |crc| format!("\"{crc:08X}\""));
             let cover = covers.find(game).map(|name| cover_path(system, name));
             let inner = sums.as_ref().and_then(|s| s.inner.as_ref()).map_or(String::new(), |inner| {
@@ -495,7 +544,7 @@ impl Site {
                 sum(sums.as_ref().map(|s| s.crc)),
                 sum(sums.as_ref().and_then(|s| s.bare)),
                 inner,
-                if main { ",\"main\":true" } else { "" },
+                if *main { ",\"main\":true" } else { "" },
                 cover.as_deref().unwrap_or("null"),
                 known.facts(&self.root, game).map(|fact| quoted(&fact)).join(",")
             );
@@ -504,6 +553,20 @@ impl Site {
             entry
         });
         let list = format!("[{}]", list.collect::<Vec<_>>().join(","));
+        let mut places: HashMap<&str, usize> = HashMap::new();
+        let mut each: Vec<Known> = Vec::new();
+        for (i, (game, _)) in games.iter().enumerate() {
+            let place = *places.entry(&names[i]).or_insert(each.len());
+            if place == each.len() {
+                each.push(Known { versions: Vec::new(), cover: None });
+            }
+            let known = &mut each[place];
+            let at = if mains[i] { 0 } else { known.versions.len() };
+            known.versions.insert(at, game.clone());
+            if known.cover.is_none() || mains[i] && paths[i].is_some() {
+                known.cover = paths[i].clone();
+            }
+        }
         // From all over the list, not four of the same series.
         let step = (paths.len() / SAMPLE).max(1);
         let mut some: Vec<&str> = Vec::new();
@@ -523,7 +586,7 @@ impl Site {
             groups.len(),
             some.join(",")
         );
-        Listed { games: list, entry: Some(entry) }
+        Listed { games: list, entry: Some(entry), each }
     }
 
     fn list(&self, path: &str) -> Result<Reply, Reply> {
@@ -925,7 +988,12 @@ mod tests {
             fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
             fs::write(root.join(file), body).unwrap();
         }
-        let site = Arc::new(Site::open(&root, Duration::ZERO).unwrap());
+        let marks = Arc::new(AtomicUsize::new(0));
+        let counted = marks.clone();
+        let marked = Box::new(move || {
+            counted.fetch_add(1, Ordering::Relaxed);
+        });
+        let site = Arc::new(Site::open(&root, Duration::ZERO, marked).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || site.run(listener, &AtomicBool::new(false), Door::Home));
@@ -968,6 +1036,25 @@ mod tests {
             client.get("/api/lists?path=SNES").1,
             "{\"favourites\":[\"F-Zero (USA).sfc\"],\"own\":[{\"name\":\"Two\",\"paths\":[\"F-Zero (USA).sfc\"]}]}"
         );
+        // A favourite, as with X on the TV: in the list and in the classic menu, and once however many times it is asked.
+        fs::remove_file(root.join("mistry/favourites")).unwrap();
+        let zero = "/api/favourite?path=SNES/F-Zero%20(USA).sfc&on=";
+        assert_eq!(client.ask("POST", &format!("{zero}true"), "", b"").0, 403, "no header");
+        for _ in 0..2 {
+            assert_eq!(client.change("POST", &format!("{zero}true"), b""), 200);
+        }
+        assert_eq!(
+            client.get("/api/favourites").1,
+            "[{\"system\":\"SNES\",\"title\":\"F-Zero (USA)\",\"path\":\"F-Zero (USA).sfc\",\"cover\":\".meta/SNES/F-Zero.EU.case.png\"}]"
+        );
+        assert!(root.join("_Favourites/_SNES/F-Zero.mgl").exists());
+        assert_eq!(client.change("POST", &format!("{zero}false"), b""), 200);
+        assert_eq!(client.get("/api/favourites").1, "[]");
+        assert!(!root.join("_Favourites").exists());
+        assert_eq!(marks.load(Ordering::Relaxed), 3);
+        for path in ["SNES/none.sfc", "SNES", "../MiSTer.ini", "Windows/a.sfc"] {
+            assert_eq!(client.change("POST", &format!("/api/favourite?path={path}&on=true"), b""), 404);
+        }
         assert_eq!(
             client.get("/api/systems").1,
             "[{\"id\":\"SNES\",\"name\":\"SNES\",\"colour\":\"#4a3f7f\",\"games\":1,\"covers\":[\".meta/SNES/F-Zero.EU.case.png\"]}]"
@@ -1033,7 +1120,7 @@ mod tests {
     fn stops_when_told() {
         let root = std::env::temp_dir().join(format!("mistry-stop-{}", std::process::id()));
         fs::create_dir_all(root.join("mistry")).unwrap();
-        let server = Server::start(&root, 0).unwrap();
+        let server = Server::start(&root, 0, Box::new(|| ())).unwrap();
         let port = server.port;
         assert_eq!(Client { port, cookie: String::new() }.get("/").0, 200);
         drop(server);
@@ -1047,7 +1134,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("mistry-cut-{}", std::process::id()));
         fs::create_dir_all(root.join("games/SNES")).unwrap();
         fs::create_dir_all(root.join("mistry")).unwrap();
-        let site = Site::open(&root, Duration::ZERO).unwrap();
+        let site = Site::open(&root, Duration::ZERO, Box::new(|| ())).unwrap();
         assert!(site.write("SNES/a.sfc", &mut &b"half"[..], Some(8), false).is_err());
         assert_eq!(fs::read_dir(root.join("games/SNES")).unwrap().count(), 0);
         fs::remove_dir_all(&root).unwrap();

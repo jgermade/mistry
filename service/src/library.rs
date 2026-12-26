@@ -673,11 +673,24 @@ impl List {
 
     /// Adds the first of these versions of a game, or takes out the ones that are there.
     pub fn toggle(&self, root: &Path, versions: &[Game]) -> std::io::Result<()> {
+        self.change(root, versions, None)
+    }
+
+    /// The same, to have it in or out whichever it was.
+    pub fn put(&self, root: &Path, versions: &[Game], inside: bool) -> std::io::Result<()> {
+        self.change(root, versions, Some(inside))
+    }
+
+    fn change(&self, root: &Path, versions: &[Game], wanted: Option<bool>) -> std::io::Result<()> {
         let _alone = crate::shortcuts::alone();
         let mut games = self.read(root);
-        let before = games.len();
-        games.retain(|g| !versions.contains(g));
-        if games.len() == before {
+        let inside = games.iter().any(|g| versions.contains(g));
+        if wanted == Some(inside) {
+            return Ok(());
+        }
+        if inside {
+            games.retain(|g| !versions.contains(g));
+        } else {
             games.extend(versions.first().cloned());
             games.sort_by_cached_key(|g| g.title.to_lowercase());
         }

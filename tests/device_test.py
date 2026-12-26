@@ -3,7 +3,7 @@
 python3 device_test.py pause|size|home|state-snes|state-n64|systems|web|rows    Screens go to /tmp/mistry-test/. Always returns to the menu core.
 """
 import fcntl, glob, mmap, os, signal, struct, subprocess, sys, time, zipfile, zlib
-import urllib.error, urllib.request
+import urllib.error, urllib.parse, urllib.request
 
 UP, LEFT, RIGHT, DOWN, ENTER, ESC, F12 = 103, 105, 106, 108, 28, 1, 88
 PREVIOUS, NEXT, TAB, BACKSPACE = 12, 13, 15, 14  # what L, R, X and Y of a gamepad become
@@ -423,6 +423,31 @@ def rows():
             open(THEME, 'w').write(kept)
 
 
+def star(ask, kb, cookie):
+    """A favourite made on the web page is on the TV at once. Starts and ends in the tab of the web."""
+    kept = open(FAVOURITES).read() if os.path.exists(FAVOURITES) else None
+    call = '/api/favourite?path=SNES/%s&on=' % urllib.parse.quote(game('SNES', 'F-Zero (USA).sfc'))
+
+    def tab(key, name):
+        for _ in range(5):
+            if 'tab=' + name in dump('scratch'):
+                break
+            kb.tap(key, wait=0.4)
+        return dump('scratch')
+
+    try:
+        begin = time.time()
+        check('the page makes a favourite', '%d in %.2f s' % (ask(call + 'true', 'POST', b'', cookie)[0], time.time() - begin), '200')
+        check('it is on the TV', tab(NEXT, 'Favourites'), 'tab=Favourites')
+        before = int(dump('scratch').split('games=')[1].split()[0])
+        ask(call + 'false', 'POST', b'', cookie)
+        time.sleep(0.5)
+        check('and goes from it too', dump('scratch'), 'tab=Favourites', 'games=%d ' % (before - 1))
+        tab(PREVIOUS, 'Web')
+    finally:
+        favourites_back(kept)
+
+
 def web():
     """Turns the web manager on from Home, uses it, and turns it off."""
     mark = '/media/fat/mistry/web_enabled'
@@ -484,6 +509,7 @@ def web():
         check('it does not delete games', str(ask(game, 'DELETE', cookie=cookie)[0]), '403')
         check('it does not replace games', str(ask(game, 'PUT', b'x', cookie)[0]), '409')
         check('the game is as it was', str(os.path.getsize(path) == size), 'True')
+        star(ask, kb, cookie)
         kb.tap(ENTER, wait=0.8)
         check('it stops', '%s %s' % (ask('/')[0], os.path.exists(mark)), '0 False')
     finally:

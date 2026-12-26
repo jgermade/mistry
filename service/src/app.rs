@@ -58,6 +58,8 @@ pub enum Input {
     Cover(CoverId, Option<Image>),
     Games(&'static System, Vec<Title>),
     Web(Web),
+    /// The favourites were changed on the web page.
+    Favourites,
     /// The main program closed the screen on its own.
     Closed,
 }
@@ -395,6 +397,13 @@ impl App {
                 } else {
                     Vec::new()
                 }
+            }
+            Input::Favourites => {
+                if self.view != View::Library {
+                    return Vec::new(); // they are read when it opens
+                }
+                self.reload(Tab::Favourites);
+                self.show()
             }
             Input::Games(system, games) => {
                 self.mains.insert(system.id, games.iter().map(|title| title.main().clone()).collect());
@@ -797,15 +806,26 @@ impl App {
         if let Err(e) = shortcuts::write(&self.root) {
             eprintln!("cannot write the shortcuts: {e}");
         }
-        let games = list.read_present(&self.root);
-        match tab {
-            Tab::Own(list) => self.lists[list].1 = games,
-            _ => self.favourites = games,
-        }
+        self.reload(tab);
+    }
+
+    /// Reads the list of a tab again.
+    fn reload(&mut self, tab: Tab) {
+        let some = match tab {
+            Tab::Own(list) => {
+                let games = &mut self.lists[list];
+                games.1 = List::Own(games.0.clone()).read_present(&self.root);
+                !games.1.is_empty()
+            }
+            _ => {
+                self.favourites = List::Favourites.read_present(&self.root);
+                !self.favourites.is_empty()
+            }
+        };
         // The tab itself stays until the library is opened again.
         if self.tabs[self.tab] == tab {
             self.fill();
-        } else if !self.tabs.contains(&tab) {
+        } else if some && !self.tabs.contains(&tab) {
             let at = self.tabs.partition_point(|t| t.kind() <= tab.kind());
             self.tabs.insert(at, tab);
             self.tab += (self.tab >= at) as usize;
@@ -1382,6 +1402,22 @@ mod tests {
         d.has("focus=Games");
         assert!(matches!(d.keys(&[Key::Down, Key::Select])[..], [Effect::Load(_)]));
         assert_eq!(List::Recent.read(&d.root)[0].title, "Game 01 (USA)");
+    }
+
+    #[test]
+    fn a_favourite_made_on_the_web_is_shown_at_once() {
+        let mut d = Device::new("web-mark");
+        assert_eq!(d.handle(Input::Favourites), []);
+        d.handle(Input::Home { w: 1280, h: 720 });
+        let game = d.app.games[3].clone();
+        List::Favourites.put(&d.root, std::slice::from_ref(&game), true).unwrap();
+        assert!(matches!(d.handle(Input::Favourites)[..], [Effect::Screen(_), ..]));
+        d.has("tab=SNES focus=Games query= games=12 game=Game 00");
+        d.keys(&[Key::Previous]);
+        d.has("tab=Favourites focus=Games query= games=1 game=Game 03");
+        List::Favourites.put(&d.root, &[game], false).unwrap();
+        d.handle(Input::Favourites);
+        d.has("tab=Favourites focus=Games query= games=0");
     }
 
     #[test]
