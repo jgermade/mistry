@@ -30,7 +30,7 @@ impl Title {
     }
 }
 
-/// Reads the games of a system from the SD card.
+/// Reads the games of a system from the SD card. The ones that nothing knows go last.
 pub fn read(root: &Path, system: &'static System) -> Vec<Title> {
     shelve(library::catalogue(root, system))
 }
@@ -41,7 +41,10 @@ fn shelve(games: Vec<(Game, Option<Sums>)>) -> Vec<Title> {
         together.entry(name).or_default().push(game);
     }
     let mut titles: Vec<Title> = together.into_values().map(title).collect();
-    titles.sort_by_cached_key(|t| (t.main().title.to_lowercase(), t.main().path.clone()));
+    titles.sort_by_cached_key(|t| {
+        let main = t.main();
+        (main.is_unknown(), main.name().to_lowercase(), main.title.to_lowercase(), main.path.clone())
+    });
     titles
 }
 
@@ -108,6 +111,7 @@ pub fn mains(games: &[(Game, Option<Sums>)], groups: &[String]) -> Vec<bool> {
 /// The lower, the better to play. As the web manager does when it puts a system in order.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Rank {
+    unknown: bool,
     /// The web manager puts the main version of each game at the top of its zips.
     chosen: bool,
     /// A bad dump, or changed by somebody.
@@ -130,6 +134,7 @@ impl Rank {
     fn of(game: &Game) -> Rank {
         let title = &game.title;
         let mut rank = Rank {
+            unknown: game.is_unknown(),
             chosen: !MADE.iter().any(|zip| game.path.strip_prefix(zip).is_some_and(|name| !name.contains('/'))),
             altered: title.split('[').skip(1).any(|tag| {
                 // [b1] bad, [h] hack, [t] trainer, [p] pirate, [o] overdump, [f] fixed, [a] another dump.
@@ -301,6 +306,22 @@ mod tests {
         let versions = ["Originals.zip/Aero (USA).sfc", "Originals.zip/Versions/Aero/Aero (Europe).sfc"];
         assert_eq!(paths(&titles[0].versions), versions);
         assert_eq!(titles[0].copies.len(), 2);
+    }
+
+    #[test]
+    fn games_that_nothing_knows_go_last() {
+        let titles = shelve(vec![
+            game("Others.zip/Aero demo.sfc", 1),
+            game("Others.zip/Zelda (World).sfc", 2),
+            game("Back_to_the_future.sfc", 3),
+            game("Zelda (Japan).sfc", 4),
+            game("Back Track.sfc", 5),
+        ]);
+        let mains: Vec<_> = titles.iter().map(|title| title.main().path.as_str()).collect();
+        assert_eq!(
+            mains,
+            ["Back_to_the_future.sfc", "Back Track.sfc", "Zelda (Japan).sfc", "Others.zip/Aero demo.sfc"]
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::library::{star, tile};
+use super::library::{star, tile, UNKNOWN};
 use super::*;
 use crate::canvas::Image;
 use crate::library::{Facts, Game, System};
@@ -116,12 +116,6 @@ pub struct Rows<'a> {
     pub versions: usize,
     pub favourites: &'a [Game],
     pub home: bool,
-}
-
-/// What the name of a game says besides its title: region, revision, languages.
-fn tags(title: &str) -> Vec<&str> {
-    let inside = title.split(['(', '[']).skip(1).filter_map(|part| part.split([')', ']']).next());
-    inside.map(str::trim).filter(|tag| !tag.is_empty() && *tag != "!").take(4).collect()
 }
 
 pub fn nodes(v: &Rows, w: i32, h: i32, cover: impl Fn(&Game) -> Option<Arc<Image>>) -> Vec<Node> {
@@ -244,14 +238,15 @@ fn details(out: &mut Vec<Node>, v: &Rows, l: &Layout, w: i32, h: i32) {
                 let step = sw + m.pad / 2;
                 let shown = v.states.len() as i32;
                 let space = w - 2 * l.margin - shown * step - if shown > 0 { m.pad } else { 0 };
-                for line in title.wrap(game.short_title(), space, 2) {
+                for line in title.wrap(&game.name(), space, 2) {
                     out.push(Node::text(l.margin, y, m.title, WHITE, line));
                     y += title.line;
                 }
                 let versions = format!("{} versions", v.versions);
                 let mut about = vec![game.system.name];
                 about.extend((v.versions > 1).then_some(versions.as_str()));
-                about.extend(tags(&game.title));
+                about.extend(game.is_unknown().then_some(UNKNOWN));
+                about.extend(game.tags().into_iter().take(4));
                 let line = small.fit(&about.join("  \u{b7}  "), space);
                 y += m.pad / 4;
                 out.push(Node::text(l.margin, y, m.small, SOFT, line));
@@ -326,8 +321,6 @@ mod tests {
 
     #[test]
     fn everything_fits() {
-        assert_eq!(tags("Sonic (USA, Europe) (Rev 1) [!]"), ["USA, Europe", "Rev 1"]);
-        assert!(tags("Sonic").is_empty());
         for (w, h) in [(1280, 720), (1280, 1024), (1920, 1080), (1920, 1440)] {
             let l = Layout::new(w, h);
             let (m, (sw, sh)) = (metrics(h), l.state_size(w, h));

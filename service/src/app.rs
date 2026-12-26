@@ -628,7 +628,11 @@ impl App {
                 _ => Vec::new(),
             };
         }
-        let letter = |game: &Game| game.title.chars().next().map(|c| c.to_ascii_lowercase());
+        // The games that nothing knows are together at the end, as if they were one more letter.
+        let letter = |game: &Game| {
+            let first = game.name().chars().next().map(|c| c.to_ascii_lowercase());
+            first.filter(|_| !game.is_unknown())
+        };
         let here = self.games.get(self.game).map(letter);
         match key {
             Key::Up if self.tab > 0 => return self.change_tab(self.tab - 1),
@@ -894,7 +898,7 @@ impl App {
         };
 
         if let (View::Library, Some(version), Some(game)) = (self.view, self.version, self.games.get(self.game)) {
-            nodes.extend(versions::nodes(game.short_title(), self.versions().0, version, w, h));
+            nodes.extend(versions::nodes(&game.name(), self.versions().0, version, w, h));
         }
 
         let frame = &self.frame;
@@ -1267,6 +1271,29 @@ mod tests {
         d.has("tab=SNES focus=Rows query= games=12 game=Game 01");
         d.keys(&[Key::Back]);
         d.has("view=Pause");
+    }
+
+    #[test]
+    fn games_that_nothing_knows_are_one_more_letter() {
+        let mut d = Device::new("unknown");
+        fs::write(d.root.join("mistry/theme"), "rows").unwrap();
+        // A folder does as well as a zip here.
+        fs::create_dir_all(d.root.join("games/SNES/Others.zip")).unwrap();
+        for name in ["Others.zip/A demo", "Others.zip/B demo", "Zelda"] {
+            fs::write(d.root.join(format!("games/SNES/{name}.sfc")), b"x").unwrap();
+        }
+        d.app = App::new(d.root.clone());
+        d.handle(Input::Home { w: 1280, h: 720 });
+        d.keys(&[Key::Next]);
+        d.has("games=15 game=Zelda");
+        d.keys(&[Key::Next]);
+        d.has("game=A demo");
+        d.keys(&[Key::Next]);
+        d.has("game=B demo");
+        d.keys(&[Key::Previous]);
+        d.has("game=A demo");
+        d.keys(&[Key::Previous]);
+        d.has("game=Zelda");
     }
 
     #[test]

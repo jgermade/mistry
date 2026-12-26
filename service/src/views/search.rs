@@ -103,7 +103,7 @@ pub fn nodes(v: &Library, s: &Search, w: i32, h: i32) -> Vec<Node> {
             title_w -= 30;
             star(&mut out, x - 28, y + base.line / 2 - 9, 2, if on { INK } else { YELLOW });
         }
-        out.push(Node::text(left, y, m.base, if on { INK } else { WHITE }, base.fit(&game.title, title_w)));
+        out.push(Node::text(left, y, m.base, if on { INK } else { WHITE }, base.fit(&game.full_name(), title_w)));
     }
     if v.games.is_empty() && !s.query.is_empty() {
         out.push(Node::text(left, grid.top, m.base, GREY, "No games"));

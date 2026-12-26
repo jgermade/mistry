@@ -183,6 +183,46 @@ impl Game {
         &self.title[..end]
     }
 
+    /// The title as people write it, without tags. Files may have "_" where there was a space or a "&".
+    pub fn name(&self) -> String {
+        let title = without_first_tags(&self.title);
+        let end = title.char_indices().skip(1).find(|(_, c)| "([".contains(*c)).map_or(title.len(), |(i, _)| i);
+        let name = title[..end].replace(" _ ", " & ").replace('_', " ");
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if name.is_empty() {
+            self.title.clone()
+        } else {
+            name
+        }
+    }
+
+    /// What the title says of this version: region, revision, languages. What is between "[" and "]" tells apart files
+    /// of the same version, and is only in the list of versions.
+    pub fn tags(&self) -> Vec<&str> {
+        let (mut tags, mut inside, mut start) = (Vec::new(), 0, None);
+        for (i, c) in self.title.char_indices() {
+            match c {
+                '[' => inside += 1,
+                ']' if inside > 0 => inside -= 1,
+                '(' if inside == 0 => start = start.or(Some(i + 1)),
+                ')' if inside == 0 => tags.extend(start.take().map(|start| self.title[start..i].trim())),
+                _ => {}
+            }
+        }
+        tags.retain(|tag| !tag.is_empty());
+        tags
+    }
+
+    /// The name and the tags.
+    pub fn full_name(&self) -> String {
+        self.tags().iter().fold(self.name(), |name, tag| format!("{name} ({tag})"))
+    }
+
+    /// Nothing knows what it is: `Others.zip` is where such files are kept.
+    pub fn is_unknown(&self) -> bool {
+        self.path.starts_with("Others.zip/")
+    }
+
     fn exists(&self, root: &Path) -> bool {
         // The file, or the zip that holds it.
         self.system.folder(root).join(in_zip(&self.path).map_or(&*self.path, |(zip, _)| zip)).exists()
@@ -477,7 +517,7 @@ impl Covers {
         if let Some(name) = self.known.get(&game.path).filter(|name| self.folder.join(name).exists()) {
             return Some(name);
         }
-        let (wanted, own) = (plain(game.short_title()), region(&game.title));
+        let (wanted, own) = (plain(&game.name()), region(&game.title));
         let found = self.files.iter().filter(|(title, ..)| *title == wanted).filter_map(|(_, of, name)| {
             let rank = if of == own { 0 } else { 1 + ["EU", "US", "JP", ""].iter().position(|r| r == of)? };
             Some((rank, name))
@@ -641,13 +681,19 @@ pub fn plain(text: &str) -> String {
     out
 }
 
-/// What the versions of a game have in common: its title without the tags of the dump, such as
-/// the region, nor the ones a file may start with.
-pub fn group(title: &str) -> String {
+/// The title without the tags that it starts with.
+fn without_first_tags(title: &str) -> &str {
     let mut name = title.trim();
     while let Some(end) = name.strip_prefix('[').and_then(|rest| rest.find(']')) {
         name = name[end + 2..].trim_start();
     }
+    name
+}
+
+/// What the versions of a game have in common: its title without the tags of the dump, such as
+/// the region, nor the ones a file may start with.
+pub fn group(title: &str) -> String {
+    let name = without_first_tags(title);
     let name = plain(&name.split(['(', '[']).next().unwrap_or_default().replace('&', " and "));
     let name = name.trim_end();
     let name = name.strip_suffix(" the").or_else(|| name.strip_prefix("the ")).unwrap_or(name);
@@ -661,6 +707,28 @@ pub fn group(title: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn names_as_people_write_them() {
+        let game = |title: &str| Game { system: system("NES").unwrap(), title: title.into(), path: String::new() };
+        for (title, name, full) in [
+            ("Aladdin (USA) (Rev A)", "Aladdin", "Aladdin (USA) (Rev A)"),
+            ("Joe _ Mac [G_JMAC]", "Joe & Mac", "Joe & Mac"),
+            ("Back_to_the_future_23", "Back to the future 23", "Back to the future 23"),
+            ("Captain_Tsubasa_(J)", "Captain Tsubasa", "Captain Tsubasa (J)"),
+            ("Action52(Unl)", "Action52", "Action52 (Unl)"),
+            ("Lancer [Gley (J) [!][T+Rus (2013)]] (Japan)", "Lancer", "Lancer (Japan)"),
+            ("[hack] Mario (E) [!]", "Mario", "Mario (E)"),
+            ("[!]", "[!]", "[!]"),
+            ("(c) 1999", "(c) 1999", "(c) 1999 (c)"),
+            ("Pokémon (", "Pokémon", "Pokémon"),
+        ] {
+            let game = game(title);
+            assert_eq!((&*game.name(), &*game.full_name()), (name, full));
+        }
+        assert_eq!(game("Sonic (USA, Europe) (Rev 1) [!]").tags(), ["USA, Europe", "Rev 1"]);
+        assert!(game("Sonic").tags().is_empty());
+    }
 
     #[test]
     fn versions_of_a_game() {

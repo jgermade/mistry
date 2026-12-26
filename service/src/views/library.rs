@@ -98,6 +98,9 @@ pub fn header(v: &Library, w: i32, h: i32) -> Vec<Node> {
     out
 }
 
+/// Said of the games that nothing knows.
+pub const UNKNOWN: &str = "Not identified";
+
 /// Stands for the cover of a game that has none.
 pub fn tile(out: &mut Vec<Node>, game: &Game, r: Rect, m: &Metrics, mixed: bool) {
     let small = font(m.small);
@@ -109,7 +112,7 @@ pub fn tile(out: &mut Vec<Node>, game: &Game, r: Rect, m: &Metrics, mixed: bool)
         let name = small.fit(game.system.name, r.w - 12);
         out.push(Node::centred(r.x + r.w / 2, r.y + r.h - band + 3, m.small, WHITE, name));
     }
-    let lines = small.wrap(game.short_title(), r.w - 20, ((r.h - band) / small.line).clamp(1, 4) as usize);
+    let lines = small.wrap(&game.name(), r.w - 20, ((r.h - band) / small.line).clamp(1, 4) as usize);
     let top = r.y + (r.h - band - lines.len() as i32 * small.line) / 2;
     for (l, line) in lines.into_iter().enumerate() {
         out.push(Node::centred(r.x + r.w / 2, top + l as i32 * small.line, m.small, WHITE, line));
@@ -162,8 +165,11 @@ pub fn nodes(v: &Library, w: i32, h: i32, cover: impl Fn(&Game) -> Option<Arc<Im
     }
 
     let name = match v.games.get(v.selected) {
-        Some(game) if v.versions > 1 => format!("{}  \u{b7}  {} versions", game.title, v.versions),
-        Some(game) => game.title.clone(),
+        Some(game) => {
+            let versions = (v.versions > 1).then(|| format!("{} versions", v.versions));
+            let unknown = game.is_unknown().then(|| UNKNOWN.to_string());
+            [Some(game.full_name()), versions, unknown].into_iter().flatten().collect::<Vec<_>>().join("  \u{b7}  ")
+        }
         None => v.empty.to_string(),
     };
     let y = h - m.pad - small.line - m.pad / 2 - base.line;
