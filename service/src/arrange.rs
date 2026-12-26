@@ -157,6 +157,14 @@ fn all_in(zip: &mut Zip, games: &HashSet<(u32, u64)>) -> bool {
     })
 }
 
+/// What the other zips made here have, as a game may go from one to another.
+fn in_others(folder: &Path, path: &str) -> HashSet<(u32, u64)> {
+    let each = PLACES.iter().flat_map(|place| fs::read_dir(folder.join(place)).into_iter().flatten().flatten());
+    let all = each.map(|entry| entry.path()).chain(PLACES.map(|place| folder.join(format!("{place}.zip"))));
+    let zips = all.filter(|zip| *zip != folder.join(path)).filter_map(|zip| Zip::open(&zip));
+    zips.filter(|zip| zip.comment == MARK).flat_map(|zip| contents(&zip).collect::<Vec<_>>()).collect()
+}
+
 /// The next reading comes from the card, not from memory.
 fn forget_cached(file: &fs::File) {
     #[cfg(target_os = "linux")]
@@ -225,7 +233,12 @@ fn gather(sources: &mut Sources, order: &Order, step: &mut dyn FnMut()) -> io::R
         }
         match &mut before {
             Some(old) => {
-                if !all_in(old, &contents(&zip).collect()) {
+                let mut games: HashSet<_> = contents(&zip).collect();
+                let all = all_in(old, &games) || {
+                    games.extend(in_others(sources.folder, path));
+                    all_in(old, &games)
+                };
+                if !all {
                     return Err(refused(path, "the one there has games that the new one would not"));
                 }
             }
@@ -245,17 +258,13 @@ fn gather(sources: &mut Sources, order: &Order, step: &mut dyn FnMut()) -> io::R
 
 /// Deletes the zips made here that the new ones make useless: the other way of keeping the games.
 fn retire(folder: &Path, orders: &[Order]) -> io::Result<()> {
+    let new = orders.iter().filter_map(|order| Zip::open(&folder.join(&order.path)));
+    let games: HashSet<_> = new.flat_map(|zip| contents(&zip).collect::<Vec<_>>()).collect();
     for place in PLACES {
-        let new: Vec<&Order> = orders.iter().filter(|o| o.path.split(['/', '.']).next() == Some(place)).collect();
-        let games: HashSet<_> = new
-            .iter()
-            .filter_map(|order| Zip::open(&folder.join(&order.path)))
-            .flat_map(|zip| contents(&zip).collect::<Vec<_>>())
-            .collect();
         let one = format!("{place}.zip");
         let inside = fs::read_dir(folder.join(place)).into_iter().flatten().flatten();
         let old = inside.filter_map(|entry| Some(format!("{place}/{}", entry.file_name().to_str()?))).chain([one]);
-        for path in old.filter(|path| !new.iter().any(|order| order.path.eq_ignore_ascii_case(path))) {
+        for path in old.filter(|path| !orders.iter().any(|order| order.path.eq_ignore_ascii_case(path))) {
             let useless =
                 Zip::open(&folder.join(&path)).is_some_and(|mut zip| zip.comment == MARK && all_in(&mut zip, &games));
             if useless {
@@ -288,7 +297,16 @@ type Change<'a> = &'a dyn Fn(&mut Progress);
 pub fn run(root: &Path, system: &System, orders: &[Order], tell: &dyn Fn(Change)) {
     let folder = system.folder(root);
     let mut sources = Sources { folder: &folder, zips: HashMap::new() };
-    let mut whole = true;
+    // The ones refused, and how many were made by then: they may do once a later zip has what they lose.
+    let mut refused: Vec<(&Order, String, usize)> = Vec::new();
+    let mut count = 0;
+    let stop = |e: io::Error| {
+        let full = e.kind() == io::ErrorKind::StorageFull;
+        let why = if full { "there is not enough space on the SD card".into() } else { e.to_string() };
+        tell(&|progress| progress.failed = Some(why.clone()));
+    };
+    // Only about these files, so the others can go on.
+    let partial = |e: &io::Error| matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidData);
     for order in orders {
         let mut steps = 0;
         let made = gather(&mut sources, order, &mut || {
@@ -296,20 +314,31 @@ pub fn run(root: &Path, system: &System, orders: &[Order], tell: &dyn Fn(Change)
             tell(&|progress| progress.done += 1);
         });
         match made {
+            Ok(made) => {
+                count += made as usize;
+                tell(&|progress| progress.made += made as usize);
+            }
+            Err(e) if partial(&e) => {
+                tell(&|progress| progress.done += 2 * order.files.len() - steps);
+                refused.push((order, e.to_string(), count));
+            }
+            Err(e) => return stop(e),
+        }
+    }
+    let mut whole = true;
+    for (order, why, before) in refused {
+        let again = if count > before {
+            gather(&mut sources, order, &mut || ())
+        } else {
+            Err(io::ErrorKind::InvalidData.into())
+        };
+        match again {
             Ok(made) => tell(&|progress| progress.made += made as usize),
-            // Only about these files, so the others can go on.
-            Err(e) if matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::InvalidData) => {
+            Err(e) if partial(&e) => {
                 whole = false;
-                tell(&|progress| {
-                    progress.done += 2 * order.files.len() - steps;
-                    progress.refused.push(e.to_string());
-                });
+                tell(&|progress| progress.refused.push(why.clone()));
             }
-            Err(e) => {
-                let full = e.kind() == io::ErrorKind::StorageFull;
-                let why = if full { "there is not enough space on the SD card".into() } else { e.to_string() };
-                return tell(&|progress| progress.failed = Some(why.clone()));
-            }
+            Err(e) => return stop(e),
         }
     }
     if whole {
@@ -450,6 +479,24 @@ mod tests {
         fs::write(folder.join(PART), b"x").unwrap();
         clean(&root);
         assert_eq!(files(&folder), ["Modern.zip", "Originals", "Pack.zip", "old"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_game_may_go_from_one_zip_to_the_other() {
+        let (root, folder) = card("moved");
+        let [a, b, c] = [(77, "Pack.zip/a.pce", "A.pce"), (99, "Pack.zip/b.pce", "B.pce"), (55, "old/c.pce", "C.pce")];
+        let put = |zip: &str, g: (u32, &str, &str)| line(zip, g.0, g.1, g.2);
+        assert_eq!(arrange(&root, &[a, b].map(|g| put("Originals.zip", g)).concat()).made, 1);
+        // It is taken from the zip that is replaced, which has to wait for the other.
+        let moved = put("Modern.zip", (99, "Originals.zip/B.pce", "B.pce"));
+        let progress = arrange(&root, &[put("Originals.zip", a), put("Originals.zip", c), moved.clone()].concat());
+        assert_eq!((progress.made, progress.refused), (2, vec![]));
+        assert_eq!(names(&folder.join("Originals.zip")), ["A.pce", "C.pce"]);
+        assert_eq!(names(&folder.join("Modern.zip")), ["B.pce"]);
+        // Not if it is nowhere else.
+        assert_eq!(arrange(&root, &(put("Originals.zip", a) + &put("Modern.zip", b))).refused.len(), 1);
+        assert_eq!(names(&folder.join("Originals.zip")).len(), 2);
         fs::remove_dir_all(&root).unwrap();
     }
 

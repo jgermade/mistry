@@ -998,13 +998,14 @@ index 0000000..8f6c83f
 +}
 diff --git a/src/lib/MisterCovers.test.ts b/src/lib/MisterCovers.test.ts
 new file mode 100644
-index 0000000..9fe56ff
+index 0000000..dfb8f97
 --- /dev/null
 +++ b/src/lib/MisterCovers.test.ts
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,102 @@
 +import { describe, expect, it } from 'vitest';
++import type { MisterGame } from '../helpers/mister-library';
 +import { groupDatGames } from '../helpers/rom-grouping';
-+import { boxesByTitle, boxesFor, codeKey, gameFinder, parseFacts } from './MisterCovers';
++import { boxesByTitle, boxesFor, codeKey, gameFinder, namesakes, parseFacts } from './MisterCovers';
 +
 +const dat = (name: string, crc: string) => ({ name, fileName: `${name}.sfc`, size: 1, crc });
 +
@@ -1078,6 +1079,17 @@ index 0000000..9fe56ff
 +  });
 +});
 +
++describe('namesakes', () => {
++  it('are the game that a file with the same title is', () => {
++    const find = gameFinder(groupDatGames([dat('Greendog - The Beached Surfer Dude! (USA)', 'A1'), dat('Tetris (USA)', 'A2'), dat('Tetris Plus (USA)', 'A3')]));
++    const game = (title: string, crc: string): MisterGame => ({ title, crc, group: '', path: title, cover: null, facts: ['', '', '', ''] });
++    const same = namesakes([game('Greendog (U)', 'A1'), game('Greendog (U) [b1]', 'FF'), game('Blocks', 'A2'), game('Blocks (J)', 'A3')], find);
++    expect(same('Greendog (U) [b1]')?.group.title).toBe('Greendog - The Beached Surfer Dude!');
++    expect(same('Blocks [h1]')).toBeUndefined();
++    expect(same('Another')).toBeUndefined();
++  });
++});
++
 +describe('the pictures libretro has now', () => {
 +  const boxes = boxesByTitle(
 +    ['Named_Boxarts/Mercs (World) (En,Ja).png', 'Named_Boxarts/Bare Knuckle ~ Streets of Rage (USA).png', 'Named_Boxarts/Streets of Rage (Japan).png', 'Named_Snaps/Tetris (Japan).png', 'README.md'],
@@ -1094,10 +1106,10 @@ index 0000000..9fe56ff
 +});
 diff --git a/src/lib/MisterCovers.ts b/src/lib/MisterCovers.ts
 new file mode 100644
-index 0000000..d51b966
+index 0000000..bd1ddac
 --- /dev/null
 +++ b/src/lib/MisterCovers.ts
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,282 @@
 +import { coverFileNameOf, coverKeyOf, coversOf, pickCover, storableCoversOf, type PublishedCover } from '../helpers/rom-covers';
 +import { normalizeRomanNumerals, parseGameName, type DatGame, type GameGroup, type GameVariant } from '../helpers/rom-grouping';
 +import { regionsOf, type Region } from '../helpers/rom-regions';
@@ -1177,7 +1189,7 @@ index 0000000..d51b966
 +}
 +
 +/** Music put in a ROM with a tool, which is named after the game it is from. */
-+const isMusic = (game: Pick<MisterGame, 'inner'>) => /^VGM PLAYER/i.test(game.inner?.[1] ?? '');
++export const isMusic = (game: Pick<MisterGame, 'inner'>) => /^VGM PLAYER/i.test(game.inner?.[1] ?? '');
 +
 +/**
 + * Finds what a file is: by its checksum when it has one the catalogue knows, else by its name, else by the code inside.
@@ -1227,6 +1239,20 @@ index 0000000..d51b966
 +    const title = looseTitle(game.title);
 +    return byTitle.get(title) ?? byTight.get(tightTitle(game.title)) ?? byCode(game) ?? byStart.get(title);
 +  };
++}
++
++/**
++ * For the games nothing else tells, as bad dumps: "Greendog (U) [b1]" is the same as "Greendog (U)", which its
++ * checksum tells. By title, unless files with it are of several games.
++ */
++export function namesakes(games: readonly MisterGame[], find: (game: MisterGame) => Match | undefined): (title: string) => Match | undefined {
++  const known = new Map<string, Match | undefined>();
++  for (const game of games) {
++    const match = find(game);
++    const title = looseTitle(game.title);
++    if (match?.file && title) known.set(title, known.has(title) && known.get(title)?.group !== match.group ? undefined : { group: match.group, titled: true });
++  }
++  return (title) => known.get(looseTitle(title));
 +}
 +
 +/** The regions a name states, also in the short form of the old collections. */
@@ -1368,15 +1394,15 @@ index 0000000..d51b966
 +}
 diff --git a/src/lib/MisterPlans.ts b/src/lib/MisterPlans.ts
 new file mode 100644
-index 0000000..9094de8
+index 0000000..4ef4510
 --- /dev/null
 +++ b/src/lib/MisterPlans.ts
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,70 @@
 +import { DEFAULT_LAYOUT, isDisc, isModern, parseLayout, planOf, zipsOf, type Known, type Layout, type Plan } from '../helpers/mister-plan';
 +import type { MisterGame } from '../helpers/mister-library';
 +import type { Region } from '../helpers/rom-regions';
 +import type { Arranging } from './MisterAdapter';
-+import { cataloguesFor, codesFor, gameFinder, namesFor } from './MisterCovers';
++import { cataloguesFor, codesFor, gameFinder, isMusic, namesakes, namesFor, type Match } from './MisterCovers';
 +import type { StorageNode } from './StorageService';
 +
 +/** Works out the order for a system of a MiSTer. Files by themselves are read once to know what they are. */
@@ -1392,10 +1418,12 @@ index 0000000..9094de8
 +  }
 +  if (unread.length > 0) games = await node.misterGames(system);
 +  const find = gameFinder((await catalogues).flatMap((one) => one.catalogue), await codes);
++  const namesake = namesakes(games, find);
++  const sure = (match: Match | undefined) => (match?.file || match?.titled || match?.coded ? match : undefined);
 +  const first = new Map((await names).flatMap((all) => all.map((name) => [name, all[0]] as const)));
 +  const know = (game: MisterGame): Known | undefined => {
-+    const match = find(game);
-+    if (!match || (!match.file && !match.titled && !match.coded)) return undefined;
++    const match = sure(find(game)) ?? (isMusic(game) ? undefined : namesake(game.title));
++    if (!match) return undefined;
 +    const releases = match.group.variants.flatMap((variant) => variant.files.map((file) => file.fileName ?? file.name));
 +    return {
 +      game: match.group.title,
