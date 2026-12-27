@@ -42,6 +42,7 @@ extern char last_filename[1024];
 #define KEY_TIMEOUT   3000  // ms to answer a key
 #define REPEAT_FIRST  400
 #define REPEAT_NEXT   90
+#define BUSY_TIMEOUT  60000 // ms to make a game with a patch
 #define HOLD_TIME     500   // ms to press X for the lists
 #define LOAD_TIMEOUT  10000 // ms without reading anything of a game that is being loaded
 #define LOAD_STEP     60    // ms between two pictures of that screen
@@ -52,6 +53,7 @@ static Screen screen = SCREEN_NONE;
 static bool opening = false;        // asked for, nothing shown yet
 static bool requested = false;      // the request was sent
 static bool osd_shown = false;
+static bool busy = false;           // the service makes a game, and hears nothing meanwhile
 static bool home_wanted = true;     // open Home as soon as the menu core is idle
 static bool home_left = false;      // the player went from Home to the classic menu
 static unsigned long deadline = 0;  // of the answer being waited for
@@ -182,7 +184,7 @@ static void go_to_line(int to)
 static void close_screen(bool keep_picture = false)
 {
 	screen = SCREEN_NONE;
-	opening = requested = osd_shown = false;
+	opening = requested = osd_shown = busy = false;
 	deadline = 0;
 	if (!keep_picture)
 	{
@@ -274,6 +276,9 @@ static bool obey(const std::string &order)
 		return false;
 	}
 	if (screen == SCREEN_NONE) return false; // a late answer
+
+	busy = order == "busy";
+	if (busy) deadline = GetTimer(BUSY_TIMEOUT);
 
 	if (order == "screen")
 	{
@@ -393,6 +398,7 @@ static const char *key_name(uint32_t key)
 
 static void send_key(uint32_t key)
 {
+	if (busy) return;
 	static uint32_t held = 0;
 	static unsigned long repeat = 0;
 	// X has two meanings, so nothing is sent until it is released or held for long enough.

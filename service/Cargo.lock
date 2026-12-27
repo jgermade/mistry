@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "mistry"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "font8x8",
  "libc",

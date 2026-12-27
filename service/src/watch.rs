@@ -1,6 +1,7 @@
 //! Tells whether something changed in the folders of a system, so that they are read only then.
 //! Nothing runs meanwhile: the kernel keeps the news until they are asked for.
 
+#[cfg(not(target_os = "linux"))]
 use std::path::PathBuf;
 
 #[cfg(target_os = "linux")]

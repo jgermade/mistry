@@ -61,6 +61,8 @@ pub enum Input {
         w: i32,
         h: i32,
     },
+    /// The game that was chosen cannot be started.
+    NotMade,
     /// How much of the game was read, out of 100. None while it did not start.
     Progress(Option<i32>),
     Key(Key),
@@ -83,7 +85,8 @@ pub enum Effect {
     Close,
     Classic,
     Exit,
-    Load(PathBuf),
+    /// Make what the main program has to load, which takes a while with a patch, and load it.
+    Load(Choice),
     /// Slots count from 0.
     SaveState(usize),
     LoadState(usize),
@@ -242,15 +245,13 @@ struct Starting {
 }
 
 /// How long after choosing a game a core that waits for one can be the one of that game.
-const STARTS_IN: Duration = Duration::from_secs(30);
+const STARTS_IN: Duration = Duration::from_secs(60);
 
 /// Covers kept in memory; past this, everything is dropped and loaded again.
 const COVER_LIMIT: usize = 150;
 
 pub struct App {
     root: PathBuf,
-    /// Where what is to be loaded is made.
-    made: PathBuf,
     view: View,
     /// Home has no game to go back to.
     home: bool,
@@ -312,7 +313,6 @@ impl App {
         App {
             theme,
             root,
-            made: std::env::temp_dir(),
             view: View::Closed,
             home: false,
             style,
@@ -414,6 +414,12 @@ impl App {
                 }
                 self.reset((w, h), false);
                 self.advance(At::Waiting(0))
+            }
+            Input::NotMade => {
+                self.starting = None;
+                self.view = View::Library;
+                self.compositor = None;
+                self.show()
             }
             Input::Progress(done) => match (self.view, self.starting.as_ref().map(|s| (s.at, done))) {
                 (View::Loading, Some((_, Some(done)))) => self.advance(At::Reading(done)),
@@ -816,19 +822,12 @@ impl App {
 
     fn launch(&mut self, choice: Option<Choice>) -> Vec<Effect> {
         let Some(choice) = choice else { return Vec::new() };
-        let path = match choice.launcher(&self.root, &self.made) {
-            Ok(path) => path,
-            Err(e) => {
-                eprintln!("cannot write the launch file: {e}");
-                return Vec::new();
-            }
-        };
         if let Err(e) = library::remember(&self.root, &choice.game) {
             eprintln!("cannot save the recent games: {e}");
         }
         let versions = self.title_of(&choice.game).map(|title| title.all().cloned().collect());
         let versions = versions.unwrap_or(vec![choice.game.clone()]);
-        let (title, game) = (choice.title(), choice.game);
+        let (title, game) = (choice.title(), choice.game.clone());
         // The cover of the list does until a larger one is read.
         let (w, h) = loading::cover_size(self.size.0, self.size.1);
         let known = self.covers.get(&cover_id(&game)).cloned().flatten();
@@ -839,7 +838,7 @@ impl App {
         (self.frame, self.compositor, self.on_screen) = (None, None, false);
         let mut effects = self.advance(At::Leaving);
         effects.push(read);
-        effects.extend(self.close(Effect::Load(path)));
+        effects.extend(self.close(Effect::Load(choice)));
         effects
     }
 
@@ -1449,7 +1448,8 @@ mod tests {
         d.keys(&[Key::Down]);
         d.has("focus=Games");
         match &d.keys(&[Key::Select])[..] {
-            [Effect::Screen(_), .., Effect::Load(path)] => {
+            [Effect::Screen(_), .., Effect::Load(choice)] => {
+                let path = choice.launcher(&d.root, &d.root).unwrap();
                 assert!(fs::read_to_string(path).unwrap().contains("<rbf>_Console/"))
             }
             other => panic!("{other:?}"),
@@ -1766,8 +1766,8 @@ mod tests {
     #[test]
     fn a_patch_is_one_more_way_to_play() {
         let mut d = Device::new("patch");
-        d.app.made = d.root.join("made");
-        fs::create_dir(&d.app.made).unwrap();
+        let made = d.root.join("made");
+        fs::create_dir(&made).unwrap();
         let mut zip = crate::zip::Writer::new(Vec::new());
         for name in ["Zelda (USA).sfc", "Zelda (Europe).sfc"] {
             zip.add(name, &crate::zip::Packed::plain(name.into())).unwrap();
@@ -1789,8 +1789,9 @@ mod tests {
         assert!(all.contains(&"Zelda (USA)".into()) && all.contains(&"Zelda (USA) + Blue & Red".into()), "{all:?}");
 
         // Only when it is chosen, and then it is what starts.
+        let root = d.root.clone();
         let started = |effects: Vec<Effect>| match &effects[..] {
-            [.., Effect::Load(mgl)] => fs::read_to_string(mgl).unwrap(),
+            [.., Effect::Load(choice)] => fs::read_to_string(choice.launcher(&root, &made).unwrap()).unwrap(),
             other => panic!("{other:?}"),
         };
         assert!(!started(d.keys(&[Key::Select])).contains("Blue"));
@@ -1799,7 +1800,7 @@ mod tests {
         let (from, to) = (d.app.version.unwrap(), all.iter().position(|title| title.ends_with("Red")).unwrap());
         d.keys(&vec![Key::Down; (to + all.len() - from) % all.len()]);
         let mgl = started(d.keys(&[Key::Select]));
-        let made = d.root.join("made/mistry-patched/Zelda (USA) + Blue & Red.sfc");
+        let made = made.join("mistry-patched/Zelda (USA) + Blue & Red.sfc");
         assert!(mgl.contains(&made.to_string_lossy().replace('&', "&amp;")), "{mgl}");
         let after = fs::read(&made).unwrap();
         assert_eq!((&after[..3], &after[3..]), (&b"new"[..], &before[3..]));
@@ -1813,10 +1814,15 @@ mod tests {
         d.keys(&[Key::Down, Key::Select]);
         d.has("game=Zelda");
 
-        // A broken one starts nothing.
+        // With a broken one, back to the list.
         fs::write(&place, b"PATCH").unwrap();
         let broken = d.app.versions().0.swap_remove(to);
-        assert_eq!(d.app.launch(Some(broken)), []);
+        assert!(broken.launcher(&d.root, &d.root).is_err());
+        d.app.launch(Some(broken));
+        d.has("view=Closed");
+        assert!(matches!(d.handle(Input::NotMade)[..], [Effect::Screen(_), ..]));
+        d.has("view=Library");
+        assert!(matches!(d.handle(Input::Loading { w: 1280, h: 720 })[..], [Effect::Close]));
     }
 
     #[test]

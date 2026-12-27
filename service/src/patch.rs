@@ -9,9 +9,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::library::System;
-use crate::zip::{crc_of, MOST};
+use crate::xdelta;
+use crate::zip::{crc_of, HEAD, MOST};
 
-const FORMATS: [&str; 3] = ["ips", "bps", "ups"];
+const FORMATS: [&str; 4] = ["ips", "bps", "ups", "xdelta"];
 /// It ends up in the name of the saves, after the one of the game.
 const NAME: usize = 60;
 
@@ -21,6 +22,8 @@ pub const NOT_A_PATCH: Wrong = "not-a-patch";
 pub const DAMAGED: Wrong = "damaged";
 pub const OTHER_GAME: Wrong = "wrong-source";
 pub const NOTHING: Wrong = "unchanged";
+/// In a way that is not read here, and that is rare.
+pub const COMPRESSED: Wrong = "compressed";
 
 fn folder(root: &Path, system: &System) -> PathBuf {
     root.join("mistry/patches").join(system.id)
@@ -78,15 +81,95 @@ fn format(patch: &[u8]) -> Option<&'static str> {
         [b'P', b'A', b'T', b'C', b'H', ..] => Some("ips"),
         [b'B', b'P', b'S', b'1', ..] if long => Some("bps"),
         [b'U', b'P', b'S', b'1', ..] if long => Some("ups"),
+        _ if patch.starts_with(xdelta::MAGIC) => Some("xdelta"),
         _ => None,
     }
 }
 
-/// The game with a patch.
+/// The game with a patch. All but IPS know which game they are for: some are for the file of a copier, with a header that
+/// most tools leave empty.
 pub fn apply(game: &[u8], patch: &[u8]) -> Result<Vec<u8>, Wrong> {
+    let out = apply_to(game, patch);
+    if out == Err(OTHER_GAME) && game.len().is_multiple_of(1024) {
+        if let Ok(out) = apply_to(&with_header(game), patch) {
+            return Ok(out.get(HEAD..).ok_or(DAMAGED)?.to_vec());
+        }
+    }
+    out
+}
+
+fn with_header(game: &[u8]) -> Vec<u8> {
+    [&[0; HEAD], game].concat()
+}
+
+/// An IPS that was made for the file of a copier, for the game without its header. Without `sure`, only if that is what
+/// shows. None when there is nothing to change.
+pub fn without_header(system: &System, game: &[u8], patch: &[u8], sure: bool) -> Option<Vec<u8>> {
+    if !has_copiers(system) || format(patch) != Some("ips") {
+        return None;
+    }
+    let moved = ips(&with_header(game), patch)?.split_off(HEAD);
+    // Most tools that change a game leave its sum right.
+    if !sure && (!is_right(&moved) || ips(game, patch).is_none_or(|out| is_right(&out))) {
+        return None;
+    }
+    Some(make_ips(game, &moved))
+}
+
+fn has_copiers(system: &System) -> bool {
+    system.id == "SNES"
+}
+
+/// Whether the sum that a Super Nintendo game says is the one it has. It is in one of these places, with its opposite.
+fn is_right(game: &[u8]) -> bool {
+    let add = |part: &[u8]| part.iter().fold(0u16, |sum, byte| sum.wrapping_add(*byte as u16));
+    // What is after the largest half that fits is there as many times as it takes to fill another one.
+    let half = if game.is_empty() { return false } else { 1 << game.len().ilog2() };
+    let (first, rest) = game.split_at(half);
+    let times = if rest.is_empty() { 0 } else { half / rest.len().next_power_of_two() };
+    let sum = add(first).wrapping_add(add(rest).wrapping_mul(times as u16));
+    [0x7FDC, 0xFFDC, 0x40FFDC].iter().any(|at| {
+        let word = |at: usize| Some(u16::from_le_bytes(game.get(at..at + 2)?.try_into().ok()?));
+        word(*at).zip(word(at + 2)).is_some_and(|(opposite, said)| opposite == !said && said == sum)
+    })
+}
+
+/// What turns one into the other.
+fn make_ips(before: &[u8], after: &[u8]) -> Vec<u8> {
+    let mut out = b"PATCH".to_vec();
+    let same = |at: usize| before.get(at) == Some(&after[at]);
+    let mut at = 0;
+    while at < after.len() {
+        if same(at) {
+            at += 1;
+            continue;
+        }
+        // A place that is written like the end of the patch cannot be used.
+        let start = if at == big(b"EOF") { at - 1 } else { at };
+        let mut end = at + 1;
+        // A few that are the same cost less than another piece.
+        while end < after.len() && end - start < 0xFFFF && (end..after.len().min(end + 5)).any(|at| !same(at)) {
+            end += 1;
+        }
+        out.extend(&(start as u32).to_be_bytes()[1..]);
+        out.extend(((end - start) as u16).to_be_bytes());
+        out.extend(&after[start..end]);
+        at = end;
+    }
+    out.extend(b"EOF");
+    if after.len() < before.len() {
+        out.extend(&(after.len() as u32).to_be_bytes()[1..]);
+    }
+    out
+}
+
+fn apply_to(game: &[u8], patch: &[u8]) -> Result<Vec<u8>, Wrong> {
     let format = format(patch).ok_or(NOT_A_PATCH)?;
     if format == "ips" {
         return ips(game, patch).ok_or(DAMAGED);
+    }
+    if format == "xdelta" {
+        return xdelta::apply(game, patch);
     }
     // These end with the CRC32 of the game, of the result and of the patch.
     let (body, sums) = patch.split_at(patch.len() - 12);
@@ -381,6 +464,66 @@ pub mod tests {
             assert_eq!(Reader { data: &number(value), at: 0 }.number(), Some(value));
         }
         assert_eq!(Reader { data: &[0x7F; 40], at: 0 }.number(), None);
+    }
+
+    #[test]
+    fn the_ones_for_the_file_of_a_copier() {
+        let snes = system("SNES").unwrap();
+        // One and a half: the second part counts twice.
+        let mut game: Vec<u8> = (0..0xC000u32).map(|i| ((i * 7) >> 3) as u8).collect();
+        let seal = |game: &mut [u8]| {
+            game[0x7FDC..0x7FE0].copy_from_slice(&[0xFF, 0xFF, 0, 0]);
+            let sum = |part: &[u8]| part.iter().map(|b| *b as u32).sum::<u32>();
+            let sum = (sum(&game[..0x8000]) + 2 * sum(&game[0x8000..])) as u16;
+            game[0x7FDC..0x7FDE].copy_from_slice(&(!sum).to_le_bytes());
+            game[0x7FDE..0x7FE0].copy_from_slice(&sum.to_le_bytes());
+        };
+        seal(&mut game);
+        assert!(is_right(&game) && !is_right(&game[1..]) && !is_right(&[]));
+        let mut after = game.clone();
+        after[0x9000..0x9003].copy_from_slice(b"abc");
+        after.extend([5; 0x4000]);
+        let after = {
+            let sum = after.iter().fold(0u32, |sum, b| sum + *b as u32);
+            let sum = (sum - after[0x7FDC..0x7FE0].iter().map(|b| *b as u32).sum::<u32>() + 0x1FE) as u16;
+            after[0x7FDC..0x7FDE].copy_from_slice(&(!sum).to_le_bytes());
+            after[0x7FDE..0x7FE0].copy_from_slice(&sum.to_le_bytes());
+            after
+        };
+        assert!(is_right(&after));
+        let right = make_ips(&game, &after);
+        assert_eq!(apply(&game, &right), Ok(after.clone()));
+        assert_eq!(without_header(snes, &game, &right, false), None);
+        // The same with everything moved, and a byte in the header, that goes away.
+        let for_copier = make_ips(&with_header(&game), &[&[9; 1][..], &[0; HEAD - 1], &after].concat());
+        assert_ne!(apply(&game, &for_copier), Ok(after.clone()));
+        let turned = without_header(snes, &game, &for_copier, false).unwrap();
+        assert_eq!(apply(&game, &turned), Ok(after.clone()));
+        assert_eq!(without_header(system("GBA").unwrap(), &game, &for_copier, true), None);
+        // When nothing shows it, somebody has to say it.
+        let other = ips_of(&[(HEAD + 3, b"x")]);
+        assert_eq!(without_header(snes, &game, &other, false), None);
+        assert_eq!(without_header(snes, &game, &other, true), Some(ips_of(&[(3, b"x")])));
+
+        // The others say it themselves.
+        let mut body = b"UPS1".to_vec();
+        let (size, at) = (number(game.len() + HEAD), number(HEAD + 3));
+        body.extend([size.clone(), size, at, vec![0x11, 0]].concat());
+        let mut want = game.clone();
+        want[3] ^= 0x11;
+        let patch = sealed(body, &with_header(&game), &with_header(&want));
+        assert_eq!(apply(&game, &patch), Ok(want));
+        assert_eq!(apply(&after, &patch), Err(OTHER_GAME));
+    }
+
+    #[test]
+    fn an_ips_of_two_games() {
+        let before: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
+        let mut after = before[..4_900_000].to_vec();
+        after[big(b"EOF")] ^= 1;
+        after[10..80_000].fill(3);
+        assert_eq!(ips(&before, &make_ips(&before, &after)), Some(after.clone()));
+        assert_eq!(ips(&after, &make_ips(&after, &before)), Some(before));
     }
 
     #[test]

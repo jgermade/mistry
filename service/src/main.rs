@@ -10,6 +10,7 @@ mod install;
 mod library;
 mod link;
 mod logos;
+mod lzma;
 mod nes;
 mod patch;
 mod remote;
@@ -21,6 +22,7 @@ mod states;
 mod views;
 mod watch;
 mod web;
+mod xdelta;
 mod zip;
 
 use std::collections::VecDeque;
@@ -412,7 +414,22 @@ fn session(
                         }
                     });
                 }
-                Effect::Load(path) => link::send(&mut client, format!("launch\t{}", path.display()).as_bytes())?,
+                Effect::Load(choice) => {
+                    // The main program waits for as long as it takes.
+                    link::send(&mut client, b"busy")?;
+                    from_main = false;
+                    match choice.launcher(Path::new(ROOT), &env::temp_dir()) {
+                        Ok(path) => link::send(&mut client, format!("launch\t{}", path.display()).as_bytes())?,
+                        Err(e) => {
+                            eprintln!("cannot start {:?}: {e}", choice.title());
+                            effects.extend(app.handle(Input::NotMade));
+                            from_main = true;
+                        }
+                    }
+                    if trace {
+                        eprintln!("{name:?} made in {:.1} ms", ms(start.elapsed()));
+                    }
+                }
                 Effect::Scan(system) => {
                     let _ = workers.library.send(system);
                 }

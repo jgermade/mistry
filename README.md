@@ -10,7 +10,7 @@ makes zips with each game and its versions, leaving the files they come from as 
 
 ## Install
 
-There is only a [test version](https://github.com/jgermade/mistry/releases/tag/v0.1.6) for now.
+There is only a [test version](https://github.com/jgermade/mistry/releases/tag/v0.1.7) for now.
 
 1. Copy the `downloader_mistry.ini` of that page to the root of the SD card, next to `downloader.ini`.
 2. Run `update_all` or `update` from the Scripts menu. Nothing changes yet: Mistry is installed, but off.
@@ -31,10 +31,13 @@ so Back works and pages can be saved as bookmarks. EU, US and JP choose the cove
 Favourites and lists are in the classic menu too, by system, in `Favourites` and `Lists`. They are launch files in `_Favourites` and
 `_Lists`, on the SD card, and work with Mistry off as well. Mistry only changes and deletes the ones that it wrote.
 
-A patch (IPS, BPS or UPS) goes with a game: add it on the game's page, for the version that is open. On the TV, A still starts the game as
+A patch (IPS, BPS, UPS or xdelta) goes with a game: add it on the game's page, for the version that is open. On the TV, A still starts the game as
 it is, and Y offers the patches with the versions. Mistry makes the patched game in memory each time, so the one on
-the card never changes, and its saves have a name of their own. IPS patches do not say which version they are for. The ones for
-Super Nintendo have to be made for a game without the header of a copier. Discs, arcade and Neo Geo games cannot be patched.
+the card never changes, and its saves have a name of their own. IPS patches do not say which version they are for.
+Some for Super Nintendo were made for a file with the header of a copier: Mistry notices most of them, and there is a box to
+tick for the rest. Discs, arcade and Neo Geo games cannot be patched.
+
+While a game is read, the TV shows its cover, its name and how much is left.
 
 Turning it on adds one line to `MiSTer.ini`, `main=mistry/MiSTer_mistry`; turning it off takes it away. The stock
 program is never replaced, and starts by itself if Mistry's files are missing. Only `MiSTer.ini` is changed: the

@@ -196,8 +196,25 @@ pub fn cartridge(name: &str, data: Vec<u8>) -> Vec<u8> {
     match in_place(&data) {
         Some(game) if may_be_mega_drive(name) => game,
         _ if header_length(name, data.len() as u64) == HEAD => data[HEAD..].to_vec(),
+        _ if may_be_nintendo_64(name) => big_endian(data),
         _ => data,
     }
+}
+
+fn may_be_nintendo_64(name: &str) -> bool {
+    let extension = name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+    ["n64", "v64", "z64"].contains(&extension.as_str())
+}
+
+/// Some copiers of Nintendo 64 games wrote the bytes of each word in another order. The core knows by how they start, but a
+/// patch does not.
+fn big_endian(mut data: Vec<u8>) -> Vec<u8> {
+    match data.get(..4) {
+        Some([0x37, 0x80, 0x40, 0x12]) => data.as_chunks_mut::<2>().0.iter_mut().for_each(|pair| pair.reverse()),
+        Some([0x40, 0x12, 0x37, 0x80]) => data.as_chunks_mut::<4>().0.iter_mut().for_each(|word| word.reverse()),
+        _ => {}
+    }
+    data
 }
 
 impl Sums {
@@ -630,6 +647,19 @@ fn inflate(data: &[u8], limit: usize) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn nintendo_64_games_get_their_bytes_in_order() {
+        let right = [0x80, 0x37, 0x12, 0x40, 1, 2, 3, 4].to_vec();
+        for other in [
+            [0x37, 0x80, 0x40, 0x12, 2, 1, 4, 3],
+            [0x40, 0x12, 0x37, 0x80, 4, 3, 2, 1],
+            [0x80, 0x37, 0x12, 0x40, 1, 2, 3, 4],
+        ] {
+            assert_eq!(cartridge("a.N64", other.to_vec()), right);
+        }
+        assert_eq!(cartridge("a.gba", vec![0x37, 0x80, 0x40, 0x12]), [0x37, 0x80, 0x40, 0x12]);
+    }
 
     #[test]
     fn sums_of_nes_games_without_what_is_not_the_game() {

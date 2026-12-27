@@ -374,7 +374,8 @@ impl Site {
             ("POST", "favourite") => self.mark(path, request.query.get("on").is_some_and(|on| on == "true")),
             ("POST", "patch") => {
                 let name = request.query.get("name").map_or("", String::as_str);
-                self.add_patch(path, name, body, request.length)
+                let header = request.query.get("header").is_some_and(|header| header == "true");
+                self.add_patch(path, name, header, body, request.length)
             }
             ("DELETE", "patch") => self.remove_patch(path, request.query.get("name").map_or("", String::as_str)),
             ("GET", "zip") => self.zip(path),
@@ -554,8 +555,16 @@ impl Site {
         Ok((game, sums.ok_or_else(unknown)?.content()))
     }
 
-    /// Keeps a patch for a game, if it can be used with it. The game stays as it is.
-    fn add_patch(&self, path: &str, name: &str, body: &mut impl Read, length: Option<u64>) -> Result<Reply, Reply> {
+    /// Keeps a patch for a game, if it can be used with it. The game stays as it is. `header` is for one that was made
+    /// for the file of a copier.
+    fn add_patch(
+        &self,
+        path: &str,
+        name: &str,
+        header: bool,
+        body: &mut impl Read,
+        length: Option<u64>,
+    ) -> Result<Reply, Reply> {
         let length = length.ok_or_else(|| Reply::error(411, "how long is it?"))?;
         if length > zip::MOST {
             return Err(Reply::error(413, patch::NOT_A_PATCH));
@@ -568,6 +577,7 @@ impl Site {
         }
         let file = patch::file_name(name, &patch).ok_or_else(|| Reply::error(400, patch::NOT_A_PATCH))?;
         let before = game.read(&self.root)?;
+        let patch = patch::without_header(game.system, &before, &patch, header).unwrap_or(patch);
         let after = patch::apply(&before, &patch).map_err(|wrong| Reply::error(400, wrong))?;
         if after == before {
             return Err(Reply::error(400, patch::NOTHING));
@@ -1288,6 +1298,13 @@ mod tests {
             assert_eq!(client.change("DELETE", &format!("{call}&name=Blue.ips"), b""), 200);
             assert!(!client.get("/api/games?path=SNES").1.contains("patches"));
         }
+        // One that was made for the file of a copier is kept as it has to be.
+        let moved = crate::patch::tests::ips_of(&[(512 + 1, b"x")]);
+        assert_eq!(client.change("POST", "/api/patch?path=SNES/Zelda.sfc&name=Old&header=true", &moved), 200);
+        let place =
+            fs::read_dir(root.join("mistry/patches/SNES")).unwrap().next().unwrap().unwrap().path().join("Old.ips");
+        assert_eq!(fs::read(place).unwrap(), crate::patch::tests::ips_of(&[(1, b"x")]));
+        assert_eq!(client.change("DELETE", "/api/patch?path=SNES/Zelda.sfc&name=Old.ips", b""), 200);
         assert_eq!(client.change("POST", "/api/patch?path=SNES/none.sfc&name=a", &blue), 404);
         assert_eq!(fs::read(root.join("games/SNES/Zelda.sfc")).unwrap(), b"abcdef");
         assert_eq!(fs::read_dir(root.join("mistry/patches/SNES")).unwrap().count(), 0);
