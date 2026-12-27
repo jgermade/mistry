@@ -32,7 +32,7 @@ impl Crc {
     }
 }
 
-fn crc_of(data: &[u8]) -> u32 {
+pub fn crc_of(data: &[u8]) -> u32 {
     let mut crc = Crc::new();
     crc.add(data);
     crc.value()
@@ -191,7 +191,21 @@ fn in_place(data: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
+/// A game as patches are made for: with its bytes in place and without the header of a copier.
+pub fn cartridge(name: &str, data: Vec<u8>) -> Vec<u8> {
+    match in_place(&data) {
+        Some(game) if may_be_mega_drive(name) => game,
+        _ if header_length(name, data.len() as u64) == HEAD => data[HEAD..].to_vec(),
+        _ => data,
+    }
+}
+
 impl Sums {
+    /// What tells a game from others, whatever tools did to its file.
+    pub fn content(&self) -> u32 {
+        self.bare.unwrap_or(self.crc)
+    }
+
     /// Of a NES game, for which it has to be whole. `code` has the CRC32 without what is repeated.
     fn of_nes(crc: u32, data: &[u8]) -> Option<Sums> {
         let bodies = nes::bodies(data)?;
@@ -369,7 +383,7 @@ impl Packed {
     }
 
     /// What it has inside, if it is what its CRC32 says.
-    fn unpacked(&self) -> Option<Cow<'_, [u8]>> {
+    pub fn unpacked(&self) -> Option<Cow<'_, [u8]>> {
         let data = match self.method {
             0 => Cow::Borrowed(&self.data[..]),
             8 if self.size <= MOST => Cow::Owned(inflate(&self.data, self.size as usize)?),

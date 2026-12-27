@@ -4,7 +4,7 @@
 #   mistry.sh                          asks what to do
 #   mistry.sh on|off|status
 #   mistry.sh pin                      the address and PIN of the web page
-#   mistry.sh uninstall [--all]        --all also deletes covers, favourites, lists and settings
+#   mistry.sh uninstall [--all]        --all also deletes covers, favourites, lists, patches and settings
 #
 # Games, saves and save states are never touched.
 set -u
@@ -60,7 +60,7 @@ uninstall() {
   rm -f $DIR/MiSTer_mistry $DIR/mistry $DIR/LICENSE.txt $DIR/licenses.txt $FAT/downloader_mistry.ini
   rm -rf $DIR/web
   if [ "${1:-}" = --all ]; then
-    rm -rf $DIR/lists $DIR/library $DIR/covers $DIR/zips $DIR/index $DIR/states
+    rm -rf $DIR/lists $DIR/patches $DIR/library $DIR/covers $DIR/zips $DIR/index $DIR/states
     rm -f $DIR/{favourites,shortcuts,recents,pause_style,theme,web_enabled,web_pin,web_domain,web_key,web_key.pub,MiSTer.ini}
   fi
   rmdir $DIR 2>/dev/null
@@ -86,7 +86,7 @@ menu() {
     pin) ask --msgbox "$("$DIR/mistry" pin)" 8 60 ;;
     uninstall)
       ask --defaultno --yesno "Uninstall Mistry?\n\nGames, saves and save states are not touched." 9 60 || return 0
-      ask --defaultno --yesno "Also delete covers, favourites, lists and settings?\n\nChoose No to keep them for another time." 9 60 && all=--all
+      ask --defaultno --yesno "Also delete covers, favourites, lists, patches and settings?\n\nChoose No to keep them for another time." 9 60 && all=--all
       clear
       uninstall $all ;;
   esac

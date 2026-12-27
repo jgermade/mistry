@@ -378,10 +378,10 @@ index 0000000..726ac26
 +});
 diff --git a/src/helpers/mister-library.ts b/src/helpers/mister-library.ts
 new file mode 100644
-index 0000000..5777b84
+index 0000000..6727a19
 --- /dev/null
 +++ b/src/helpers/mister-library.ts
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,295 @@
 +import { isModern } from './mister-plan';
 +import type { WizardGame, WizardNode } from './wizard-tree';
 +
@@ -406,6 +406,8 @@ index 0000000..5777b84
 +  favourite?: true;
 +  /** The lists of the player that it is in. */
 +  lists?: string[];
++  /** The files of the patches that the TV offers with it. */
++  patches?: string[];
 +}
 +
 +/** The lists of the player with games of a system, by the paths of their games. */
@@ -674,6 +676,102 @@ index 0000000..5777b84
 +  } catch {
 +    // Only for a page that is loaded again.
 +  }
++}
+diff --git a/src/helpers/mister-patches.test.ts b/src/helpers/mister-patches.test.ts
+new file mode 100644
+index 0000000..8862412
+--- /dev/null
++++ b/src/helpers/mister-patches.test.ts
+@@ -0,0 +1,45 @@
++import { describe, expect, it } from 'vitest';
++import type { MisterGame } from './mister-library';
++import { canPatch, patchesOf, patchNameOf, versionFor } from './mister-patches';
++import { bytes, makeUps } from './patch.test-helper';
++
++const game = (path: string, more: Partial<MisterGame> = {}): MisterGame => ({
++  title: path.split('/').at(-1)!.replace(/\.\w+$/, ''), group: 'a', path, crc: null, cover: null, facts: ['', '', '', ''], ...more,
++});
++
++describe('patches of a MiSTer', () => {
++  it('lists each once, though the main version is twice in its zip', () => {
++    const main = game('Originals.zip/A (USA).md', { crc: '1', main: true, patches: ['Blue.ips'] });
++    const files = [main, game('Originals.zip/Versions/A/A (USA).md', { crc: '1', patches: ['Blue.ips'] }), game('Mods.zip/A [h].md', { crc: '2', patches: ['Red v1.1.bps'] })];
++    expect(patchesOf({ files, main }).map(({ name, file, version }) => [name, file, version.path])).toEqual([
++      ['Blue', 'Blue.ips', main.path],
++      ['Red v1.1', 'Red v1.1.bps', 'Mods.zip/A [h].md'],
++    ]);
++  });
++
++  it('takes the version that the patch says', () => {
++    const rom = bytes('123456789');
++    const files = [game('a.md', { crc: '00000001' }), game('b.md', { crc: 'CBF43926' }), game('c.nes', { crc: '2', bare: 'CBF43926' })];
++    const ups = makeUps(rom, bytes('123406789'));
++    expect(versionFor({ files }, files[0], ups)).toBe(files[1]);
++    expect(versionFor({ files: [files[0], files[2]] }, files[0], ups)).toBe(files[2]);
++    expect(versionFor({ files: [files[0]] }, files[0], ups)).toBe(files[0]);
++    expect(versionFor({ files }, files[0], bytes('PATCH', 'EOF'))).toBe(files[0]);
++    expect(versionFor({ files }, files[0], bytes('rubbish'))).toBe(files[0]);
++  });
++
++  it('names them by what they change', () => {
++    const name = (file: string, title: string) => patchNameOf(file, { title });
++    expect(name('OutRun Pyron CH_Patch.ips', 'OutRun (USA, Europe)')).toBe('Pyron CH');
++    expect(name('Golden_Axe - Pyron v2.ips', 'Golden Axe (World)')).toBe('Pyron v2');
++    expect(name('GoldenAxe2_Pyron.ips', 'Golden Axe II (World)')).toBe('GoldenAxe2 Pyron');
++    expect(name('Sonic.ips', 'Sonic (USA)')).toBe('Sonic');
++    expect(name('patch.ips', 'Sonic (USA)')).toBe('patch');
++  });
++
++  it('is only for cartridges', () => {
++    expect(canPatch('SNES', game('a.sfc'))).toBe(true);
++    expect(canPatch('TGFX16', game('a.cue'))).toBe(false);
++    expect(canPatch('PSX', game('a.exe'))).toBe(false);
++  });
++});
+diff --git a/src/helpers/mister-patches.ts b/src/helpers/mister-patches.ts
+new file mode 100644
+index 0000000..e3044c6
+--- /dev/null
++++ b/src/helpers/mister-patches.ts
+@@ -0,0 +1,39 @@
++import { crcHex, modNameOf, parsePatch } from './patch';
++import { plainTitle, versionsOf, type MisterGame, type MisterGroup } from './mister-library';
++
++/** A patch that the TV offers with a version of a game. */
++export interface MisterPatch {
++  file: string;
++  name: string;
++  version: MisterGame;
++}
++
++/** Discs are read in pieces and the arcade games are a set of files, so only cartridges are patched. */
++export const canPatch = (system: string, game: Pick<MisterGame, 'path'>): boolean =>
++  !['MegaCD', 'Saturn', 'PSX', 'NEOGEO', 'NeoGeo-CD', '_Arcade'].includes(system) && !/\.(cue|chd|iso)$/i.test(game.path);
++
++export const patchesOf = (group: Pick<MisterGroup, 'files' | 'main'>): MisterPatch[] => {
++  const { own, mods } = versionsOf(group);
++  return [...own, ...mods].flatMap((version) => (version.patches ?? []).map((file) => ({ file, name: modNameOf(file), version })));
++};
++
++/** The version a patch goes with: the one that it says, or the one on screen when it says nothing of one that is here. */
++export function versionFor(group: Pick<MisterGroup, 'files'>, open: MisterGame, patch: Uint8Array): MisterGame {
++  try {
++    const { sourceCrc } = parsePatch(patch);
++    const wanted = sourceCrc === null ? undefined : crcHex(sourceCrc);
++    return group.files.find(({ crc, bare }) => wanted && (crc === wanted || bare === wanted)) ?? open;
++  } catch {
++    return open; // the MiSTer says what is wrong with it
++  }
++}
++
++/** What to call a patch, from the name of its file: without the title of the game, which goes before it, nor "patch". */
++export function patchNameOf(file: string, game: Pick<MisterGame, 'title'>): string {
++  const words = modNameOf(file).replace(/_/g, ' ').split(/\s+/).filter(Boolean);
++  const plain = (text: string) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
++  const title = plain(plainTitle(game.title));
++  const left = words.filter((word) => !/^\W*patch\W*$/i.test(word));
++  const start = left.findIndex((_, i) => plain(left.slice(0, i + 1).join('')) === title) + 1;
++  return (left.slice(start).join(' ') || left.join(' ') || words.join(' ')).replace(/^[\s\-–]+/, '');
 +}
 diff --git a/src/helpers/mister-plan.test.ts b/src/helpers/mister-plan.test.ts
 new file mode 100644
@@ -1631,10 +1729,10 @@ index 9e21ce5..3c7c83a 100644
  
 diff --git a/src/lib/MisterAdapter.ts b/src/lib/MisterAdapter.ts
 new file mode 100644
-index 0000000..b6e81e1
+index 0000000..fca8b99
 --- /dev/null
 +++ b/src/lib/MisterAdapter.ts
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,197 @@
 +import type { ByteRange, VFSAdapter, VFSListEntry, VFSStat } from '@cloudauthn/vfs-sync';
 +import { withLists, type MisterFavourite, type MisterGame, type MisterLists, type MisterSystem } from '../helpers/mister-library';
 +import type { NewZip } from '../helpers/mister-plan';
@@ -1755,6 +1853,15 @@ index 0000000..b6e81e1
 +  /** As X does on the TV. The path starts with the system and is of any version of the game. */
 +  async setFavourite(path: string, on: boolean): Promise<void> {
 +    await this.call('POST', 'favourite', { path, on: String(on) });
++  }
++
++  /** Keeps a patch for a game, which stays as it is. The path starts with the system. */
++  async addPatch(path: string, name: string, patch: Uint8Array): Promise<{ file: string; doubtful: boolean }> {
++    return (await this.call('POST', 'patch', { path, name }, { body: patch as BodyInit })).json();
++  }
++
++  async removePatch(path: string, file: string): Promise<void> {
++    await this.call('DELETE', 'patch', { path, name: file });
 +  }
 +
 +  /** Makes zips out of games that are on the card already, which stay where they are. It goes on by itself. */
@@ -2503,7 +2610,7 @@ index 0000000..db525f2
 +  }
 +}
 diff --git a/src/lib/StorageService.ts b/src/lib/StorageService.ts
-index fc1bf41..95ef5b6 100644
+index fc1bf41..6ffa546 100644
 --- a/src/lib/StorageService.ts
 +++ b/src/lib/StorageService.ts
 @@ -8,6 +8,12 @@ import {
@@ -2562,7 +2669,7 @@ index fc1bf41..95ef5b6 100644
        .sort((left, right) => {
          if (left.kind !== right.kind) return left.kind === 'directory' ? -1 : 1;
          return left.name.localeCompare(right.name);
-@@ -196,6 +206,52 @@ export class StorageNode {
+@@ -196,6 +206,60 @@ export class StorageNode {
      return this.requireNode().readStream(path);
    }
  
@@ -2586,6 +2693,14 @@ index fc1bf41..95ef5b6 100644
 +
 +  setMisterFavourite(path: string, on: boolean): Promise<void> {
 +    return this.mister.setFavourite(path, on);
++  }
++
++  addMisterPatch(path: string, name: string, patch: Uint8Array): Promise<{ file: string; doubtful: boolean }> {
++    return this.mister.addPatch(path, name, patch);
++  }
++
++  removeMisterPatch(path: string, file: string): Promise<void> {
++    return this.mister.removePatch(path, file);
 +  }
 +
 +  private get mister(): MisterAdapter {
@@ -2632,7 +2747,7 @@ index 7926a9f..d62d7cb 100644
  /** The launcher's root, same origin: rom-manager sits at `/roms/` under it. */
  export const LAUNCHER_BASE = '/';
 diff --git a/src/lib/messages/en.yaml b/src/lib/messages/en.yaml
-index 09a2005..7d099db 100644
+index 09a2005..0a53841 100644
 --- a/src/lib/messages/en.yaml
 +++ b/src/lib/messages/en.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -2778,8 +2893,36 @@ index 09a2005..7d099db 100644
  
  modal:
    confirm: 'Confirm'
+@@ -473,6 +581,27 @@ mods:
+     import: 'The mods could not be added.'
+     change: 'The mod could not be changed.'
+ 
++patches:
++  title: 'Patches'
++  hint: 'On the TV, Y offers them with the versions of the game. The game on the card never changes, and each patch has saves of its own.'
++  add: 'Add a patch (IPS, BPS or UPS)'
++  for: 'For {version}'
++  nameTitle: 'Add a patch'
++  nameMessage: 'For "{version}". This is what it is called on the TV:'
++  submit: 'Add'
++  added: '"{name}" is on the TV now: press Y on the game.'
++  doubtful: '"{name}" is added, but it looks made for another version of this game, not for "{version}". If it does not work, remove it, open the other version and add it there.'
++  remove: 'Remove the patch'
++  removeTitle: 'Remove the patch'
++  removeMessage: 'Remove "{name}"? The game and the saves stay where they are.'
++  openGame: 'Open the game that the patch is for, and add it there.'
++  wrong:
++    not-a-patch: '"{name}" is not an IPS, BPS or UPS patch.'
++    damaged: '"{name}" is damaged, or not for this game.'
++    wrong-source: '"{name}" is for another version of the game, which is not here.'
++    unchanged: '"{name}" changes nothing in this version: it may have it already.'
++    taken: 'This version already has a patch called like that.'
++
+ host:
+   launcher: 'Launcher'
+   launcherTitle: 'Back to the launcher'
 diff --git a/src/lib/messages/es.yaml b/src/lib/messages/es.yaml
-index 9bce088..e3c15d5 100644
+index 9bce088..0c885bd 100644
 --- a/src/lib/messages/es.yaml
 +++ b/src/lib/messages/es.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -2925,6 +3068,34 @@ index 9bce088..e3c15d5 100644
  
  modal:
    confirm: 'Confirmar'
+@@ -472,6 +580,27 @@ mods:
+     import: 'No se pudieron añadir los mods.'
+     change: 'No se pudo cambiar el mod.'
+ 
++patches:
++  title: 'Parches'
++  hint: 'En la tele salen al pulsar Y, con las versiones del juego. El juego de la tarjeta no cambia, y cada parche tiene sus propias partidas.'
++  add: 'Añadir un parche (IPS, BPS o UPS)'
++  for: 'Para {version}'
++  nameTitle: 'Añadir un parche'
++  nameMessage: 'Para «{version}». Así se llamará en la tele:'
++  submit: 'Añadir'
++  added: '«{name}» ya está en la tele: pulsa Y sobre el juego.'
++  doubtful: '«{name}» está añadido, pero parece hecho para otra versión de este juego, no para «{version}». Si no funciona, quítalo, abre la otra versión y añádelo ahí.'
++  remove: 'Quitar el parche'
++  removeTitle: 'Quitar el parche'
++  removeMessage: '¿Quitar «{name}»? El juego y las partidas se quedan como están.'
++  openGame: 'Abre el juego para el que es el parche y añádelo ahí.'
++  wrong:
++    not-a-patch: '«{name}» no es un parche IPS, BPS ni UPS.'
++    damaged: '«{name}» está dañado, o no es para este juego.'
++    wrong-source: '«{name}» es para otra versión del juego, que no está aquí.'
++    unchanged: '«{name}» no cambia nada en esta versión: puede que ya lo lleve.'
++    taken: 'Esta versión ya tiene un parche con ese nombre.'
++
+ host:
+   launcher: 'Lanzador'
+   launcherTitle: 'Volver al lanzador'
 diff --git a/src/main.ts b/src/main.ts
 index 27bc684..fa327a4 100644
 --- a/src/main.ts
@@ -2940,7 +3111,7 @@ index 27bc684..fa327a4 100644
 +if (isMistry) retryPictures((src) => src.includes('/api/file?'));
  App.mount('#app');
 diff --git a/src/styles/index.css b/src/styles/index.css
-index c3e278e..a7e8b2d 100644
+index c3e278e..09b6985 100644
 --- a/src/styles/index.css
 +++ b/src/styles/index.css
 @@ -250,14 +250,18 @@ code {
@@ -3095,7 +3266,7 @@ index c3e278e..a7e8b2d 100644
    .explorer-title {
      font-size: 1.1rem;
    }
-@@ -3393,3 +3453,1083 @@ code {
+@@ -3393,3 +3453,1171 @@ code {
      padding: 0.25rem 0.75rem;
    }
  }
@@ -3998,6 +4169,94 @@ index c3e278e..a7e8b2d 100644
 +  margin-top: 1.5rem;
 +}
 +
++.mister-patches {
++  margin-top: 1.5rem;
++}
++
++.mister-patches h3 {
++  margin: 0 0 0.5rem;
++  font-size: 1rem;
++}
++
++.mister-patch-name {
++  display: grid;
++  flex: 1 1 auto;
++  min-width: 0;
++  overflow-wrap: anywhere;
++}
++
++.mister-patch-name strong {
++  font-size: 0.9rem;
++  font-weight: 500;
++}
++
++.mister-patch-name small {
++  color: var(--text-dim);
++  font-size: 0.78rem;
++}
++
++.mister-patch-remove {
++  display: grid;
++  flex: 0 0 auto;
++  place-items: center;
++  width: 2.5rem;
++  height: 2.5rem;
++  border: 0;
++  border-radius: 0.35rem;
++  background: none;
++  color: var(--text-dim);
++  font-size: 1rem;
++  cursor: pointer;
++}
++
++.mister-patch-remove:hover {
++  background-color: var(--surface-2);
++  color: var(--text);
++}
++
++.mister-patch-add {
++  position: relative;
++  display: inline-flex;
++  align-items: center;
++  gap: 0.4rem;
++  min-height: 2.5rem;
++  margin-top: 0.5rem;
++  padding: 0 0.9rem;
++  border: 1px solid var(--border);
++  border-radius: 0.35rem;
++  background-color: var(--surface);
++  font-size: 0.9rem;
++  cursor: pointer;
++}
++
++.mister-patch-add:hover {
++  background-color: var(--surface-2);
++}
++
++.mister-patch-add:focus-within {
++  outline: 2px solid var(--accent);
++  outline-offset: 2px;
++}
++
++.mister-patch-add.busy {
++  opacity: 0.6;
++  cursor: progress;
++}
++
++/* Still there for the keyboard. */
++.mister-patch-add input {
++  position: absolute;
++  width: 1px;
++  height: 1px;
++  opacity: 0;
++}
++
++.mister-patch-notice {
++  margin: 0.375rem 0 0;
++  color: var(--text-dim);
++  font-size: 0.8125rem;
++}
++
 +.mister-versions > div + div {
 +  margin-top: 1.25rem;
 +}
@@ -4368,17 +4627,18 @@ index 045cfab..ddabbcc 100644
        :labels="{ reconnect: t('tabs.reconnect'), close: t('tabs.close') }"
 diff --git a/src/views/MisterGame.html b/src/views/MisterGame.html
 new file mode 100644
-index 0000000..62ee7ba
+index 0000000..b9650ca
 --- /dev/null
 +++ b/src/views/MisterGame.html
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,75 @@
 +<!--
 +  A game of a MiSTer that the tree has no row for: inside a zip with others, or unknown to the
 +  catalogue, or with more than one version. What Mistry knows of it.
++  `patchActions` and `patchesDropped` are for MisterPatches.
 +  Events: select-file (path), pick-version (MisterGame), star (MisterGame), need-box ({ game, cover, region }).
 +-->
-+<script :setup="{ system, game, group = undefined, facts = [], opensFile = false, region = undefined, boxes = undefined }" lang="ts">
-+  const [Icon, HeartButton, { pictureUrl }, { fileOfGame, isSame, versionsOf }, { systemAspectRatio }, { t }, { boxIn, boxOf, regionFollower }] = await $importAll([
++<script :setup="{ system, game, group = undefined, facts = [], opensFile = false, region = undefined, boxes = undefined, patchActions = undefined, patchesDropped = undefined }" lang="ts">
++  const [Icon, HeartButton, { pictureUrl }, { fileOfGame, isSame, versionsOf }, { systemAspectRatio }, { t }, { boxIn, boxOf, regionFollower }, MisterPatches, { canPatch }] = await $importAll([
 +    '../components/Icon.html',
 +    '../components/HeartButton.html',
 +    '../lib/MisterAdapter',
@@ -4386,6 +4646,8 @@ index 0000000..62ee7ba
 +    '../helpers/rom-covers',
 +    '../lib/ui-state',
 +    '../helpers/mister-boxes',
++    './MisterPatches.html',
++    '../helpers/mister-patches',
 +  ])
 +
 +  $: cover = game.cover ?? group?.cover
@@ -4442,6 +4704,7 @@ index 0000000..62ee7ba
 +    </ul>
 +    </div>
 +  </section>
++  <MisterPatches :if="group && patchActions && canPatch(system.id, game)" :system="system" :game="game" :group="group" :actions="patchActions" :dropped="patchesDropped" />
 +</div>
 diff --git a/src/views/MisterHome.html b/src/views/MisterHome.html
 new file mode 100644
@@ -4541,6 +4804,158 @@ index 0000000..eefba09
 +    </ul>
 +  </section>
 +</div>
+diff --git a/src/views/MisterPatches.html b/src/views/MisterPatches.html
+new file mode 100644
+index 0000000..134ea52
+--- /dev/null
++++ b/src/views/MisterPatches.html
+@@ -0,0 +1,146 @@
++<!--
++  The patches (IPS / BPS / UPS) of a game of a MiSTer: which ones the TV offers with its versions,
++  and the way to add and remove them. The game itself never changes.
++
++  `game` is the version on screen, which a new IPS is for. `actions` = { add(path, name, bytes) =>
++  { doubtful }, remove(path, file) }, both async and with the path starting at the system.
++  `dropped`: files that came some other way, a new list each time.
++-->
++<script :setup="{ system, game, group, actions, dropped = undefined }" lang="ts">
++  import type { MisterPatch } from '../helpers/mister-patches'
++  import type { MisterGame } from '../helpers/mister-library'
++
++  const [Icon, PromptModal, ConfirmModal, { patchesOf, patchNameOf, versionFor }, { t }] = await $importAll([
++    '../components/Icon.html',
++    '../components/PromptModal.html',
++    '../components/ConfirmModal.html',
++    '../helpers/mister-patches',
++    '../lib/ui-state',
++  ])
++
++  type Adding = { file: string; bytes: Uint8Array; version: MisterGame; name: string }
++  let waiting: Adding[] = []
++  let removing: MisterPatch | undefined = undefined
++  let busy = false
++  let error: string | undefined = undefined
++  let notice: string | undefined = undefined
++  const taken: { files: readonly File[] | undefined } = { files: undefined }
++
++  $: patches = patchesOf(group)
++  $: adding = waiting[0]
++  // What was said of one game is not for another.
++  const forget = (_key: string) => {
++    error = undefined
++    notice = undefined
++  }
++  $: forget(group.key)
++
++  const take = async (files: readonly File[]) => {
++    forget('')
++    const next: Adding[] = []
++    for (const file of files) {
++      const bytes = new Uint8Array(await file.arrayBuffer())
++      const version = versionFor(group, game, bytes)
++      next.push({ file: file.name, bytes, version, name: patchNameOf(file.name, version) })
++    }
++    waiting = [...$toRaw(waiting), ...next]
++  }
++  const takeDropped = (files: readonly File[] | undefined) => {
++    if (!files || files === taken.files) return
++    taken.files = files
++    void take(files)
++  }
++  $: takeDropped($toRaw(dropped))
++  const onPicked = (event: Event) => {
++    const input = event.target as HTMLInputElement
++    const files = Array.from(input.files ?? [])
++    input.value = ''
++    void take(files)
++  }
++
++  const KNOWN = ['not-a-patch', 'damaged', 'wrong-source', 'unchanged', 'taken']
++  const reasonOf = (err: unknown, name: string) => {
++    const reason = err instanceof Error ? err.message : String(err)
++    return KNOWN.includes(reason) ? t(`patches.wrong.${reason}`, { name }) : reason
++  }
++  const pathOf = (version: MisterGame) => `${system.id}/${version.path}`
++
++  const add = async (name: string) => {
++    const one = $toRaw(waiting)[0]
++    if (!one || busy) return
++    busy = true
++    try {
++      const { doubtful } = await actions.add(pathOf(one.version), name, one.bytes)
++      if (doubtful) error = t('patches.doubtful', { name, version: one.version.title })
++      else notice = t('patches.added', { name })
++    } catch (err) {
++      error = reasonOf(err, one.file)
++    } finally {
++      busy = false
++      waiting = $toRaw(waiting).slice(1)
++    }
++  }
++  const skip = () => {
++    if (!busy) waiting = $toRaw(waiting).slice(1)
++  }
++  const remove = async () => {
++    const one = $toRaw(removing)
++    removing = undefined
++    if (!one) return
++    forget('')
++    busy = true
++    try {
++      await actions.remove(pathOf(one.version), one.file)
++    } catch (err) {
++      error = reasonOf(err, one.name)
++    } finally {
++      busy = false
++    }
++  }
++</script>
++<section class="mister-patches">
++  <h3>{{ t('patches.title') }}</h3>
++  <ul :if="patches.length > 0" class="mods">
++    <li :each="patch in patches" :key="`${patch.version.path}/${patch.file}`" class="mod-row">
++      <span class="mister-patch-name">
++        <strong>{{ patch.name }}</strong>
++        <small>{{ t('patches.for', { version: patch.version.title }) }}</small>
++      </span>
++      <span class="tag">{{ patch.file.split('.').at(-1).toUpperCase() }}</span>
++      <button class="mister-patch-remove" :disabled="busy" @click="removing = patch" :title="t('patches.remove')" :aria-label="t('patches.remove')"><Icon name="trash" /></button>
++    </li>
++  </ul>
++  <label :class="`mister-patch-add ${busy ? 'busy' : ''}`">
++    <!-- No `accept`: phones grey out extensions they have no type for. -->
++    <input type="file" multiple :disabled="busy" @change="onPicked" />
++    <Icon name="plus" /> <span>{{ t('patches.add') }}</span>
++  </label>
++  <p :if="error" class="mods-error" role="alert">{{ error }}</p>
++  <p :if="notice" class="mister-patch-notice" role="status">{{ notice }}</p>
++  <p class="mods-hint">{{ t('patches.hint') }}</p>
++
++  <PromptModal
++    :if="adding"
++    :open="true"
++    :busy="busy"
++    :close-label="t('prefs.close')"
++    :cancel-label="t('drop.cancel')"
++    :submit-label="t('patches.submit')"
++    :title="t('patches.nameTitle')"
++    :message="t('patches.nameMessage', { version: adding?.version.title })"
++    :default-value="adding?.name"
++    @submit="add($event.detail)"
++    @close="skip()"
++  />
++  <ConfirmModal
++    :if="removing"
++    :open="true"
++    :close-label="t('prefs.close')"
++    :cancel-label="t('drop.cancel')"
++    :confirm-label="t('modal.delete')"
++    :title="t('patches.removeTitle')"
++    :message="t('patches.removeMessage', { name: removing?.name })"
++    @confirm="remove()"
++    @close="removing = undefined"
++  />
++</section>
 diff --git a/src/views/MisterPlan.html b/src/views/MisterPlan.html
 new file mode 100644
 index 0000000..89a2211
@@ -4892,7 +5307,7 @@ index 0000000..81f8030
 +  </section>
 +</div>
 diff --git a/src/views/MobilePanels.html b/src/views/MobilePanels.html
-index 945a4cb..b52ce1c 100644
+index 945a4cb..730c16f 100644
 --- a/src/views/MobilePanels.html
 +++ b/src/views/MobilePanels.html
 @@ -8,28 +8,48 @@
@@ -4904,7 +5319,7 @@ index 945a4cb..b52ce1c 100644
 +  games-needed (system), star ({ system, game }), search (text), need-box ({ system, game, cover, region }), select ({ system, groups }), show-all (boolean), plan (system, or undefined to close it).
  -->
 -<script :setup="{ node, refreshToken = 0, knownSystems = [], groupedRows, regionOrder = [] }" lang="ts">
-+<script :setup="{ node, refreshToken = 0, knownSystems = [], groupedRows, regionOrder = [], coversReady = false, coversNotice = undefined, misterSystems = undefined, misterOthers = [], misterGames = new Map(), misterFavourites = [], misterBoxes = new Map(), misterFound = undefined, selection = undefined, showAll = false, ordering = undefined, unordered = [] }" lang="ts">
++<script :setup="{ node, refreshToken = 0, knownSystems = [], groupedRows, regionOrder = [], coversReady = false, coversNotice = undefined, misterSystems = undefined, misterOthers = [], misterGames = new Map(), misterFavourites = [], misterBoxes = new Map(), misterFound = undefined, selection = undefined, showAll = false, ordering = undefined, unordered = [], patchActions = undefined, patchesDropped = undefined }" lang="ts">
    import type { WizardGame } from '../helpers/wizard-tree'
  
 -  const [Icon, SystemLogo, { PANELS, panelOf, readPanelState, writePanelState }, { getSystemInfo }, { pickCover }, { t }] = await $importAll([
@@ -5133,7 +5548,7 @@ index 945a4cb..b52ce1c 100644
      <section class="mobile-panel" data-panel="game">
        <slot :if="game"></slot>
 -      <p :else class="mobile-empty">{{ t('mobile.pickGame') }}</p>
-+      <MisterGame :elseif="lone" @star="star($event.detail)" :region="regionOrder[0]" :boxes="misterBoxes.get(misterSystem?.id)" @need-box="$emit('need-box', { system: misterSystem.id, pinned: true, ...$event.detail })" :system="misterSystem" :game="lone" :group="loneGroup" :facts="factsOf(loneGroup.best, playersOf)" :opens-file="Boolean(loneRow)" @select-file="go({ system: misterSystem.id, game: fileOfGame(misterSystem.id, lone), view: 'file' })" @pick-version="pickVersion($event.detail)" />
++      <MisterGame :elseif="lone" :patch-actions="patchActions" :patches-dropped="patchesDropped" @star="star($event.detail)" :region="regionOrder[0]" :boxes="misterBoxes.get(misterSystem?.id)" @need-box="$emit('need-box', { system: misterSystem.id, pinned: true, ...$event.detail })" :system="misterSystem" :game="lone" :group="loneGroup" :facts="factsOf(loneGroup.best, playersOf)" :opens-file="Boolean(loneRow)" @select-file="go({ system: misterSystem.id, game: fileOfGame(misterSystem.id, lone), view: 'file' })" @pick-version="pickVersion($event.detail)" />
 +      <p :else class="mobile-empty">{{ t(isMistry && state.game && misterSystem && !misterGames.has(misterSystem.id) ? 'mobile.reading' : 'mobile.pickGame') }}</p>
      </section>
    </div>
@@ -5172,7 +5587,7 @@ index f71f274..4a2576e 100644
        <div :if="storage?.usage != null && storage.quota != null" class="prefs-storage-meter" aria-hidden="true">
          <span :style="`width: ${Math.min(100, (storage.usage / storage.quota) * 100)}%`"></span>
 diff --git a/src/views/ROMExplorer.html b/src/views/ROMExplorer.html
-index 975da44..8df8eae 100644
+index 975da44..c6bf389 100644
 --- a/src/views/ROMExplorer.html
 +++ b/src/views/ROMExplorer.html
 @@ -14,13 +14,19 @@
@@ -5191,15 +5606,17 @@ index 975da44..8df8eae 100644
      { ROMDatasetService }, { isWizardFolder, WizardConfigService }, { setThemeMode }, { setLocalePreference }, { HandleStoreService },
      { buildWizardTree }, { isSharedCover, pickCover }, { imageExtensionOf, isImageName, regionOfScope }, { filterPlanForPath }, { storeService }, { ui, t },
 -    { LibraryIndexService }, { ModService }, { gameIdOf }, { isPatchName }, { isPlayGermade, LAUNCHER_BASE }, { PlayGermadeMigration },
-+    { LibraryIndexService }, { ModService }, { gameIdOf }, { isPatchName }, { isPlayGermade, isMistry, LAUNCHER_BASE }, { PlayGermadeMigration },
++    { LibraryIndexService }, { ModService }, { gameIdOf }, { isPatchName }, { canPatch }, { isPlayGermade, isMistry, LAUNCHER_BASE }, { PlayGermadeMigration },
 +    Icon, PaneEdge, { readTreeWidth, writeTreeWidth }, MisterHome, MisterSystem, MisterPlan, MisterGameView, MisterSelectionBar, { addressOf, readRoute, titleOf, writeRoute }, { boxIn }, { factsOf, fileOfGame, groupWith, groupOfFiles, withFavourite, misterGameOf, readSelection, readShowAll, toggleSelected, writeSelection, treeGameOf, writeShowAll },
    ] = await $importAll([
      './Header.html', './WelcomePanel.html', './FileTree.html', './RomDetails.html', './MobilePanels.html',
      './PreferencesModal.html', './MediaDropModal.html', './RomIntakeModal.html', './OrganizePanel.html', '../components/ConfirmModal.html',
-@@ -30,6 +36,7 @@
+@@ -29,7 +35,8 @@
+     '../lib/ROMDatasetService', '../lib/WizardConfigService', '../lib/ThemeService', '../lib/I18nService',
      '../lib/HandleStoreService', '../helpers/wizard-tree', '../helpers/rom-covers', '../helpers/rom-media', '../helpers/rom-organize',
      '../lib/StoreService', '../lib/ui-state',
-     '../lib/LibraryIndexService', '../lib/ModService', '../helpers/library-index', '../helpers/patch', '../lib/host', '../lib/PlayGermadeMigration',
+-    '../lib/LibraryIndexService', '../lib/ModService', '../helpers/library-index', '../helpers/patch', '../lib/host', '../lib/PlayGermadeMigration',
++    '../lib/LibraryIndexService', '../lib/ModService', '../helpers/library-index', '../helpers/patch', '../helpers/mister-patches', '../lib/host', '../lib/PlayGermadeMigration',
 +    '../components/Icon.html', '../components/PaneEdge.html', '../helpers/tree-width', './MisterHome.html', './MisterSystem.html', './MisterPlan.html', './MisterGame.html', './MisterSelection.html', '../helpers/routes', '../helpers/mister-boxes', '../helpers/mister-library',
    ])
  
@@ -5229,7 +5646,7 @@ index 975da44..8df8eae 100644
      /** Object URLs minted for local covers, revoked when they are replaced. */
      objectUrls: string[] = []
      /** Persisted handles restored from IndexedDB on startup. */
-@@ -215,6 +240,441 @@
+@@ -215,6 +240,459 @@
    }
    $: cacheCovers(activeNode, game, records)
  
@@ -5536,6 +5953,24 @@ index 975da44..8df8eae 100644
 +    void selectionChange([id])
 +  }
 +  $: markedGroup = isMistry ? (loneGroup ?? (misterPlace && game && !folder ? groupOfFiles(misterGames.get(misterPlace.id), misterPlace.id, game.paths) : undefined)) : undefined
++  /** Patches that were dropped, or picked with "Add ROMs", while a game is open. */
++  let patchesDropped: File[] | undefined = undefined
++  $: patchable = Boolean(misterPlace && markedGroup && canPatch(misterPlace.id, markedGroup.main))
++  const patchActions = {
++    add: async (path: string, name: string, bytes: Uint8Array) => {
++      const added = await activeNode!.addMisterPatch(path, name, bytes)
++      await loadGames(path.split('/')[0], true)
++      return added
++    },
++    remove: async (path: string, file: string) => {
++      await activeNode!.removeMisterPatch(path, file)
++      await loadGames(path.split('/')[0], true)
++    },
++  }
++  $: misterPatches = patchable ? { system: misterPlace, game: markedGroup.main, group: markedGroup, actions: patchActions, dropped: patchesDropped } : undefined
++  // They were for the game that was open then.
++  const dropPatches = (_group: string | undefined) => { patchesDropped = undefined }
++  $: dropPatches(markedGroup?.key)
 +  const openFavourite = async ({ system, path }: MisterFavourite) => {
 +    await loadGames(system)
 +    const games = $toRaw($toRaw(misterGames).get(system))
@@ -5671,7 +6106,20 @@ index 975da44..8df8eae 100644
    const releaseCovers = () => {
      for (const url of book.objectUrls) URL.revokeObjectURL(url)
      book.objectUrls = []
-@@ -966,7 +1426,8 @@
+@@ -433,6 +911,12 @@
+     const patches = files.filter((file) => isPatchName(file.name))
+     if (patches.length === 0 || !node) return files
+     const rest = files.filter((file) => !isPatchName(file.name))
++    if (isMistry) {
++      // For the game on screen, whose page asks what to call them.
++      if (patchable) patchesDropped = patches
++      else storeService.setError(t('patches.openGame'))
++      return rest
++    }
+     // Mods after ROMs, so a ROM and its mod picked together find each other.
+     const run = async () => {
+       try {
+@@ -966,7 +1450,8 @@
        editing = false
        notice = undefined
        organize = undefined
@@ -5681,7 +6129,7 @@ index 975da44..8df8eae 100644
      })
  
    /** A game picked in the phone panels: loaded the way the tree loads one. */
-@@ -1022,8 +1483,13 @@
+@@ -1022,8 +1507,13 @@
        const node = storageService.createNodeInstance()
        await node.initializeLibrary()
        storageNodes = new Map(storageNodes).set(LIBRARY_ORIGIN_ID, node)
@@ -5696,7 +6144,7 @@ index 975da44..8df8eae 100644
      } catch (err) {
        storeService.setError(err instanceof Error ? err.message : t('errors.library'))
      }
-@@ -1095,14 +1561,40 @@
+@@ -1095,14 +1585,42 @@
        :known-systems="ui.knownSystems"
        :grouped-rows="groupedRows"
        :region-order="regionOrder"
@@ -5716,6 +6164,8 @@ index 975da44..8df8eae 100644
 +      :show-all="showAll"
 +      @show-all="changeShowAll($event.detail)"
 +      :ordering="ordering"
++      :patch-actions="patchActions"
++      :patches-dropped="patchesDropped"
 +      :unordered="DISCS"
 +      @plan="$event.detail ? showPlan($event.detail) : (ordering = undefined)"
 +      @make-zips="makeZips()"
@@ -5737,7 +6187,7 @@ index 975da44..8df8eae 100644
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1111,9 +1603,10 @@
+@@ -1111,11 +1629,13 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"
@@ -5748,9 +6198,13 @@ index 975da44..8df8eae 100644
          :back="back"
 +        :facts="gameFacts"
          :mods="gameMods?.mods ?? []"
-         :mod-actions="modActions"
+-        :mod-actions="modActions"
++        :mod-actions="isMistry ? undefined : modActions"
++        :mister-patches="misterPatches"
          @edit="editing = true"
-@@ -1125,7 +1618,7 @@
+         @cancel-edit="editing = false"
+         @select-file="selectFile($event.detail)"
+@@ -1125,7 +1645,7 @@
        />
      </MobilePanels>
    </div>
@@ -5759,7 +6213,7 @@ index 975da44..8df8eae 100644
      <FileTree
        :each="treeKey in [`${ui.activeOriginId}:0`]"
        :key="treeKey"
-@@ -1135,10 +1628,13 @@
+@@ -1135,10 +1655,13 @@
        :can-group="canGroup"
        :is-grouped="isGrouped"
        :grouped-rows="groupedRows"
@@ -5776,7 +6230,7 @@ index 975da44..8df8eae 100644
        @game-change="gameChange($event.detail)"
        @folder-change="folder = $event.detail ?? undefined"
        @visible-change="visibleChange($event.detail)"
-@@ -1148,14 +1644,63 @@
+@@ -1148,14 +1671,63 @@
        @toggle-grouping="toggleGrouping($event.detail)"
        @organize="planOrganize($event.detail)"
      />
@@ -5827,7 +6281,7 @@ index 975da44..8df8eae 100644
 +        @fetch-covers="fetchCovers(misterPlace.id)"
 +      />
 +      <MisterPlan :elseif="atSystem" :system="misterPlace" :plan="ordering.plan" :progress="ordering.progress" :failed="ordering.failed" :making="ordering.making" :arranged="ordering.arranged" :layout="ordering.layout" @layout="setLayout($event.detail)" @make="makeZips()" @close="ordering = undefined" />
-+      <MisterGameView :elseif="lone && misterPlace" @star="starGame(misterPlace.id, $event.detail)" :region="regionOrder[0]" :boxes="misterBoxes.get(misterPlace.id)" @need-box="needBox({ system: misterPlace.id, pinned: true, ...$event.detail })" :system="misterPlace" :game="lone" :group="loneGroup" :facts="gameFacts" :opens-file="true" @pick-version="openMisterGame(misterPlace.id, $event.detail)" @select-file="openLoneFile(misterPlace.id, $event.detail)" />
++      <MisterGameView :elseif="lone && misterPlace" :patch-actions="patchActions" :patches-dropped="patchesDropped" @star="starGame(misterPlace.id, $event.detail)" :region="regionOrder[0]" :boxes="misterBoxes.get(misterPlace.id)" @need-box="needBox({ system: misterPlace.id, pinned: true, ...$event.detail })" :system="misterPlace" :game="lone" :group="loneGroup" :facts="gameFacts" :opens-file="true" @pick-version="openMisterGame(misterPlace.id, $event.detail)" @select-file="openLoneFile(misterPlace.id, $event.detail)" />
        <RomDetails
 +        :favourite="markedGroup && Boolean(markedGroup.favourite)"
 +        @star="starGame(misterPlace.id, markedGroup.best)"
@@ -5841,7 +6295,7 @@ index 975da44..8df8eae 100644
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1164,9 +1709,10 @@
+@@ -1164,11 +1736,13 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"
@@ -5852,9 +6306,13 @@ index 975da44..8df8eae 100644
          :back="back"
 +        :facts="gameFacts"
          :mods="gameMods?.mods ?? []"
-         :mod-actions="modActions"
+-        :mod-actions="modActions"
++        :mod-actions="isMistry ? undefined : modActions"
++        :mister-patches="misterPatches"
          @edit="editing = true"
-@@ -1231,6 +1777,8 @@
+         @cancel-edit="editing = false"
+         @select-file="selectFile($event.detail)"
+@@ -1231,6 +1805,8 @@
      @cancel="cancelIntake()"
    />
  
@@ -5864,24 +6322,25 @@ index 975da44..8df8eae 100644
      :if="organize"
      :system="organize.system"
 diff --git a/src/views/RomDetails.html b/src/views/RomDetails.html
-index d0d118f..1a85c0f 100644
+index d0d118f..7b0d4fd 100644
 --- a/src/views/RomDetails.html
 +++ b/src/views/RomDetails.html
-@@ -10,10 +10,11 @@
+@@ -10,10 +10,12 @@
    remove (paths), back. The async ones are functions, because the editor waits
    on them: `onSave(path, record, coverFile?, coverRemoved?)`,
    `onSaveMany(changes)`, `loadContent(path)`, and the game's mods (`mods`, the
 -  system's) through `modActions` (see GameMods).
 +  system's) through `modActions` (see GameMods). On a MiSTer a game may be a
-+  `favourite`, and `star` changes it; undefined elsewhere.
++  `favourite`, and `star` changes it; undefined elsewhere. `misterPatches` has the props of
++  MisterPatches, which is there instead of the mods.
  -->
  <script
 -  :setup="{ paths = [], game = undefined, folder = undefined, wizardFolder = false, gameCover = undefined, records, stats, covers, editing = false, onSave, onSaveMany, loadContent, canOrganize = false, canRemove = false, back = undefined, mods = [], modActions = undefined }"
-+  :setup="{ paths = [], game = undefined, folder = undefined, wizardFolder = false, coversReady = false, gameCover = undefined, records, stats, covers, editing = false, onSave, onSaveMany, loadContent, canOrganize = false, favourite = undefined, canRemove = false, back = undefined, facts = [], mods = [], modActions = undefined }"
++  :setup="{ paths = [], game = undefined, folder = undefined, wizardFolder = false, coversReady = false, gameCover = undefined, records, stats, covers, editing = false, onSave, onSaveMany, loadContent, canOrganize = false, favourite = undefined, canRemove = false, back = undefined, facts = [], mods = [], modActions = undefined, misterPatches = undefined }"
    lang="ts"
  >
    const [Icon, SystemDetails, MetadataEditor, { CRC32_SIZE_LIMIT, emptyRecord, gameNameOf }, { t }] = await $importAll([
-@@ -40,13 +41,19 @@
+@@ -40,13 +42,20 @@
    :cover="gameCover"
    :stats="stats"
    :can-organize="canOrganize"
@@ -5890,6 +6349,7 @@ index d0d118f..1a85c0f 100644
 +  :facts="facts"
    :mods="mods"
    :mod-actions="modActions"
++  :mister-patches="misterPatches"
    @select-file="$emit('select-file', $event.detail)"
    @organize="$emit('organize', $event.detail)"
  />
@@ -5903,20 +6363,27 @@ index d0d118f..1a85c0f 100644
  <RomBatchEditor
    :elseif="paths.length > 1 && editing && selectedRecords.length === paths.length"
    :records="selectedRecords"
-@@ -399,9 +406,10 @@
+@@ -399,15 +408,17 @@
  
  <!-- A game: its cover, status, the variants on disk, and the others the catalogue knows. -->
  <template name="GameView">
 -  <script :setup="{ game, cover = undefined, stats, canOrganize = false, mods = [], modActions = undefined }" lang="ts">
 -    const [Icon, GameMods, { systemOf }, { t }, { isPlayGermade }, { playUrl }, { gameIdOf }] = await $importAll([
-+  <script :setup="{ game, cover = undefined, stats, canOrganize = false, favourite = undefined, facts = [], mods = [], modActions = undefined }" lang="ts">
-+    const [Icon, HeartButton, GameMods, { systemOf }, { t }, { isPlayGermade }, { playUrl }, { gameIdOf }] = await $importAll([
++  <script :setup="{ game, cover = undefined, stats, canOrganize = false, favourite = undefined, facts = [], mods = [], modActions = undefined, misterPatches = undefined }" lang="ts">
++    const [Icon, HeartButton, GameMods, { systemOf }, { t }, { isPlayGermade }, { playUrl }, { gameIdOf }, MisterPatches] = await $importAll([
        '../components/Icon.html',
 +      '../components/HeartButton.html',
        './GameMods.html',
        '../lib/RomLibraryService',
        '../lib/ui-state',
-@@ -430,6 +438,8 @@
+       '../lib/host',
+       '../helpers/launcher',
+       '../helpers/library-index',
++      './MisterPatches.html',
+     ])
+ 
+     const STATUS_KEYS: Record<string, string> = {
+@@ -430,6 +441,8 @@
      const organizeAll = () => $emit('organize', present[0].files.find((f: { path?: string }) => f.path)?.path || game.paths[0])
    </script>
    <div class="rom-info game-info">
@@ -5925,7 +6392,7 @@ index d0d118f..1a85c0f 100644
      <div class="rom-info-hero">
        <CoverFigure :cover="cover" :alt="game.title" :system="systemOf(game.paths[0])" />
        <div class="rom-info-heading">
-@@ -439,6 +449,8 @@
+@@ -439,6 +452,8 @@
            <span :class="`tag status-${game.status}`">{{ t(STATUS_KEYS[game.status]) }}</span>
            <span :each="variant in present" :key="variant.key" class="tag">{{ variant.key }}</span>
          </div>
@@ -5933,6 +6400,16 @@ index d0d118f..1a85c0f 100644
 +        <HeartButton :if="favourite !== undefined" :on="favourite" @toggle="$emit('star')" />
        </div>
      </div>
+ 
+@@ -479,7 +494,8 @@
+       </ul>
+     </details>
+ 
+-    <GameMods :if="modActions" :game="game" :mods="mods" :versions="versionCrcs" :actions="modActions" :play="play" />
++    <MisterPatches :if="misterPatches" :system="misterPatches.system" :game="misterPatches.game" :group="misterPatches.group" :actions="misterPatches.actions" :dropped="misterPatches.dropped" />
++    <GameMods :elseif="modActions" :game="game" :mods="mods" :versions="versionCrcs" :actions="modActions" :play="play" />
+   </div>
+ </template>
  
 diff --git a/src/views/SystemDetails.html b/src/views/SystemDetails.html
 index 762a002..b369071 100644

@@ -1,19 +1,19 @@
 //! The list to choose a version of a game from, over the library.
 
 use super::*;
-use crate::library::Game;
+use crate::shelf::Choice;
 
 /// On screen at a time.
 const ROWS: usize = 8;
 
 /// `title` is what they have in common.
-pub fn nodes(title: &str, versions: &[Game], chosen: usize, w: i32, h: i32) -> Vec<Node> {
+pub fn nodes(title: &str, versions: &[Choice], chosen: usize, w: i32, h: i32) -> Vec<Node> {
     let base = font(metrics(h).base);
     panel(title, versions.len(), chosen, &[("A", "play"), ("B", "back")], w, h, |i, space| {
         // What tells them apart is at the end, so the title goes away when there is no room.
-        let title = &versions[i].title;
-        let tags = title.strip_prefix(versions[i].short_title()).unwrap_or("").trim_start();
-        (None, if base.width(title) <= space || tags.is_empty() { title.clone() } else { tags.to_string() })
+        let title = versions[i].title();
+        let tags = title.strip_prefix(versions[i].game.short_title()).unwrap_or("").trim_start();
+        (None, if base.width(&title) <= space || tags.is_empty() { title } else { tags.to_string() })
     })
 }
 
@@ -76,13 +76,14 @@ mod tests {
     fn the_list_fits_and_shows_the_chosen_one() {
         let system = crate::library::system("SNES").unwrap();
         let long = "Super Street Fighter II Turbo - The New Challengers and Some More (USA, Europe) (Rev";
-        let game = |i: usize| Game { system, title: format!("{long} {i})"), path: String::new() };
+        let game = |i: usize| crate::library::Game { system, title: format!("{long} {i})"), path: String::new() };
+        let choice = |i: usize| Choice { game: game(i), patch: (i % 2 == 1).then(|| (0, "Colours.ips".into())) };
         for count in [2, 30] {
-            let versions: Vec<Game> = (0..count).map(game).collect();
+            let versions: Vec<Choice> = (0..count).map(choice).collect();
             for (w, h) in [(1280, 720), (1280, 1024), (1920, 1080)] {
                 let nodes = nodes(long, &versions, count - 1, w, h);
                 assert!(nodes.iter().all(|n| n.rect().intersect(&Rect::new(0, 0, w, h)) == n.rect()), "{w}x{h}");
-                let last = format!("(USA, Europe) (Rev {})", count - 1);
+                let last = format!("(USA, Europe) (Rev {}) + Colours", count - 1);
                 assert!(nodes.iter().any(|n| matches!(n, Node::Text { text, .. } if text.contains(&last))));
             }
         }

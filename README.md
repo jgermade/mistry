@@ -31,6 +31,11 @@ so Back works and pages can be saved as bookmarks. EU, US and JP choose the cove
 Favourites and lists are in the classic menu too, by system, in `Favourites` and `Lists`. They are launch files in `_Favourites` and
 `_Lists`, on the SD card, and work with Mistry off as well. Mistry only changes and deletes the ones that it wrote.
 
+A patch (IPS, BPS or UPS) goes with a game: add it on the game's page, for the version that is open. On the TV, A still starts the game as
+it is, and Y offers the patches with the versions. Mistry makes the patched game in memory each time, so the one on
+the card never changes, and its saves have a name of their own. IPS patches do not say which version they are for. The ones for
+Super Nintendo have to be made for a game without the header of a copier. Discs, arcade and Neo Geo games cannot be patched.
+
 Turning it on adds one line to `MiSTer.ini`, `main=mistry/MiSTer_mistry`; turning it off takes it away. The stock
 program is never replaced, and starts by itself if Mistry's files are missing. Only `MiSTer.ini` is changed: the
 alternative ones (`MiSTer_alt.ini`...) keep the classic UI.

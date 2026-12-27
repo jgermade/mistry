@@ -73,7 +73,7 @@ def with_everything():
     run(SCRIPT, 'off')
     check('off', runs(stock), main_exe())
     # The rest of what it may keep. With it off, as it would try to use the address and the key.
-    for name in ('library/.meta/SNES/a.png', 'covers/a', 'zips/a', 'index/a', 'states/a', 'recents', 'pause_style', 'theme',
+    for name in ('library/.meta/SNES/a.png', 'patches/SNES/0/a.ips', 'covers/a', 'zips/a', 'index/a', 'states/a', 'recents', 'pause_style', 'theme',
                  'web_enabled', 'web_pin', 'web_domain', 'web_key', 'web_key.pub'):
         os.makedirs(os.path.dirname(HOME + '/' + name), exist_ok=True)
         open(HOME + '/' + name, 'a').close()

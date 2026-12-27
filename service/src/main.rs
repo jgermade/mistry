@@ -10,6 +10,7 @@ mod install;
 mod library;
 mod link;
 mod nes;
+mod patch;
 mod remote;
 mod scene;
 mod shelf;
@@ -34,7 +35,7 @@ use app::{App, CoverId, Effect, Input, Key, Source, Web};
 use canvas::{Image, Rect};
 use device::Device;
 use library::System;
-use shelf::Title;
+use shelf::{Choice, Title};
 use slide::Slide;
 use views::library::Grid;
 
@@ -462,13 +463,16 @@ fn with_osd(mut frame: Image, osd: &[u8]) -> Image {
 /// Lists the games of a system, or prints the file that launches one.
 fn games(root: &Path, system: &str, title: Option<&str>) -> io::Result<()> {
     let missing = |what: &str| io::Error::new(io::ErrorKind::NotFound, format!("no {what:?}"));
-    let games = library::scan(root, library::system(system).ok_or_else(|| missing(system))?);
+    let system = library::system(system).ok_or_else(|| missing(system))?;
+    let games = library::scan(root, system);
     let Some(title) = title else {
         games.iter().for_each(|g| println!("{}\t{}", g.title, g.path));
         return Ok(());
     };
-    let game = games.iter().find(|g| g.title == title).ok_or_else(|| missing(title))?;
-    println!("{}", game.launcher(root, &env::temp_dir().join("mistry.mgl"))?.display());
+    let choices = || shelf::read(root, system).into_iter().flat_map(|title| title.choices());
+    let as_it_is = games.iter().find(|g| g.title == title).map(|game| Choice { game: game.clone(), patch: None });
+    let choice = as_it_is.or_else(|| choices().find(|choice| choice.title() == title)).ok_or_else(|| missing(title))?;
+    println!("{}", choice.launcher(root)?.display());
     Ok(())
 }
 

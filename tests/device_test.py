@@ -1,6 +1,6 @@
 """Drives Mistry on a real MiSTer with a virtual keyboard. Start it with scripts/device-test.sh.
 
-python3 device_test.py pause|size|home|state-snes|state-n64|systems|web|rows    Screens go to /tmp/mistry-test/. Always returns to the menu core.
+python3 device_test.py pause|size|home|state-snes|state-n64|systems|web|rows|patches    Screens go to /tmp/mistry-test/. Always returns to the menu core.
 """
 import fcntl, glob, json, mmap, os, signal, struct, subprocess, sys, time, zipfile, zlib
 import urllib.error, urllib.parse, urllib.request
@@ -560,6 +560,64 @@ def systems():
         check(title, '%s %s, moves %.1f, light %.1f' % (moves > 0.2 and light > 2, core(), moves, light), 'True', name)
 
 
+def patches():
+    """Plays a game with a patch made here, the way Home does. The game checks its own sum when it starts."""
+    title, name = 'Sonic The Hedgehog (USA, Europe)', 'device test'
+    path = game('MegaDrive', title + '.md')
+    where = '/media/fat/games/MegaDrive/' + path
+    if '.zip/' in path:
+        with zipfile.ZipFile(where.split('.zip/')[0] + '.zip') as made:
+            rom = made.read(path.split('.zip/')[1])
+    else:
+        rom = open(where, 'rb').read()
+    folder = '/media/fat/mistry/patches/MegaDrive/%08X' % zlib.crc32(rom)
+    file = '%s/%s.ips' % (folder, name)
+    made = '/tmp/mistry-patched/%s + %s.md' % (title, name)
+    saves = {f for kind in ('saves', 'savestates') for f in glob.glob('/media/fat/%s/MegaDrive/*' % kind)}
+    before = os.path.getmtime(where.split('.zip/')[0] + '.zip' if '.zip/' in path else where)
+    there = [f for f in ('/media/fat/mistry/patches', '/media/fat/mistry/patches/MegaDrive', folder) if not os.path.exists(f)]
+    os.makedirs(folder, exist_ok=True)
+    kb = None
+    try:
+        # The last byte, so that the game is another one for its sum, and nothing else changes.
+        with open(file, 'wb') as f:
+            f.write(b'PATCH' + (len(rom) - 1).to_bytes(3, 'big') + b'\0\1' + bytes([rom[-1] ^ 1]) + b'EOF')
+        begin = time.time()
+        run = subprocess.run([SERVICE, 'games', '/media/fat', 'MegaDrive', '%s + %s' % (title, name)],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        check('it is made in memory', '%s in %.1f s' % (os.path.exists(made), time.time() - begin), 'True')
+        with open(made, 'rb') as f:
+            patched = f.read()
+        changed = [i for i in range(len(rom)) if patched[i] != rom[i]]
+        check('only the byte and the sum change', '%d bytes, %s' % (len(patched), [i for i in changed if i not in (0x18E, 0x18F)]),
+              '%d bytes, [%d]' % (len(rom), len(rom) - 1))
+        cmd('load_core ' + run.stdout.strip(), 12)
+        seen = film(3)
+        moves = max(distance(seen[:1], [f]) for f in seen[1:])
+        check('it runs', '%s %s, moves %.1f' % (moves > 0.2, core(), moves), 'True', 'MegaDrive')
+        kb = Keyboard()
+        kb.tap(F12, wait=1.5)
+        check('pause opens over it', dump('patched'), 'view=Pause')
+        select_item(kb, 'Change game')
+        kb.tap(ENTER, wait=1.5)
+        check('the library knows which game it is', dump('patched-library'), 'tab=Mega Drive', 'game=Sonic The Hedgehog')
+        kb.tap(BACKSPACE, wait=0.5)
+        check('Y shows the versions', dump('patched-versions'), 'version=')
+        kb.tap(ESC, F12)
+        now = os.path.getmtime(where.split('.zip/')[0] + '.zip' if '.zip/' in path else where)
+        check('the game on the card is the same', str(now == before), 'True')
+        new = {f for kind in ('saves', 'savestates') for f in glob.glob('/media/fat/%s/MegaDrive/*' % kind)} - saves
+        check('no save of another name', str([f for f in new if ' + ' + name not in f]), '[]')
+        for f in new:
+            os.remove(f)
+    finally:
+        if kb:
+            kb.close()
+        os.remove(file)
+        for f in reversed(there):
+            os.rmdir(f)
+
+
 def home():
     kept = open(FAVOURITES).read() if os.path.exists(FAVOURITES) else None
     cmd('load_core /media/fat/menu.rbf', 9)
@@ -576,7 +634,10 @@ def home():
         check('home moves', state(), 'main=home')
         dump('home2')
         kb.tap(TAB, wait=0.5)
-        check('X makes a favourite', '%s' % (open(FAVOURITES).read() if os.path.exists(FAVOURITES) else 'no file'), '\t')
+        # The player may have had this one already, and then it stops being one.
+        now = open(FAVOURITES).read() if os.path.exists(FAVOURITES) else ''
+        lines, had = set(now.splitlines()), set((kept or '').splitlines())
+        check('X changes one favourite', '%d %s' % (len(lines ^ had), sorted(lines ^ had)), '1 [', '\\t')
         kb.tap(PREVIOUS, wait=1.5)
         before = dump('home3')
         kb.tap(PREVIOUS, NEXT, wait=0.6)
@@ -707,7 +768,7 @@ if __name__ == '__main__':
         sys.exit('not in the menu core, somebody may be playing: ' + core())
     os.makedirs(OUT, exist_ok=True)
     try:
-        {'pause': pause, 'size': size, 'home': home, 'state-snes': state_snes, 'state-n64': state_n64, 'systems': systems, 'web': web, 'rows': rows, 'lists': lists, 'list-classic': list_classic, 'favourites': favourites}[sys.argv[1]]()
+        {'pause': pause, 'size': size, 'home': home, 'state-snes': state_snes, 'state-n64': state_n64, 'systems': systems, 'web': web, 'rows': rows, 'lists': lists, 'list-classic': list_classic, 'favourites': favourites, 'patches': patches}[sys.argv[1]]()
     except (Exception, SystemExit) as error:  # keep going: the MiSTer must end in the menu
         check('no exception', repr(error), 'none')
     print('FAILED: %s' % failures if failures else 'ALL OK')

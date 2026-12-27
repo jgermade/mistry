@@ -17,6 +17,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use crate::arrange::{self, Progress};
 use crate::library::{self, Covers, Encyclopedia, Game, List, System, SYSTEMS};
+use crate::patch;
 use crate::remote::{Address, Remote};
 use crate::shelf::{mains, same_games};
 use crate::shortcuts;
@@ -371,6 +372,11 @@ impl Site {
                 Ok(self.search(request.query.get("text").map_or("", String::as_str), &request.headers))
             }
             ("POST", "favourite") => self.mark(path, request.query.get("on").is_some_and(|on| on == "true")),
+            ("POST", "patch") => {
+                let name = request.query.get("name").map_or("", String::as_str);
+                self.add_patch(path, name, body, request.length)
+            }
+            ("DELETE", "patch") => self.remove_patch(path, request.query.get("name").map_or("", String::as_str)),
             ("GET", "zip") => self.zip(path),
             ("GET", "remote") => self.remote_state(door),
             ("POST", "remote") => {
@@ -528,6 +534,70 @@ impl Site {
         Ok(Reply::json("true"))
     }
 
+    /// A game by its path, with the CRC32 that its patches are kept by.
+    fn patched(&self, path: &str) -> Result<(Game, u32), Reply> {
+        let unknown = || Reply::error(404, "not a game");
+        let (id, inside) = path.split_once('/').ok_or_else(unknown)?;
+        let system = SYSTEMS.iter().find(|s| s.id == id).ok_or_else(unknown)?;
+        let find = || {
+            let _alone = self.index.lock().unwrap_or_else(|e| e.into_inner());
+            library::catalogue(&self.root, system).into_iter().find(|(game, _)| game.path == inside)
+        };
+        let (game, mut sums) = find().ok_or_else(unknown)?;
+        if !system.zips(&game.path) {
+            return Err(Reply::error(403, "only for games in a cartridge"));
+        }
+        if sums.is_none() {
+            self.crc32(path)?;
+            sums = find().and_then(|(_, sums)| sums);
+        }
+        Ok((game, sums.ok_or_else(unknown)?.content()))
+    }
+
+    /// Keeps a patch for a game, if it can be used with it. The game stays as it is.
+    fn add_patch(&self, path: &str, name: &str, body: &mut impl Read, length: Option<u64>) -> Result<Reply, Reply> {
+        let length = length.ok_or_else(|| Reply::error(411, "how long is it?"))?;
+        if length > zip::MOST {
+            return Err(Reply::error(413, patch::NOT_A_PATCH));
+        }
+        let (game, crc) = self.patched(path)?;
+        let mut patch = Vec::new();
+        body.read_to_end(&mut patch)?;
+        if patch.len() as u64 != length {
+            return Err(Reply::error(400, patch::DAMAGED));
+        }
+        let file = patch::file_name(name, &patch).ok_or_else(|| Reply::error(400, patch::NOT_A_PATCH))?;
+        let before = game.read(&self.root)?;
+        let after = patch::apply(&before, &patch).map_err(|wrong| Reply::error(400, wrong))?;
+        if after == before {
+            return Err(Reply::error(400, patch::NOTHING));
+        }
+        let place = patch::place(&self.root, game.system, crc, &file);
+        fs::create_dir_all(place.parent().ok_or_else(|| Reply::error(400, "bad name"))?)?;
+        // By its name, whatever its format: it is what its saves are called.
+        let taken = patch::all(&self.root, game.system).remove(&crc).unwrap_or_default();
+        if taken.iter().any(|other| patch::name(other).eq_ignore_ascii_case(patch::name(&file))) {
+            return Err(Reply::error(409, "taken"));
+        }
+        crate::install::replace(&place, &patch)?;
+        self.index.lock().unwrap_or_else(|e| e.into_inner()).known.remove(game.system.id);
+        let doubtful = patch::is_doubtful(game.system, &before, &after);
+        Ok(Reply::json(format!("{{\"file\":{},\"doubtful\":{doubtful}}}", quoted(&file))))
+    }
+
+    fn remove_patch(&self, path: &str, file: &str) -> Result<Reply, Reply> {
+        let (game, crc) = self.patched(path)?;
+        if !patch::is_file_name(file) {
+            return Err(Reply::error(400, "bad name"));
+        }
+        let place = patch::place(&self.root, game.system, crc, file);
+        fs::remove_file(&place)?;
+        // Only goes if it was the last one.
+        let _ = place.parent().map(fs::remove_dir);
+        self.index.lock().unwrap_or_else(|e| e.into_inner()).known.remove(game.system.id);
+        Ok(Reply::json("true"))
+    }
+
     fn remote_state(&self, door: Door) -> Result<Reply, Reply> {
         let domain = self.remote.address().map_or(String::new(), |a| a.host);
         Ok(Reply::json(format!(
@@ -587,14 +657,19 @@ impl Site {
         let mut paths = Vec::with_capacity(games.len());
         let names = same_games(&games);
         let mains = mains(&games, &names);
+        let patches = patch::all(&self.root, system);
         let list = games.iter().zip(names.iter().zip(&mains)).map(|((game, sums), (group, main))| {
             let sum = |crc: Option<u32>| crc.map_or("null".to_string(), |crc| format!("\"{crc:08X}\""));
             let cover = covers.find(game).map(|name| cover_path(system, name));
             let inner = sums.as_ref().and_then(|s| s.inner.as_ref()).map_or(String::new(), |inner| {
                 format!(",\"inner\":[{},{}]", quoted(&inner.code), quoted(&inner.title))
             });
+            let own = sums.as_ref().and_then(|sums| patches.get(&sums.content())).filter(|_| system.zips(&game.path));
+            let own = own.map_or(String::new(), |files| {
+                format!(",\"patches\":[{}]", files.iter().map(|file| quoted(file)).collect::<Vec<_>>().join(","))
+            });
             let entry = format!(
-                "{{\"title\":{},\"group\":{},\"path\":{},\"crc\":{},\"bare\":{}{}{},\"cover\":{},\"facts\":[{}]}}",
+                "{{\"title\":{},\"group\":{},\"path\":{},\"crc\":{},\"bare\":{}{}{}{own},\"cover\":{},\"facts\":[{}]}}",
                 quoted(&game.title),
                 quoted(group),
                 quoted(&game.path),
@@ -1191,6 +1266,31 @@ mod tests {
         assert!(arrange("SNES", &list.replace("CB", "00")).1.contains("\"refused\":[\"F-Zero"));
         assert_eq!(arrange("SNES", "Originals.zip\t1\t../a.sfc\ta.sfc").0, 400);
         assert_eq!(arrange("Windows", list).0, 403);
+
+        // A patch, for a game in a zip and for one by itself.
+        fs::write(root.join("games/SNES/Zelda.sfc"), b"abcdef").unwrap();
+        let blue = crate::patch::tests::ips_of(&[(0, b"new")]);
+        for path in ["Originals.zip/F-Zero%20(USA).sfc", "Zelda.sfc"] {
+            let call = format!("/api/patch?path=SNES/{path}");
+            let add = |name: &str, body: &[u8]| {
+                let (status, _, answer) = client.ask("POST", &format!("{call}&name={name}"), "X-Mistry: 1\r\n", body);
+                (status, String::from_utf8(answer).unwrap())
+            };
+            assert_eq!(add("Blue", &blue), (200, "{\"file\":\"Blue.ips\",\"doubtful\":false}".into()));
+            assert_eq!(add("blue", &blue), (409, "{\"error\":\"taken\"}".into()));
+            assert_eq!(add("Red", b"rubbish"), (400, "{\"error\":\"not-a-patch\"}".into()));
+            assert_eq!(add("Red", b"PATCH"), (400, "{\"error\":\"damaged\"}".into()));
+            assert_eq!(add("Red", b"PATCHEOF"), (400, "{\"error\":\"unchanged\"}".into()));
+            assert!(client.get("/api/games?path=SNES").1.contains("\"patches\":[\"Blue.ips\"]"));
+            assert_eq!(client.ask("DELETE", &format!("{call}&name=Blue.ips"), "", b"").0, 403, "no header");
+            assert_eq!(client.change("DELETE", &format!("{call}&name=../Blue.ips"), b""), 400);
+            assert_eq!(client.change("DELETE", &format!("{call}&name=Red.ips"), b""), 404);
+            assert_eq!(client.change("DELETE", &format!("{call}&name=Blue.ips"), b""), 200);
+            assert!(!client.get("/api/games?path=SNES").1.contains("patches"));
+        }
+        assert_eq!(client.change("POST", "/api/patch?path=SNES/none.sfc&name=a", &blue), 404);
+        assert_eq!(fs::read(root.join("games/SNES/Zelda.sfc")).unwrap(), b"abcdef");
+        assert_eq!(fs::read_dir(root.join("mistry/patches/SNES")).unwrap().count(), 0);
 
         // Its own notes, in Mistry's folder.
         assert_eq!(client.change("PUT", "/api/file?path=.meta/SNES/a.json", b"{"), 200);

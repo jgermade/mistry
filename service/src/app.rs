@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::canvas::{Image, Rect};
 use crate::library::{self, Encyclopedia, Game, List, System, SYSTEMS};
 use crate::scene::{Compositor, Node};
-use crate::shelf::{self, Title};
+use crate::shelf::{self, Choice, Title};
 use crate::shortcuts;
 use crate::states::{self, Slot, SLOTS};
 use crate::views::library::{Grid, Library};
@@ -610,8 +610,8 @@ impl App {
             // The game that is running, which may not be the main version.
             None => match self.tabs[self.tab] {
                 Tab::System(s) => (self.shelves.get(s.id).into_iter().flatten())
-                    .position(|title| title.all().any(|g| g.title == self.title)),
-                _ => self.games.iter().position(|g| g.title == self.title),
+                    .position(|title| title.all().any(|g| self.is_playing(g))),
+                _ => self.games.iter().position(|g| self.is_playing(g)),
             },
         };
         self.game = place.unwrap_or(self.game.min(self.games.len().saturating_sub(1)));
@@ -701,7 +701,7 @@ impl App {
         match key {
             Key::Up if self.tab > 0 => return self.change_tab(self.tab - 1),
             Key::Down => return self.change_tab(self.tab + 1),
-            Key::Select => return self.launch(self.games.get(self.game).cloned()),
+            Key::Select => return self.launch(self.games.get(self.game).cloned().map(as_it_is)),
             Key::Versions => return self.choose_version(),
             Key::Lists => self.pick(),
             Key::Left => self.game = self.game.saturating_sub(1),
@@ -726,6 +726,11 @@ impl App {
         self.show()
     }
 
+    /// Whether this is the game that was on when the menu opened.
+    fn is_playing(&self, game: &Game) -> bool {
+        game.title == self.title || shelf::is_patched(&self.title, game)
+    }
+
     /// The title that a game is a version of. None while its system is not read.
     fn title_of(&self, game: &Game) -> Option<&Title> {
         self.shelves.get(game.system.id)?.iter().find(|title| title.has(game))
@@ -733,11 +738,13 @@ impl App {
 
     /// The versions of the game under the cursor and which one to offer: the last one played,
     /// or the main one.
-    fn versions(&self) -> (&[Game], usize) {
-        let Some(game) = self.games.get(self.game) else { return (&[], 0) };
-        let Some(title) = self.title_of(game) else { return (std::slice::from_ref(game), 0) };
-        let place = |played: &Game| title.versions.iter().position(|v| v == played);
-        (&title.versions, self.recents.iter().find_map(place).unwrap_or(0))
+    fn versions(&self) -> (Vec<Choice>, usize) {
+        let Some(game) = self.games.get(self.game) else { return (Vec::new(), 0) };
+        let Some(title) = self.title_of(game) else { return (vec![as_it_is(game.clone())], 0) };
+        let choices = title.choices();
+        let place = |played: &Game| choices.iter().position(|choice| choice.game == *played);
+        let offered = self.recents.iter().find_map(place).unwrap_or(0);
+        (choices, offered)
     }
 
     fn version_key(&mut self, version: usize, key: Key) -> Vec<Effect> {
@@ -746,7 +753,7 @@ impl App {
             Key::Up => Some((version + count - 1) % count.max(1)),
             Key::Down => Some((version + 1) % count.max(1)),
             Key::Back | Key::Versions => None,
-            Key::Select => return self.launch(self.versions().0.get(version).cloned()),
+            Key::Select => return self.launch(self.versions().0.into_iter().nth(version)),
             _ => return Vec::new(),
         };
         self.show()
@@ -761,16 +768,16 @@ impl App {
         self.show()
     }
 
-    fn launch(&mut self, game: Option<Game>) -> Vec<Effect> {
-        let Some(game) = game else { return Vec::new() };
-        let path = match game.launcher(&self.root, &std::env::temp_dir().join("mistry.mgl")) {
+    fn launch(&mut self, choice: Option<Choice>) -> Vec<Effect> {
+        let Some(choice) = choice else { return Vec::new() };
+        let path = match choice.launcher(&self.root) {
             Ok(path) => path,
             Err(e) => {
                 eprintln!("cannot write the launch file: {e}");
                 return Vec::new();
             }
         };
-        if let Err(e) = library::remember(&self.root, &game) {
+        if let Err(e) = library::remember(&self.root, &choice.game) {
             eprintln!("cannot save the recent games: {e}");
         }
         self.close(Effect::Load(path))
@@ -956,7 +963,7 @@ impl App {
                 None => {}
             },
 
-            (Key::Select, _) => return self.launch(self.games.get(self.game).cloned()),
+            (Key::Select, _) => return self.launch(self.games.get(self.game).cloned().map(as_it_is)),
             (Key::Left, _) if searching => self.focus = Focus::Letters,
             (Key::Right, _) if searching => {}
             (Key::Left, _) => self.game = self.game.saturating_sub(1),
@@ -1065,7 +1072,7 @@ impl App {
         };
 
         if let (View::Library, Some(version), Some(game)) = (self.view, self.version, self.games.get(self.game)) {
-            nodes.extend(versions::nodes(&game.name(), self.versions().0, version, w, h));
+            nodes.extend(versions::nodes(&game.name(), &self.versions().0, version, w, h));
         }
 
         if let (View::Library, Some(picking)) = (self.view, &self.picking) {
@@ -1194,6 +1201,11 @@ impl App {
             }
         }
     }
+}
+
+/// Without a patch.
+fn as_it_is(game: Game) -> Choice {
+    Choice { game, patch: None }
 }
 
 fn cover_id(game: &Game) -> CoverId {
@@ -1621,6 +1633,60 @@ mod tests {
         d.handle(Input::Pause { core: "SNES".into(), title, w: 1280, h: 720, states, frame: None });
         d.keys(&[Key::Down, Key::Select]);
         d.has("game=Zelda (Europe)");
+    }
+
+    #[test]
+    fn a_patch_is_one_more_way_to_play() {
+        let mut d = Device::new("patch");
+        let mut zip = crate::zip::Writer::new(Vec::new());
+        for name in ["Zelda (USA).sfc", "Zelda (Europe).sfc"] {
+            zip.add(name, &crate::zip::Packed::plain(name.into())).unwrap();
+        }
+        fs::write(d.root.join("games/SNES/Originals.zip"), zip.finish(b"").unwrap()).unwrap();
+        let game = Game {
+            system: library::system("SNES").unwrap(),
+            title: "Zelda (USA)".into(),
+            path: "Originals.zip/Zelda (USA).sfc".into(),
+        };
+        let before = game.read(&d.root).unwrap();
+        let place = crate::patch::place(&d.root, game.system, crate::zip::crc_of(&before), "Blue & Red.ips");
+        fs::create_dir_all(place.parent().unwrap()).unwrap();
+        fs::write(&place, crate::patch::tests::ips_of(&[(0, b"new")])).unwrap();
+        d.handle(Input::Home { w: 1280, h: 720 });
+        d.keys(&[Key::Down, Key::Down, Key::Down, Key::Right, Key::Right]);
+        let titles = |d: &Device| d.app.versions().0.iter().map(Choice::title).collect::<Vec<_>>();
+        let all = titles(&d);
+        assert!(all.contains(&"Zelda (USA)".into()) && all.contains(&"Zelda (USA) + Blue & Red".into()), "{all:?}");
+
+        // Only when it is chosen, and then it is what starts.
+        let started = |effects: Vec<Effect>| match &effects[..] {
+            [Effect::Load(mgl)] => fs::read_to_string(mgl).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert!(!started(d.keys(&[Key::Select])).contains("Blue"));
+        d.handle(Input::Home { w: 1280, h: 720 });
+        d.keys(&[Key::Versions]);
+        let (from, to) = (d.app.version.unwrap(), all.iter().position(|title| title.ends_with("Red")).unwrap());
+        d.keys(&vec![Key::Down; (to + all.len() - from) % all.len()]);
+        let mgl = started(d.keys(&[Key::Select]));
+        let made = std::env::temp_dir().join("mistry-patched/Zelda (USA) + Blue & Red.sfc");
+        assert!(mgl.contains(&made.to_string_lossy().replace('&', "&amp;")), "{mgl}");
+        let after = fs::read(&made).unwrap();
+        assert_eq!((&after[..3], &after[3..]), (&b"new"[..], &before[3..]));
+        assert_eq!(game.read(&d.root).unwrap(), before);
+        fs::remove_dir_all(made.parent().unwrap()).unwrap();
+
+        // What is kept is the game, and it is found from inside the patched one.
+        assert_eq!(List::Recent.read(&d.root)[0], game);
+        let title = "Zelda (USA) + Blue & Red".into();
+        d.handle(Input::Pause { core: "SNES".into(), title, w: 1280, h: 720, states: String::new(), frame: None });
+        d.keys(&[Key::Down, Key::Select]);
+        d.has("game=Zelda");
+
+        // A broken one starts nothing.
+        fs::write(&place, b"PATCH").unwrap();
+        let broken = d.app.versions().0.swap_remove(to);
+        assert_eq!(d.app.launch(Some(broken)), []);
     }
 
     #[test]

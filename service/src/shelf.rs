@@ -3,9 +3,11 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use crate::library::{self, plain, Game, System};
+use crate::patch;
 use crate::zip::Sums;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -14,9 +16,67 @@ pub struct Title {
     pub versions: Vec<Game>,
     /// Other files with the same as one of them.
     copies: Vec<Game>,
+    /// The files of the patches there are for them, with the place of their version.
+    patches: Vec<(usize, u32, String)>,
+}
+
+/// One of the ways to play a game.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choice {
+    pub game: Game,
+    /// The CRC32 of the game and the file of a patch for it.
+    pub patch: Option<(u32, String)>,
+}
+
+impl Choice {
+    /// It is also what its saves are called, so that they are not mixed with the ones of the game as it was.
+    pub fn title(&self) -> String {
+        match &self.patch {
+            Some((_, file)) => format!("{}{PLUS}{}", self.game.title, patch::name(file)),
+            None => self.game.title.clone(),
+        }
+    }
+
+    /// What the main program has to load. A patched game is made here, in memory.
+    pub fn launcher(&self, root: &Path) -> io::Result<PathBuf> {
+        let folder = std::env::temp_dir();
+        let mgl = folder.join("mistry.mgl");
+        let Some((crc, file)) = &self.patch else { return self.game.launcher(root, &mgl) };
+        let patch = fs::read(patch::place(root, self.game.system, *crc, file))?;
+        let before = self.game.read(root)?;
+        let mut after = patch::apply(&before, &patch).map_err(io::Error::other)?;
+        patch::fix_sum(self.game.system, &before, &mut after);
+        drop(before);
+        // The one before is not needed any more, and memory is.
+        let folder = folder.join("mistry-patched");
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder)?;
+        let extension = self.game.path.rsplit('.').next().unwrap_or_default();
+        let made = folder.join(format!("{}.{extension}", self.title()));
+        fs::write(&made, after)?;
+        Game { path: made.to_string_lossy().into(), ..self.game.clone() }.launcher(root, &mgl)
+    }
+}
+
+/// Between the title of a game and the name of a patch.
+const PLUS: &str = " + ";
+
+/// Whether something called `title` is this game with a patch.
+pub fn is_patched(title: &str, game: &Game) -> bool {
+    title.strip_prefix(&*game.title).is_some_and(|rest| rest.starts_with(PLUS))
 }
 
 impl Title {
+    /// The versions, each one followed by itself with each of its patches.
+    pub fn choices(&self) -> Vec<Choice> {
+        let with = |i: usize| self.patches.iter().filter(move |(of, ..)| *of == i);
+        let each = |(i, game): (usize, &Game)| {
+            let patches = with(i).map(|(_, crc, file)| Some((*crc, file.clone())));
+            [None].into_iter().chain(patches).map(|patch| Choice { game: game.clone(), patch }).collect::<Vec<_>>()
+        };
+        self.versions.iter().enumerate().flat_map(each).collect()
+    }
+
     pub fn main(&self) -> &Game {
         &self.versions[0]
     }
@@ -32,15 +92,15 @@ impl Title {
 
 /// Reads the games of a system from the SD card. The ones that nothing knows go last.
 pub fn read(root: &Path, system: &'static System) -> Vec<Title> {
-    shelve(library::catalogue(root, system))
+    shelve(library::catalogue(root, system), &patch::all(root, system))
 }
 
-fn shelve(games: Vec<(Game, Option<Sums>)>) -> Vec<Title> {
+fn shelve(games: Vec<(Game, Option<Sums>)>, patches: &HashMap<u32, Vec<String>>) -> Vec<Title> {
     let mut together: HashMap<String, Vec<(Game, Option<Sums>)>> = HashMap::new();
     for (name, game) in same_games(&games).into_iter().zip(games) {
         together.entry(name).or_default().push(game);
     }
-    let mut titles: Vec<Title> = together.into_values().map(title).collect();
+    let mut titles: Vec<Title> = together.into_values().map(|games| title(games, patches)).collect();
     titles.sort_by_cached_key(|t| {
         let main = t.main();
         (main.is_unknown(), main.name().to_lowercase(), main.title.to_lowercase(), main.path.clone())
@@ -48,15 +108,20 @@ fn shelve(games: Vec<(Game, Option<Sums>)>) -> Vec<Title> {
     titles
 }
 
-fn title(mut games: Vec<(Game, Option<Sums>)>) -> Title {
+fn title(mut games: Vec<(Game, Option<Sums>)>, patches: &HashMap<u32, Vec<String>>) -> Title {
     games.sort_by_cached_key(|(game, _)| Rank::of(game));
-    let mut title = Title { versions: Vec::new(), copies: Vec::new() };
+    let mut title = Title { versions: Vec::new(), copies: Vec::new(), patches: Vec::new() };
     let mut seen = Vec::new();
     for (game, sums) in games {
-        let content = sums.map(|s| s.bare.unwrap_or(s.crc));
+        let content = sums.map(|s| s.content());
         if content.is_some_and(|c| seen.contains(&c)) {
             title.copies.push(game);
         } else {
+            let own = content.and_then(|crc| Some((crc, patches.get(&crc)?))).filter(|_| game.system.zips(&game.path));
+            let place = title.versions.len();
+            title
+                .patches
+                .extend(own.iter().flat_map(|(crc, files)| files.iter().map(|file| (place, *crc, file.clone()))));
             seen.extend(content);
             title.versions.push(game);
         }
@@ -87,7 +152,7 @@ pub fn same_games(games: &[(Game, Option<Sums>)]) -> Vec<String> {
     let mut seen: HashMap<u32, &str> = HashMap::new();
     for ((_, sums), group) in games.iter().zip(&groups) {
         let Some(sums) = sums else { continue };
-        let other = seen.entry(sums.bare.unwrap_or(sums.crc)).or_insert(group);
+        let other = seen.entry(sums.content()).or_insert(group);
         let (one, other) = (last(&leads, group), last(&leads, other));
         if one != other {
             leads.insert(one, other);
@@ -236,6 +301,10 @@ pub fn search<'a>(titles: impl Iterator<Item = &'a Title>, query: &str) -> Vec<G
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shelve(games: Vec<(Game, Option<Sums>)>) -> Vec<Title> {
+        super::shelve(games, &HashMap::new())
+    }
 
     fn game(path: &str, crc: u32) -> (Game, Option<Sums>) {
         let title = path.rsplit('/').next().unwrap().rsplit_once('.').unwrap().0.to_string();

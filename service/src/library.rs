@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::zip::{Inner, Sums, Zip};
+use crate::zip::{self, Inner, Sums, Zip};
 
 /// How a core takes a kind of file: the menu entry's type and number.
 #[derive(Debug, PartialEq)]
@@ -230,6 +230,22 @@ impl Game {
     /// Changed after it was made, as the web manager found out.
     pub fn is_mod(&self) -> bool {
         self.path.starts_with("Mods.zip/") || self.path.starts_with("Mods/")
+    }
+
+    /// The game itself, in memory, as patches are made for.
+    pub fn read(&self, root: &Path) -> std::io::Result<Vec<u8>> {
+        let folder = self.system.folder(root);
+        let broken = || std::io::Error::new(std::io::ErrorKind::InvalidData, format!("cannot read {:?}", self.path));
+        let data = match in_zip(&self.path) {
+            Some((zip, name)) => {
+                let mut zip = Zip::open(&folder.join(zip)).ok_or_else(broken)?;
+                let index = zip.members.iter().position(|m| m.name == name).ok_or_else(broken)?;
+                zip.packed(index).and_then(|packed| Some(packed.unpacked()?.into_owned())).ok_or_else(broken)?
+            }
+            None if fs::metadata(folder.join(&self.path))?.len() > zip::MOST => return Err(broken()),
+            None => fs::read(folder.join(&self.path))?,
+        };
+        Ok(zip::cartridge(&self.path, data))
     }
 
     fn exists(&self, root: &Path) -> bool {
