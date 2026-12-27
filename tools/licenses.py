@@ -31,6 +31,10 @@ web/ is ROM Manager (MIT) with web/rom-manager.patch of that repository.
 web/datasets/ is made from libretro-database, under CC BY-SA 4.0, and stays under that licence.
     https://github.com/libretro/libretro-database  https://creativecommons.org/licenses/by-sa/4.0/
 
+The lettering of the systems is from Wikimedia Commons, where it is in the public domain or under CC0: it is too simple
+for copyright. The names and logos are trademarks of their owners, who have nothing to do with Mistry, and are only
+used to say which system is which. tools/logos/README.md of that repository has where each one comes from.
+
 These parts have their own licences:''' % (main, rom_manager))
 
 used = {tuple(line.split()[:2]) for line in cargo('tree', '-e', 'normal', '--target', TARGET, '--prefix', 'none').splitlines() if line}

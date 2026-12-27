@@ -12,6 +12,8 @@ pub mod web;
 
 use crate::canvas::Rect;
 use crate::font::font;
+use crate::library::System;
+use crate::logos::logo;
 use crate::scene::Node;
 
 pub const WHITE: u32 = 0xFFF5F5FA;
@@ -39,6 +41,29 @@ pub struct Metrics {
 pub fn metrics(h: i32) -> Metrics {
     let (title, base, small) = if h >= 1000 { (48, 36, 27) } else { (36, 25, 19) };
     Metrics { title, base, small, pad: base, row: font(base).line * 3 / 2 }
+}
+
+/// What a group of games is called. A system, as its maker wrote it when it can be.
+#[derive(Clone, Copy)]
+pub struct Label<'a> {
+    pub name: &'a str,
+    pub system: Option<&'static System>,
+}
+
+impl Label<'_> {
+    /// `px` is the size of the text, and `high` the space for it or for the lettering.
+    pub fn width(&self, px: i32, high: i32) -> i32 {
+        let logo = self.system.and_then(|system| logo(system.id, high));
+        logo.map_or_else(|| font(px).width(self.name), |logo| logo.w)
+    }
+
+    /// In the middle of a space `high` pixels high that starts at `y`.
+    pub fn node(&self, x: i32, y: i32, px: i32, high: i32, colour: u32) -> Node {
+        match self.system.and_then(|system| logo(system.id, high)) {
+            Some(logo) => Node::Logo { x, y: y + (high - logo.h) / 2, colour, logo },
+            None => Node::text(x, y + (high - font(px).line) / 2, px, colour, self.name),
+        }
+    }
 }
 
 /// A frame of `t` pixels around `r`.

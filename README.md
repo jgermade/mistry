@@ -43,6 +43,8 @@ alternative ones (`MiSTer_alt.ini`...) keep the classic UI.
 Game details come from [libretro-database](https://github.com/libretro/libretro-database) (CC BY-SA 4.0) and
 covers from [libretro-thumbnails](https://github.com/libretro-thumbnails), downloaded by the player's browser.
 
+The lettering of the systems comes from [Wikimedia Commons](tools/logos/README.md). Names and logos are trademarks of their owners.
+
 - [Plan](ROADMAP/2026-12-25/overview.md) · [Stack and commands](STACK.md) · [Agent rules](AGENTS.md)
 
 ## Licence

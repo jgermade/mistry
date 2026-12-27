@@ -37,9 +37,8 @@ impl Choice {
         }
     }
 
-    /// What the main program has to load. A patched game is made here, in memory.
-    pub fn launcher(&self, root: &Path) -> io::Result<PathBuf> {
-        let folder = std::env::temp_dir();
+    /// What the main program has to load, made in `folder`, which is in memory. A patched game is made there too.
+    pub fn launcher(&self, root: &Path, folder: &Path) -> io::Result<PathBuf> {
         let mgl = folder.join("mistry.mgl");
         let Some((crc, file)) = &self.patch else { return self.game.launcher(root, &mgl) };
         let patch = fs::read(patch::place(root, self.game.system, *crc, file))?;

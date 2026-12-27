@@ -20,7 +20,7 @@ impl Grid {
         let m = metrics(h);
         let margin = w / 24;
         let columns = if w * 10 / h >= 15 { 5 } else { 4 };
-        let top = m.pad + font(m.title).line + m.pad / 2 + font(m.base).line + m.pad;
+        let top = m.pad + font(m.title).line + m.pad / 2 + tabs_height(h) + m.pad;
         let bottom = h - m.pad - font(m.small).line - m.pad / 2 - font(m.base).line - m.pad / 2;
         let cell_w = (w - 2 * margin) / columns;
         let rows = ((bottom - top) / (cell_w * 3 / 4 + 10)).max(1);
@@ -45,9 +45,14 @@ impl Grid {
     }
 }
 
+/// The space for the lettering of the systems.
+fn tabs_height(h: i32) -> i32 {
+    font(metrics(h).base).line * 3 / 2
+}
+
 pub struct Library<'a> {
     pub heading: &'a str,
-    pub tabs: &'a [&'a str],
+    pub tabs: &'a [Label<'a>],
     pub tab: usize,
     pub on_tabs: bool,
     pub games: &'a [Game],
@@ -65,35 +70,34 @@ pub struct Library<'a> {
 /// Title, place and tabs: the top of the library and of the search.
 pub fn header(v: &Library, w: i32, h: i32) -> Vec<Node> {
     let (m, margin) = (metrics(h), Grid::new(w, h).left);
-    let (base, small) = (font(m.base), font(m.small));
+    let small = font(m.small);
     let mut out = vec![Node::text(margin, m.pad, m.title, WHITE, v.heading)];
     if !v.games.is_empty() {
         let place = format!("{} / {}", v.selected + 1, v.games.len());
         let y = m.pad + (font(m.title).line - small.line) / 2;
         out.push(Node::text(w - margin - small.width(&place), y, m.small, GREY, place));
     }
-    // Tabs scroll so that the selected one is always visible, with some of the next.
+    // The selected tab stays in the middle, and the others go by, cut at the edges of the screen.
+    let high = tabs_height(h);
+    let sizes: Vec<i32> = v.tabs.iter().map(|tab| tab.width(m.base, high)).collect();
     let gap = m.pad * 3 / 2;
-    let widths: Vec<i32> = v.tabs.iter().map(|t| base.width(t) + gap).collect();
-    let space = w - 2 * margin;
-    let total: i32 = widths.iter().sum();
-    let end: i32 = widths.iter().take(v.tab + 2).sum();
-    let mut x = margin - (end - space).clamp(0, (total - gap - space).max(0));
+    let before: i32 = sizes.iter().take(v.tab).map(|size| size + gap).sum();
+    let mut x = (w - sizes.get(v.tab).copied().unwrap_or(0)) / 2 - before;
     let y = m.pad + font(m.title).line + m.pad / 2;
-    for (i, (tab, tab_w)) in v.tabs.iter().zip(widths).enumerate() {
-        if x >= margin && x + tab_w - gap <= w - margin {
+    for (i, (tab, size)) in v.tabs.iter().zip(sizes).enumerate() {
+        if x + size > 0 && x < w {
             let on = i == v.tab;
             if on && v.on_tabs {
-                out.push(Node::Fill(Rect::new(x - m.pad / 2, y - 3, tab_w - gap + m.pad, base.line + 6), BLUE));
+                out.push(Node::Fill(Rect::new(x - m.pad / 2, y - 3, size + m.pad, high + 6), BLUE));
             }
             let colour = match (on, v.on_tabs) {
                 (true, true) => INK,
                 (true, false) => YELLOW,
                 _ => GREY,
             };
-            out.push(Node::text(x, y, m.base, colour, *tab));
+            out.push(tab.node(x, y, m.base, high, colour));
         }
-        x += tab_w;
+        x += size + gap;
     }
     out
 }
@@ -185,4 +189,43 @@ pub fn nodes(v: &Library, w: i32, h: i32, cover: impl Fn(&Game) -> Option<Arc<Im
         hints(&mut out, w, h, &keys);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::SYSTEMS;
+
+    #[test]
+    fn the_selected_tab_is_in_the_middle() {
+        let mut tabs: Vec<Label> = SYSTEMS.iter().map(|s| Label { name: s.name, system: Some(s) }).collect();
+        tabs.insert(0, Label { name: "Recent", system: None });
+        for (w, h) in [(1280, 720), (1280, 1024), (1920, 1080)] {
+            for tab in 0..tabs.len() {
+                for on_tabs in [false, true] {
+                    let view = Library {
+                        heading: "Mistry",
+                        tabs: &tabs,
+                        tab,
+                        on_tabs,
+                        games: &[],
+                        selected: 0,
+                        favourites: &[],
+                        versions: 0,
+                        mixed: false,
+                        empty: "",
+                        home: true,
+                    };
+                    let nodes = header(&view, w, h);
+                    let chosen = if on_tabs { INK } else { YELLOW };
+                    let here = |node: &&Node| matches!(node, Node::Text { colour, .. } | Node::Logo { colour, .. } if *colour == chosen);
+                    let r = nodes.iter().find(here).unwrap().rect();
+                    assert!((2 * r.x + r.w - w).abs() <= 2, "{} at {r:?}", tabs[tab].name);
+                    assert!(r.y > 0 && r.y + r.h <= Grid::new(w, h).top);
+                    let screen = Rect::new(0, 0, w, h);
+                    assert!(nodes.iter().all(|node| !node.rect().intersect(&screen).is_empty()));
+                }
+            }
+        }
+    }
 }

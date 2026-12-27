@@ -91,7 +91,7 @@ pub enum Strip<'a> {
 }
 
 pub struct RowView<'a> {
-    pub label: &'a str,
+    pub label: Label<'a>,
     pub strip: Strip<'a>,
     pub chosen: usize,
     /// Whose games they are, when all are of the same one.
@@ -130,7 +130,7 @@ pub fn nodes(v: &Rows, w: i32, h: i32, cover: impl Fn(&Game) -> Option<Arc<Image
     }
 
     let label = |out: &mut Vec<Node>, row: &RowView, y: i32, colour: u32| {
-        out.push(Node::text(l.margin, y, m.base, colour, row.label));
+        out.push(row.label.node(l.margin, y, m.base, font(m.base).line, colour));
         if let Strip::Games { games, .. } = row.strip {
             if !games.is_empty() {
                 let place = format!("{} / {}", row.chosen + 1, games.len());

@@ -6,6 +6,8 @@
   `scripts/toolchain/mister-rust-linker` (glibc 2.31). Draws every screen; the main program only
   pauses, forwards input and switches the output. Protocol: `service/src/link.rs`.
 - `tools/fontgen/` — makes `service/assets/inter.bin` with `scripts/build-font.sh`, only when the font changes.
+- `tools/logos/` — the lettering of the systems. `node tools/logos.mjs` makes `service/assets/logos.png` with it, only when it
+  changes. Needs Chrome. A system without one is written in the font of the rest.
 - `web/` — the web ROM manager: `wasm-gaming/rom-manager` at `ROM_MANAGER_COMMIT` plus
   `rom-manager.patch` (its "MiSTer mode"). `scripts/build-web.sh` builds `.build/web`, which goes to
   `/media/fat/mistry/web`. The server is `service/src/web.rs`.

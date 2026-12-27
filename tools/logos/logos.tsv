@@ -1,0 +1,26 @@
+# System	File	What is lettering: ink, light, white or dark (see ../logos.mjs)	Part to take	Parts to leave out
+NES	nes.svg	dark
+SNES	snes.svg	ink
+N64	nintendo-64.svg	ink		0.846,0.72,0.88,1
+GAMEBOY	game-boy.svg	ink		0.95,0,1,1
+GBC	game-boy-color.svg	ink		0.54,0.8,0.595,1
+GBA	game-boy-advance.svg	white		0.475,0.6,0.505,1
+VirtualBoy	virtual-boy.svg	ink		0.95,0.8,1,1
+PokemonMini	pokemon-mini.svg	light
+SMS	master-system.svg	ink		0.93,0,1,0.6
+GameGear	game-gear.svg	white
+MegaDrive	mega-drive.svg	dark	0,0.86,1,1
+S32X	32x.svg	light		0.95,0,1,0.3
+MegaCD	mega-cd.svg	light
+PSX	playstation.svg	ink		0.965,0.5,1,1
+TGFX16	pc-engine.svg	ink
+NEOGEO	neo-geo.svg	light
+NGPC	neo-geo-pocket.svg	ink
+WonderSwan	wonderswan.svg	ink
+WonderSwanColor	wonderswan-color.svg	ink	0,0.66,1,1
+Atari2600	atari-2600.svg	ink
+ATARI7800	atari-7800.svg	ink
+AtariLynx	atari-lynx.svg	ink
+Jaguar	atari-jaguar.svg	ink		0,0.76,0.75,1
+Coleco	colecovision.svg	light
+VECTREX	vectrex.svg	white

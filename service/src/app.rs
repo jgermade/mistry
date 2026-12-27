@@ -17,7 +17,7 @@ use crate::views::lists;
 use crate::views::pause::{self, Osd, Pause, Row, SlotView};
 use crate::views::rows::{self, Layout, RowView, Rows, Strip};
 use crate::views::search::{self, Search};
-use crate::views::versions;
+use crate::views::{versions, Label};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
@@ -227,6 +227,8 @@ const COVER_LIMIT: usize = 150;
 
 pub struct App {
     root: PathBuf,
+    /// Where what is to be loaded is made.
+    made: PathBuf,
     view: View,
     /// Home has no game to go back to.
     home: bool,
@@ -287,6 +289,7 @@ impl App {
         App {
             theme,
             root,
+            made: std::env::temp_dir(),
             view: View::Closed,
             home: false,
             style,
@@ -770,7 +773,7 @@ impl App {
 
     fn launch(&mut self, choice: Option<Choice>) -> Vec<Effect> {
         let Some(choice) = choice else { return Vec::new() };
-        let path = match choice.launcher(&self.root) {
+        let path = match choice.launcher(&self.root, &self.made) {
             Ok(path) => path,
             Err(e) => {
                 eprintln!("cannot write the launch file: {e}");
@@ -1044,7 +1047,7 @@ impl App {
             // In the rows theme there are no tabs to go to from here.
             let rows = self.theme == Theme::Rows;
             let tabs = if rows { &self.tabs[self.tab..=self.tab] } else { &self.tabs[..] };
-            let tabs: Vec<&str> = tabs.iter().map(|t| self.name(*t)).collect();
+            let tabs: Vec<Label> = tabs.iter().map(|t| Label { name: self.name(*t), system: t.system() }).collect();
             let starred = self.starred();
             let view = Library {
                 heading: if self.home { "Mistry" } else { "Change game" },
@@ -1140,7 +1143,10 @@ impl App {
         let about = ["Find a game in all the systems".to_string(), address, "Change how this looks".to_string()];
         let tiles: Vec<(&str, String)> = TOOLS.iter().map(|t| self.name(*t)).zip(about).collect();
         let view = |i: usize| RowView {
-            label: if i == tools { "Mistry" } else { self.name(self.tabs[i]) },
+            label: Label {
+                name: if i == tools { "Mistry" } else { self.name(self.tabs[i]) },
+                system: self.tabs[i].system(),
+            },
             strip: if i == tools {
                 Strip::Tools(&tiles)
             } else {
@@ -1638,6 +1644,8 @@ mod tests {
     #[test]
     fn a_patch_is_one_more_way_to_play() {
         let mut d = Device::new("patch");
+        d.app.made = d.root.join("made");
+        fs::create_dir(&d.app.made).unwrap();
         let mut zip = crate::zip::Writer::new(Vec::new());
         for name in ["Zelda (USA).sfc", "Zelda (Europe).sfc"] {
             zip.add(name, &crate::zip::Packed::plain(name.into())).unwrap();
@@ -1669,7 +1677,7 @@ mod tests {
         let (from, to) = (d.app.version.unwrap(), all.iter().position(|title| title.ends_with("Red")).unwrap());
         d.keys(&vec![Key::Down; (to + all.len() - from) % all.len()]);
         let mgl = started(d.keys(&[Key::Select]));
-        let made = std::env::temp_dir().join("mistry-patched/Zelda (USA) + Blue & Red.sfc");
+        let made = d.root.join("made/mistry-patched/Zelda (USA) + Blue & Red.sfc");
         assert!(mgl.contains(&made.to_string_lossy().replace('&', "&amp;")), "{mgl}");
         let after = fs::read(&made).unwrap();
         assert_eq!((&after[..3], &after[3..]), (&b"new"[..], &before[3..]));

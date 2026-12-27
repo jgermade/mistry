@@ -9,6 +9,7 @@ mod font;
 mod install;
 mod library;
 mod link;
+mod logos;
 mod nes;
 mod patch;
 mod remote;
@@ -472,7 +473,7 @@ fn games(root: &Path, system: &str, title: Option<&str>) -> io::Result<()> {
     let choices = || shelf::read(root, system).into_iter().flat_map(|title| title.choices());
     let as_it_is = games.iter().find(|g| g.title == title).map(|game| Choice { game: game.clone(), patch: None });
     let choice = as_it_is.or_else(|| choices().find(|choice| choice.title() == title)).ok_or_else(|| missing(title))?;
-    println!("{}", choice.launcher(root)?.display());
+    println!("{}", choice.launcher(root, &env::temp_dir())?.display());
     Ok(())
 }
 
