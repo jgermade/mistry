@@ -44,6 +44,77 @@ index 0000000..984f3c6
 +<button :class="`mister-heart ${on ? 'on' : ''}`" :tabindex="quiet ? -1 : 0" :aria-pressed="on ? 'true' : 'false'" :aria-label="t('mister.favourite')" :title="t('mister.favourite')" @click="$emit('toggle')">
 +  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.3 4.6 13a4.9 4.9 0 0 1 0-6.9 4.8 4.8 0 0 1 6.8 0l.6.6.6-.6a4.8 4.8 0 0 1 6.8 0 4.9 4.9 0 0 1 0 6.9z" /></svg>
 +</button>
+diff --git a/src/components/PaneEdge.html b/src/components/PaneEdge.html
+new file mode 100644
+index 0000000..3b64029
+--- /dev/null
++++ b/src/components/PaneEdge.html
+@@ -0,0 +1,65 @@
++<!--
++  The edge between two panes: dragged, or moved with the arrow keys, it changes the width of the first
++  one, which starts where the element that holds both does. Two clicks give it back its usual width.
++
++  Events: resize ({ width, done }): `width` in pixels, undefined for the usual one; `done` when it is
++  no longer being dragged.
++-->
++<script :setup="{ width = undefined, label = '' }" lang="ts">
++  const [{ fitWidth, NARROWEST }] = await $importAll(['../helpers/tree-width'])
++
++  let dragging = false
++  /** From the pointer to the edge, so that it does not jump when it is taken. */
++  const grip = { off: 0 }
++  const holderOf = (edge: HTMLElement) => {
++    let holder = edge.parentElement as HTMLElement
++    while (holder.parentElement && getComputedStyle(holder).display === 'contents') holder = holder.parentElement
++    return holder.getBoundingClientRect()
++  }
++  /** Where the first pane ends: this one starts a little before. */
++  const lineOf = (edge: HTMLElement) => edge.getBoundingClientRect().left - parseFloat(getComputedStyle(edge).marginLeft)
++  /** `at` is where the edge is wanted on the screen. */
++  const tell = (edge: HTMLElement, at: number, done: boolean) => {
++    const { left, width } = holderOf(edge)
++    $emit('resize', { width: fitWidth(at - left, width), done })
++  }
++
++  const take = (event: PointerEvent) => {
++    if (event.button !== 0) return
++    const edge = event.currentTarget as HTMLElement
++    event.preventDefault()
++    edge.setPointerCapture(event.pointerId)
++    grip.off = lineOf(edge) - event.clientX
++    dragging = true
++  }
++  const move = (event: PointerEvent, done: boolean) => {
++    if (!dragging) return
++    const edge = event.currentTarget as HTMLElement
++    if (done) dragging = false
++    tell(edge, event.clientX + grip.off, done)
++  }
++  const onKey = (event: KeyboardEvent) => {
++    const step = event.key === 'ArrowLeft' ? -16 : event.key === 'ArrowRight' ? 16 : 0
++    if (!step) return
++    const edge = event.currentTarget as HTMLElement
++    event.preventDefault()
++    tell(edge, lineOf(edge) + step, true)
++  }
++</script>
++
++<div
++  :class="`pane-edge ${dragging ? 'dragging' : ''}`"
++  role="separator"
++  aria-orientation="vertical"
++  tabindex="0"
++  :aria-label="label"
++  :title="label"
++  :aria-valuemin="NARROWEST"
++  :aria-valuenow="width"
++  @pointerdown="take($event)"
++  @pointermove="move($event, false)"
++  @pointerup="move($event, true)"
++  @pointercancel="move($event, true)"
++  @dblclick="$emit('resize', { width: undefined, done: true })"
++  @keydown="onKey($event)"
++></div>
 diff --git a/src/components/SystemsFilter.html b/src/components/SystemsFilter.html
 new file mode 100644
 index 0000000..835a41c
@@ -1346,6 +1417,64 @@ index 0000000..b7fe789
 +
 +/** What the address says, with this route in place of the one it has. */
 +export const addressOf = (route: Route, { pathname, search }: Pick<Location, 'pathname' | 'search'>) => `${pathname}${search}${writeRoute(route)}`;
+diff --git a/src/helpers/tree-width.test.ts b/src/helpers/tree-width.test.ts
+new file mode 100644
+index 0000000..9d18608
+--- /dev/null
++++ b/src/helpers/tree-width.test.ts
+@@ -0,0 +1,20 @@
++import { describe, expect, it } from 'vitest';
++import { BESIDE, fitWidth, NARROWEST, readTreeWidth, writeTreeWidth } from './tree-width';
++
++describe('the width of the tree', () => {
++  it('leaves room for both sides', () => {
++    expect([fitWidth(400.4, 1300), fitWidth(10, 1300), fitWidth(2000, 1300), fitWidth(400, 300)]).toEqual([400, NARROWEST, 1300 - BESIDE, NARROWEST]);
++  });
++
++  it('is there the next time, and goes back to the usual one', () => {
++    const kept = new Map<string, string>();
++    const storage = { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value), removeItem: (key: string) => void kept.delete(key) };
++    expect(readTreeWidth(storage)).toBeUndefined();
++    writeTreeWidth(420, storage);
++    expect(readTreeWidth(storage)).toBe(420);
++    writeTreeWidth(undefined, storage);
++    expect(readTreeWidth(storage)).toBeUndefined();
++    storage.setItem('rom-manager:tree-width', 'wide');
++    expect(readTreeWidth(storage)).toBeUndefined();
++  });
++});
+diff --git a/src/helpers/tree-width.ts b/src/helpers/tree-width.ts
+new file mode 100644
+index 0000000..68078af
+--- /dev/null
++++ b/src/helpers/tree-width.ts
+@@ -0,0 +1,26 @@
++/** How wide the player left the tree, in pixels. Undefined is the usual width. The styles keep it within the window. */
++
++const KEY = 'rom-manager:tree-width';
++export const NARROWEST = 256;
++/** What the pane next to it needs. */
++export const BESIDE = 352;
++
++export const fitWidth = (wanted: number, whole: number) => Math.round(Math.max(NARROWEST, Math.min(wanted, whole - BESIDE)));
++
++export function readTreeWidth(storage: Pick<Storage, 'getItem'> = localStorage): number | undefined {
++  try {
++    const width = Number(storage.getItem(KEY));
++    return width >= NARROWEST ? width : undefined;
++  } catch {
++    return undefined;
++  }
++}
++
++export function writeTreeWidth(width: number | undefined, storage: Pick<Storage, 'setItem' | 'removeItem'> = localStorage): void {
++  try {
++    if (width === undefined) storage.removeItem(KEY);
++    else storage.setItem(KEY, String(width));
++  } catch {
++    // Only for next time.
++  }
++}
 diff --git a/src/lib/LibraryIndexService.ts b/src/lib/LibraryIndexService.ts
 index 3d82658..cc110cb 100644
 --- a/src/lib/LibraryIndexService.ts
@@ -2503,7 +2632,7 @@ index 7926a9f..d62d7cb 100644
  /** The launcher's root, same origin: rom-manager sits at `/roms/` under it. */
  export const LAUNCHER_BASE = '/';
 diff --git a/src/lib/messages/en.yaml b/src/lib/messages/en.yaml
-index 09a2005..7b53b49 100644
+index 09a2005..7d099db 100644
 --- a/src/lib/messages/en.yaml
 +++ b/src/lib/messages/en.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -2514,7 +2643,15 @@ index 09a2005..7b53b49 100644
    locked:
      title: 'Folder remembered: {name}'
      open: 'Open «{name}»'
-@@ -343,6 +344,7 @@ system:
+@@ -117,6 +118,7 @@ library:
+     same: 'The folder and the library were already the same.'
+ 
+ tree:
++  width: 'Drag to change the width. Two clicks: the usual one'
+   title: 'Files'
+   newFolder: 'New folder inside the selected one'
+   addFiles: 'Add files to the selected folder'
+@@ -343,6 +345,7 @@ system:
    path: 'Path'
    about: 'About this System'
    extensions: 'Usual file extensions'
@@ -2522,7 +2659,7 @@ index 09a2005..7b53b49 100644
    key: 'System key'
    medium:
      disc: 'Disc System'
-@@ -402,6 +404,109 @@ mobile:
+@@ -402,6 +405,109 @@ mobile:
    versions: '{count} files'
    oneVersion: '1 file'
  
@@ -2632,7 +2769,7 @@ index 09a2005..7b53b49 100644
  errors:
    library: "Could not open this browser's library"
    sync: 'Could not sync with the library'
-@@ -437,6 +542,8 @@ progress:
+@@ -437,6 +543,8 @@ progress:
    copyingOf: 'Copying {file} ({done} of {total})…'
    adding: 'Adding {file}…'
    addingOf: 'Adding {file} ({done} of {total})…'
@@ -2642,7 +2779,7 @@ index 09a2005..7b53b49 100644
  modal:
    confirm: 'Confirm'
 diff --git a/src/lib/messages/es.yaml b/src/lib/messages/es.yaml
-index 9bce088..3c83fae 100644
+index 9bce088..e3c15d5 100644
 --- a/src/lib/messages/es.yaml
 +++ b/src/lib/messages/es.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -2653,7 +2790,15 @@ index 9bce088..3c83fae 100644
    locked:
      title: 'Carpeta recordada: {name}'
      open: 'Abrir «{name}»'
-@@ -342,6 +343,7 @@ system:
+@@ -117,6 +118,7 @@ library:
+     same: 'La carpeta y la biblioteca ya eran iguales.'
+ 
+ tree:
++  width: 'Arrastra para cambiar el ancho. Con doble clic, el de siempre'
+   title: 'Ficheros'
+   newFolder: 'Nueva carpeta dentro de la seleccionada'
+   addFiles: 'Añadir ficheros a la carpeta seleccionada'
+@@ -342,6 +344,7 @@ system:
    path: 'Ruta'
    about: 'Sobre este Sistema'
    extensions: 'Extensiones habituales'
@@ -2661,7 +2806,7 @@ index 9bce088..3c83fae 100644
    key: 'Clave del Sistema'
    medium:
      disc: 'Sistema de disco'
-@@ -401,6 +403,109 @@ mobile:
+@@ -401,6 +404,109 @@ mobile:
    versions: '{count} archivos'
    oneVersion: '1 archivo'
  
@@ -2771,7 +2916,7 @@ index 9bce088..3c83fae 100644
  errors:
    openFolder: 'No se ha podido abrir la carpeta'
    library: 'No se ha podido abrir la biblioteca de este navegador'
-@@ -436,6 +541,8 @@ progress:
+@@ -436,6 +542,8 @@ progress:
    copyingOf: 'Copiando {file} ({done} de {total})…'
    adding: 'Añadiendo {file}…'
    addingOf: 'Añadiendo {file} ({done} de {total})…'
@@ -2795,7 +2940,7 @@ index 27bc684..fa327a4 100644
 +if (isMistry) retryPictures((src) => src.includes('/api/file?'));
  App.mount('#app');
 diff --git a/src/styles/index.css b/src/styles/index.css
-index c3e278e..2c1e71b 100644
+index c3e278e..a7e8b2d 100644
 --- a/src/styles/index.css
 +++ b/src/styles/index.css
 @@ -250,14 +250,18 @@ code {
@@ -2825,7 +2970,58 @@ index c3e278e..2c1e71b 100644
    color: var(--text-faint);
    font-size: 1rem;
    gap: 1.5rem;
-@@ -1198,6 +1203,17 @@ code {
+@@ -1030,8 +1035,10 @@ code {
+ 
+ .file-tree {
+   position: relative;
+-  flex: 0 0 23.75rem;
+-  width: 23.75rem;
++  flex: none;
++  /* What the player left, if there is room for both sides. */
++  width: clamp(16rem, var(--tree-width, 23.75rem), max(16rem, 100% - 22rem));
++  container: tree / inline-size;
+   border-right: 1px solid var(--border);
+   background-color: var(--surface);
+   display: flex;
+@@ -1039,6 +1046,37 @@ code {
+   overflow: hidden;
+ }
+ 
++/* Over the line between the two panes, wider than it to be easy to take. */
++.pane-edge {
++  position: relative;
++  z-index: 2;
++  flex: none;
++  width: 0.625rem;
++  margin: 0 -0.5rem 0 -0.125rem; /* the scroll bar of the tree is before it */
++  cursor: col-resize;
++  touch-action: none;
++}
++
++.pane-edge::after {
++  content: '';
++  position: absolute;
++  inset: 0 auto 0 0;
++  width: 0.1875rem;
++  background-color: var(--accent);
++  opacity: 0;
++  transition: opacity 0.15s;
++}
++
++.pane-edge:hover::after,
++.pane-edge:focus-visible::after,
++.pane-edge.dragging::after {
++  opacity: 1;
++}
++
++.pane-edge:focus-visible {
++  outline: none;
++}
++
+ .file-tree-header {
+   display: flex;
+   align-items: center;
+@@ -1198,6 +1236,17 @@ code {
    opacity: 0.55;
  }
  
@@ -2843,7 +3039,7 @@ index c3e278e..2c1e71b 100644
  .tree-caret {
    width: 1rem;
    flex: 0 0 1rem;
-@@ -1513,7 +1529,8 @@ code {
+@@ -1513,7 +1562,8 @@ code {
  .details-pane {
    flex: 1;
    overflow-y: auto;
@@ -2853,7 +3049,7 @@ index c3e278e..2c1e71b 100644
    background-color: var(--surface-3);
  }
  
-@@ -1850,6 +1867,7 @@ code {
+@@ -1850,6 +1900,7 @@ code {
    align-items: center;
    justify-content: center;
    height: 100vh;
@@ -2861,7 +3057,7 @@ index c3e278e..2c1e71b 100644
    font-size: 1rem;
    color: var(--text-faint);
  }
-@@ -3131,7 +3149,10 @@ code {
+@@ -3131,7 +3182,10 @@ code {
    display: flex;
    align-items: center;
    gap: 0.5rem;
@@ -2873,7 +3069,7 @@ index c3e278e..2c1e71b 100644
    border-bottom: 1px solid var(--border);
    background-color: var(--surface);
  }
-@@ -3225,11 +3246,12 @@ code {
+@@ -3225,11 +3279,12 @@ code {
    scroll-snap-stop: always;
    overscroll-behavior-y: contain;
    box-sizing: border-box;
@@ -2887,7 +3083,7 @@ index c3e278e..2c1e71b 100644
  }
  
  .mobile-list {
-@@ -3342,6 +3364,11 @@ code {
+@@ -3342,6 +3397,11 @@ code {
      padding-right: 0;
    }
  
@@ -2899,7 +3095,7 @@ index c3e278e..2c1e71b 100644
    .explorer-title {
      font-size: 1.1rem;
    }
-@@ -3393,3 +3420,1073 @@ code {
+@@ -3393,3 +3453,1083 @@ code {
      padding: 0.25rem 0.75rem;
    }
  }
@@ -2966,6 +3162,16 @@ index c3e278e..2c1e71b 100644
 +.file-tree-header .systems-filter {
 +  margin-left: auto;
 +  margin-right: 0.6rem;
++}
++
++@container tree (max-width: 21rem) {
++  .file-tree-header:has(.systems-filter) h3 {
++    display: none;
++  }
++
++  .file-tree-header .systems-filter {
++    margin-left: 0;
++  }
 +}
 +
 +/* On a plate of its own: some consoles are as dark as the page. */
@@ -4966,7 +5172,7 @@ index f71f274..4a2576e 100644
        <div :if="storage?.usage != null && storage.quota != null" class="prefs-storage-meter" aria-hidden="true">
          <span :style="`width: ${Math.min(100, (storage.usage / storage.quota) * 100)}%`"></span>
 diff --git a/src/views/ROMExplorer.html b/src/views/ROMExplorer.html
-index 975da44..5f6c9c5 100644
+index 975da44..8df8eae 100644
 --- a/src/views/ROMExplorer.html
 +++ b/src/views/ROMExplorer.html
 @@ -14,13 +14,19 @@
@@ -4986,7 +5192,7 @@ index 975da44..5f6c9c5 100644
      { buildWizardTree }, { isSharedCover, pickCover }, { imageExtensionOf, isImageName, regionOfScope }, { filterPlanForPath }, { storeService }, { ui, t },
 -    { LibraryIndexService }, { ModService }, { gameIdOf }, { isPatchName }, { isPlayGermade, LAUNCHER_BASE }, { PlayGermadeMigration },
 +    { LibraryIndexService }, { ModService }, { gameIdOf }, { isPatchName }, { isPlayGermade, isMistry, LAUNCHER_BASE }, { PlayGermadeMigration },
-+    Icon, MisterHome, MisterSystem, MisterPlan, MisterGameView, MisterSelectionBar, { addressOf, readRoute, titleOf, writeRoute }, { boxIn }, { factsOf, fileOfGame, groupWith, groupOfFiles, withFavourite, misterGameOf, readSelection, readShowAll, toggleSelected, writeSelection, treeGameOf, writeShowAll },
++    Icon, PaneEdge, { readTreeWidth, writeTreeWidth }, MisterHome, MisterSystem, MisterPlan, MisterGameView, MisterSelectionBar, { addressOf, readRoute, titleOf, writeRoute }, { boxIn }, { factsOf, fileOfGame, groupWith, groupOfFiles, withFavourite, misterGameOf, readSelection, readShowAll, toggleSelected, writeSelection, treeGameOf, writeShowAll },
    ] = await $importAll([
      './Header.html', './WelcomePanel.html', './FileTree.html', './RomDetails.html', './MobilePanels.html',
      './PreferencesModal.html', './MediaDropModal.html', './RomIntakeModal.html', './OrganizePanel.html', '../components/ConfirmModal.html',
@@ -4994,7 +5200,7 @@ index 975da44..5f6c9c5 100644
      '../lib/HandleStoreService', '../helpers/wizard-tree', '../helpers/rom-covers', '../helpers/rom-media', '../helpers/rom-organize',
      '../lib/StoreService', '../lib/ui-state',
      '../lib/LibraryIndexService', '../lib/ModService', '../helpers/library-index', '../helpers/patch', '../lib/host', '../lib/PlayGermadeMigration',
-+    '../components/Icon.html', './MisterHome.html', './MisterSystem.html', './MisterPlan.html', './MisterGame.html', './MisterSelection.html', '../helpers/routes', '../helpers/mister-boxes', '../helpers/mister-library',
++    '../components/Icon.html', '../components/PaneEdge.html', '../helpers/tree-width', './MisterHome.html', './MisterSystem.html', './MisterPlan.html', './MisterGame.html', './MisterSelection.html', '../helpers/routes', '../helpers/mister-boxes', '../helpers/mister-library',
    ])
  
    /** Key behind the tree badges: a record is named after the game, not the file. */
@@ -5023,7 +5229,7 @@ index 975da44..5f6c9c5 100644
      /** Object URLs minted for local covers, revoked when they are replaced. */
      objectUrls: string[] = []
      /** Persisted handles restored from IndexedDB on startup. */
-@@ -215,6 +240,435 @@
+@@ -215,6 +240,441 @@
    }
    $: cacheCovers(activeNode, game, records)
  
@@ -5111,6 +5317,12 @@ index 975da44..5f6c9c5 100644
 +    writeSelection(undefined)
 +  }
 +  let showAll = readShowAll()
++  /** In pixels, once the player changed it. */
++  let treeWidth = readTreeWidth()
++  const setTreeWidth = ({ width, done }: { width?: number; done: boolean }) => {
++    treeWidth = width
++    if (done) writeTreeWidth(width)
++  }
 +  const changeShowAll = (all: boolean) => {
 +    showAll = all
 +    writeShowAll(all)
@@ -5459,7 +5671,7 @@ index 975da44..5f6c9c5 100644
    const releaseCovers = () => {
      for (const url of book.objectUrls) URL.revokeObjectURL(url)
      book.objectUrls = []
-@@ -966,7 +1420,8 @@
+@@ -966,7 +1426,8 @@
        editing = false
        notice = undefined
        organize = undefined
@@ -5469,7 +5681,7 @@ index 975da44..5f6c9c5 100644
      })
  
    /** A game picked in the phone panels: loaded the way the tree loads one. */
-@@ -1022,8 +1477,13 @@
+@@ -1022,8 +1483,13 @@
        const node = storageService.createNodeInstance()
        await node.initializeLibrary()
        storageNodes = new Map(storageNodes).set(LIBRARY_ORIGIN_ID, node)
@@ -5484,7 +5696,7 @@ index 975da44..5f6c9c5 100644
      } catch (err) {
        storeService.setError(err instanceof Error ? err.message : t('errors.library'))
      }
-@@ -1095,14 +1555,40 @@
+@@ -1095,14 +1561,40 @@
        :known-systems="ui.knownSystems"
        :grouped-rows="groupedRows"
        :region-order="regionOrder"
@@ -5525,7 +5737,7 @@ index 975da44..5f6c9c5 100644
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1111,9 +1597,10 @@
+@@ -1111,9 +1603,10 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"
@@ -5538,7 +5750,16 @@ index 975da44..5f6c9c5 100644
          :mods="gameMods?.mods ?? []"
          :mod-actions="modActions"
          @edit="editing = true"
-@@ -1135,10 +1622,13 @@
+@@ -1125,7 +1618,7 @@
+       />
+     </MobilePanels>
+   </div>
+-  <div :else class="explorer-container">
++  <div :else class="explorer-container" :style="treeWidth ? `--tree-width: ${treeWidth}px` : ''">
+     <FileTree
+       :each="treeKey in [`${ui.activeOriginId}:0`]"
+       :key="treeKey"
+@@ -1135,10 +1628,13 @@
        :can-group="canGroup"
        :is-grouped="isGrouped"
        :grouped-rows="groupedRows"
@@ -5555,8 +5776,11 @@ index 975da44..5f6c9c5 100644
        @game-change="gameChange($event.detail)"
        @folder-change="folder = $event.detail ?? undefined"
        @visible-change="visibleChange($event.detail)"
-@@ -1150,12 +1640,60 @@
+@@ -1148,14 +1644,63 @@
+       @toggle-grouping="toggleGrouping($event.detail)"
+       @organize="planOrganize($event.detail)"
      />
++    <PaneEdge :width="treeWidth" :label="t('tree.width')" @resize="setTreeWidth($event.detail)" />
  
      <!-- The pane takes files from outside: an image for the game on screen, or anything for the folder picked. -->
 -    <div :class="`details-pane ${dropping ? 'drop-target' : ''}`" @dragover="onPaneDragOver" @dragleave="onPaneDragLeave" @drop="onPaneDrop">
@@ -5617,7 +5841,7 @@ index 975da44..5f6c9c5 100644
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1164,9 +1702,10 @@
+@@ -1164,9 +1709,10 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"
@@ -5630,7 +5854,7 @@ index 975da44..5f6c9c5 100644
          :mods="gameMods?.mods ?? []"
          :mod-actions="modActions"
          @edit="editing = true"
-@@ -1231,6 +1770,8 @@
+@@ -1231,6 +1777,8 @@
      @cancel="cancelIntake()"
    />
  
