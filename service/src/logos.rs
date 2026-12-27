@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::canvas::{mix, Image, Rect};
 
 static PICTURE: &[u8] = include_bytes!("../assets/logos.png");
-/// Id, width, height and top of each one in the picture.
+/// Id, width, height and top of each one in the picture, and how many times the space of the rest it takes.
 static PLACES: &str = include_str!("../assets/logos.txt");
 
 #[derive(Debug, PartialEq)]
@@ -15,6 +15,7 @@ pub struct Logo {
     pub w: i32,
     pub h: i32,
     cover: Vec<u8>,
+    bigger: f32,
 }
 
 /// How many times wider than high they are at most.
@@ -32,8 +33,9 @@ fn all() -> &'static HashMap<&'static str, Logo> {
             let id = fields.next()?;
             let mut number = || fields.next()?.parse::<usize>().ok();
             let (w, h, top) = (number()?, number()?, number()?);
+            let bigger = fields.next()?.parse().ok()?;
             let cover = data[top * across..][..h * across].chunks(across).flat_map(|row| &row[..w]).copied().collect();
-            Some((id, Logo { w: w as i32, h: h as i32, cover }))
+            Some((id, Logo { w: w as i32, h: h as i32, cover, bigger }))
         };
         PLACES.lines().filter_map(place).collect()
     })
@@ -52,7 +54,7 @@ impl Logo {
     /// They look alike with the same area, whatever their shape, as long as they fit.
     fn sized(&self, high: i32) -> Logo {
         let (w, h, high) = (self.w as f32, self.h as f32, high as f32);
-        let area = high * high * 2.4;
+        let area = high * high * 2.4 * self.bigger;
         let scale = (high / h).min(high * WIDEST as f32 / w).min((area / (w * h)).sqrt());
         let size = |length: f32| ((length * scale).round() as i32).max(1);
         self.scaled(size(w), size(h))
@@ -62,7 +64,7 @@ impl Logo {
         let across = shrink(&self.cover, self.w as usize, w as usize);
         let turned = turn(&across, w as usize);
         let down = shrink(&turned, self.h as usize, h as usize);
-        Logo { w, h, cover: turn(&down, h as usize) }
+        Logo { w, h, cover: turn(&down, h as usize), bigger: self.bigger }
     }
 
     pub fn draw(&self, canvas: &mut Image, clip: &Rect, x: i32, y: i32, colour: u32) {
@@ -125,10 +127,10 @@ mod tests {
 
     #[test]
     fn made_small_they_weigh_the_same() {
-        let big = Logo { w: 4, h: 2, cover: vec![255, 255, 0, 0, 255, 255, 0, 100] };
+        let big = Logo { w: 4, h: 2, cover: vec![255, 255, 0, 0, 255, 255, 0, 100], bigger: 1.0 };
         assert_eq!(big.scaled(2, 1).cover, [255, 25]);
         assert_eq!(big.scaled(4, 2), big);
-        assert_eq!(Logo { w: 3, h: 1, cover: vec![90, 0, 90] }.scaled(2, 1).cover, [60, 60]);
+        assert_eq!(Logo { w: 3, h: 1, cover: vec![90, 0, 90], bigger: 1.0 }.scaled(2, 1).cover, [60, 60]);
         let mut canvas = Image::new(3, 3, 0xFF000000);
         big.draw(&mut canvas, &Rect::new(0, 0, 3, 3), -1, 2, 0xFFFFFFFF);
         assert_eq!(canvas.row(2, 0, 3), [0xFFFFFFFF, 0xFF000000, 0xFF000000]);

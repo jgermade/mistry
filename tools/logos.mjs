@@ -12,16 +12,17 @@ const BOX = { width: 640, height: 128 };
 
 // `keep` says which part of the drawing are the letters: what is there at all ("ink"), what is light, or what is not white.
 // `crop` is the part of the drawing to take, and `without` the ones to leave out, from 0 to 1: left, top, right, bottom.
+// `bigger` is for letters that are small in their drawing: how many times the space of the rest it takes.
 const logos = readFileSync(join(here, 'logos/logos.tsv'), 'utf8').split('\n').filter((line) => line && !line.startsWith('#'))
-  .map((line) => line.split('\t')).map(([system, file, keep, crop, without]) => ({
-    system, keep, crop: crop ? crop.split(',').map(Number) : [0, 0, 1, 1],
+  .map((line) => line.split('\t')).map(([system, file, keep, crop, without, bigger]) => ({
+    system, keep, bigger: bigger || '1', crop: crop ? crop.split(',').map(Number) : [0, 0, 1, 1],
     without: (without ?? '').split(' ').filter(Boolean).map((one) => one.split(',').map(Number)),
     svg: `data:image/svg+xml;base64,${readFileSync(join(here, 'logos', file)).toString('base64')}`,
   }));
 
 async function draw(logos, BOX) {
   const parts = [];
-  for (const { system, keep, crop, without, svg } of logos) {
+  for (const { system, keep, crop, without, bigger, svg } of logos) {
     const image = new Image();
     image.src = svg;
     await image.decode();
@@ -52,17 +53,17 @@ async function draw(logos, BOX) {
     pen.putImageData(pixels, 0, 0);
     const [fromW, fromH] = [box[2] - box[0], box[3] - box[1]];
     const scale = Math.min(BOX.width / fromW, BOX.height / fromH, 1);
-    parts.push({ system, mask, from: [box[0], box[1], fromW, fromH], w: Math.round(fromW * scale), h: Math.round(fromH * scale) });
+    parts.push({ system, bigger, mask, from: [box[0], box[1], fromW, fromH], w: Math.round(fromW * scale), h: Math.round(fromH * scale) });
   }
   const sheet = new OffscreenCanvas(Math.max(...parts.map((part) => part.w)), parts.reduce((sum, part) => sum + part.h, 0));
   const pen = sheet.getContext('2d');
   pen.fillRect(0, 0, sheet.width, sheet.height);
   pen.imageSmoothingQuality = 'high';
   let top = 0;
-  const lines = parts.map(({ system, mask, from, w, h }) => {
+  const lines = parts.map(({ system, bigger, mask, from, w, h }) => {
     pen.drawImage(mask, ...from, 0, top, w, h);
     top += h;
-    return `${system} ${w} ${h} ${top - h}`;
+    return `${system} ${w} ${h} ${top - h} ${bigger}`;
   });
   const { data } = pen.getImageData(0, 0, sheet.width, sheet.height);
   const rows = [];

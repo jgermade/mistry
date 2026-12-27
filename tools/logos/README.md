@@ -1,6 +1,6 @@
 # The lettering of the systems
 
-From Wikimedia Commons, where these drawings are in the public domain (too simple for copyright) or under CC0. The names and
+All but one are from Wikimedia Commons, where these drawings are in the public domain (too simple for copyright) or under CC0. The names and
 logos are trademarks of their owners, who have nothing to do with Mistry. They only say which system is which.
 
 `logos.tsv` says which part of each drawing is lettering, and `node tools/logos.mjs` makes `service/assets/logos.png` and
@@ -18,9 +18,10 @@ logos are trademarks of their owners, who have nothing to do with Mistry. They o
 | PokemonMini | `pokemon-mini.svg` | [Pokemon mini logo.svg](https://commons.wikimedia.org/wiki/File:Pokemon_mini_logo.svg) | Nintendo | Public domain |
 | SMS | `master-system.svg` | [Master System Logo.svg](https://commons.wikimedia.org/wiki/File:Master_System_Logo.svg) | All copyrights and trademarks owned by Sega Corporation (KK | Public domain |
 | GameGear | `game-gear.svg` | [Game gear eu logo.svg](https://commons.wikimedia.org/wiki/File:Game_gear_eu_logo.svg) | SEGA | Public domain |
-| MegaDrive | `mega-drive.svg` | [MegaDriveJPLogo.svg](https://commons.wikimedia.org/wiki/File:MegaDriveJPLogo.svg) | Sega | Public domain |
+| MegaDrive | `mega-drive.svg` | The European logo, drawn for this repository | Mistry | GPL-3.0-or-later, as the rest |
 | S32X | `32x.svg` | [Sega 32X logo.svg](https://commons.wikimedia.org/wiki/File:Sega_32X_logo.svg) | Sega | Public domain |
 | MegaCD | `mega-cd.svg` | [Sega CD Logo.svg](https://commons.wikimedia.org/wiki/File:Sega_CD_Logo.svg) | Stephan Sokolow (ssokolow) | Public domain |
+| Saturn | `saturn.svg` | [Sega Saturn (Japan) (Black Planet).svg](https://commons.wikimedia.org/wiki/File:Sega_Saturn_(Japan)_(Black_Planet).svg) | JustDanPatrick | Public domain |
 | PSX | `playstation.svg` | [PlayStation Wordmark.svg](https://commons.wikimedia.org/wiki/File:PlayStation_Wordmark.svg) | Sony Computer Entertainment | Public domain |
 | TGFX16 | `pc-engine.svg` | [PC engine logo red.svg](https://commons.wikimedia.org/wiki/File:PC_engine_logo_red.svg) | NEC | Public domain |
 | NEOGEO | `neo-geo.svg` | [Neo Geo logo.svg](https://commons.wikimedia.org/wiki/File:Neo_Geo_logo.svg) | Shad-dim SNK | Public domain |

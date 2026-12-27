@@ -45,9 +45,9 @@ impl Grid {
     }
 }
 
-/// The space for the lettering of the systems.
+/// The space for the lettering of the selected system. The others are smaller.
 fn tabs_height(h: i32) -> i32 {
-    font(metrics(h).base).line * 3 / 2
+    font(metrics(h).base).line * 2
 }
 
 pub struct Library<'a> {
@@ -79,7 +79,9 @@ pub fn header(v: &Library, w: i32, h: i32) -> Vec<Node> {
     }
     // The selected tab stays in the middle, and the others go by, cut at the edges of the screen.
     let high = tabs_height(h);
-    let sizes: Vec<i32> = v.tabs.iter().map(|tab| tab.width(m.base, high)).collect();
+    let size_of = |i: usize| if i == v.tab { (m.title, high) } else { (m.base, high * 7 / 10) };
+    let width = |(i, tab): (usize, &Label)| tab.width(size_of(i).0, size_of(i).1);
+    let sizes: Vec<i32> = v.tabs.iter().enumerate().map(width).collect();
     let gap = m.pad * 3 / 2;
     let before: i32 = sizes.iter().take(v.tab).map(|size| size + gap).sum();
     let mut x = (w - sizes.get(v.tab).copied().unwrap_or(0)) / 2 - before;
@@ -95,7 +97,8 @@ pub fn header(v: &Library, w: i32, h: i32) -> Vec<Node> {
                 (true, false) => YELLOW,
                 _ => GREY,
             };
-            out.push(tab.node(x, y, m.base, high, colour));
+            let (px, own) = size_of(i);
+            out.push(tab.node(x, y + (high - own) / 2, px, own, colour));
         }
         x += size + gap;
     }
@@ -222,6 +225,8 @@ mod tests {
                     let r = nodes.iter().find(here).unwrap().rect();
                     assert!((2 * r.x + r.w - w).abs() <= 2, "{} at {r:?}", tabs[tab].name);
                     assert!(r.y > 0 && r.y + r.h <= Grid::new(w, h).top);
+                    let usual = tabs[tab].width(metrics(h).base, tabs_height(h) * 7 / 10);
+                    assert!(r.w > usual, "{} is not bigger", tabs[tab].name);
                     let screen = Rect::new(0, 0, w, h);
                     assert!(nodes.iter().all(|node| !node.rect().intersect(&screen).is_empty()));
                 }
