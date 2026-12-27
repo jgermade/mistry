@@ -940,6 +940,101 @@ index 0000000..4360164
 +    '',
 +  ].join('\n');
 +}
+diff --git a/src/helpers/retry-pictures.test.ts b/src/helpers/retry-pictures.test.ts
+new file mode 100644
+index 0000000..da111b4
+--- /dev/null
++++ b/src/helpers/retry-pictures.test.ts
+@@ -0,0 +1,43 @@
++import { describe, expect, it } from 'vitest';
++import { pictureRetrier } from './retry-pictures';
++
++const pictureOf = (src: string) => {
++  const classes = new Set<string>();
++  const asked: string[] = [];
++  return {
++    asked, classes, isConnected: true,
++    classList: { add: (name: string) => void classes.add(name), remove: (name: string) => void classes.delete(name) } as unknown as DOMTokenList,
++    get src() { return src; },
++    set src(next: string) { src = next; asked.push(next); },
++  };
++};
++
++describe('pictures that did not arrive', () => {
++  const waiting: { run: () => void; wait: number }[] = [];
++  const retrier = pictureRetrier((src) => src.startsWith('/api/file'), (run, wait) => void waiting.push({ run, wait }));
++
++  it('are asked for again, less and less often, until it gives up', () => {
++    const picture = pictureOf('/api/file?path=a');
++    const waits: number[] = [];
++    for (let i = 0; i < 6; i++) {
++      retrier.failed(picture);
++      const next = waiting.pop();
++      if (next) { waits.push(next.wait); next.run(); }
++    }
++    expect(waits).toEqual([1000, 3000, 8000, 20000]);
++    expect(picture.asked).toHaveLength(4);
++    expect(picture.classes.has('not-arrived')).toBe(true);
++    retrier.arrived(picture);
++    expect(picture.classes.has('not-arrived')).toBe(false);
++  });
++
++  it('are left alone when they show something else by then, or are not of the library', () => {
++    const picture = pictureOf('/api/file?path=a');
++    retrier.failed(picture);
++    picture.src = '/api/file?path=b';
++    waiting.pop()?.run();
++    expect(picture.asked).toEqual(['/api/file?path=b']);
++    retrier.failed(pictureOf('https://example.com/a.png'));
++    expect(waiting).toHaveLength(0);
++  });
++});
+diff --git a/src/helpers/retry-pictures.ts b/src/helpers/retry-pictures.ts
+new file mode 100644
+index 0000000..dac7617
+--- /dev/null
++++ b/src/helpers/retry-pictures.ts
+@@ -0,0 +1,40 @@
++/**
++ * Asks again for the pictures of the library that did not arrive. Browsers never do, and one that
++ * failed once, as when the tunnel to the MiSTer connects again, would stay broken until a reload.
++ */
++
++/** How long to wait before each new try, in milliseconds. */
++const WAITS = [1000, 3000, 8000, 20000];
++
++type Picture = Pick<HTMLImageElement, 'src' | 'isConnected' | 'classList'>;
++
++export function pictureRetrier(isOurs: (src: string) => boolean, later: (run: () => void, wait: number) => void = (run, wait) => void setTimeout(run, wait)) {
++  const tries = new WeakMap<Picture, { src: string; count: number }>();
++  return {
++    failed(picture: Picture): void {
++      const { src } = picture;
++      if (!isOurs(src)) return;
++      picture.classList.add('not-arrived');
++      const before = tries.get(picture);
++      const count = before?.src === src ? before.count : 0;
++      if (count >= WAITS.length) return;
++      tries.set(picture, { src, count: count + 1 });
++      later(() => {
++        // The same element may show another game by now.
++        if (picture.isConnected && picture.src === src) picture.src = src;
++      }, WAITS[count]);
++    },
++    arrived(picture: Picture): void {
++      picture.classList.remove('not-arrived');
++      tries.delete(picture);
++    },
++  };
++}
++
++/** For all the pictures of the page, also those to come. */
++export function retryPictures(isOurs: (src: string) => boolean): void {
++  const retrier = pictureRetrier(isOurs);
++  // These events do not go up the page, but they do go down.
++  document.addEventListener('error', ({ target }) => { if (target instanceof HTMLImageElement) retrier.failed(target); }, true);
++  document.addEventListener('load', ({ target }) => { if (target instanceof HTMLImageElement) retrier.arrived(target); }, true);
++}
 diff --git a/src/lib/LibraryIndexService.ts b/src/lib/LibraryIndexService.ts
 index 3d82658..cc110cb 100644
 --- a/src/lib/LibraryIndexService.ts
@@ -2287,8 +2382,22 @@ index 9bce088..3c89f1c 100644
  
  modal:
    confirm: 'Confirmar'
+diff --git a/src/main.ts b/src/main.ts
+index 27bc684..fa327a4 100644
+--- a/src/main.ts
++++ b/src/main.ts
+@@ -3,6 +3,9 @@
+  * next.html beside the Preact app; it becomes the only entry when that is done.
+  */
+ import './styles/index.css';
++import { retryPictures } from './helpers/retry-pictures';
++import { isMistry } from './lib/host';
+ import App from './views/App.html';
+ 
++if (isMistry) retryPictures((src) => src.includes('/api/file?'));
+ App.mount('#app');
 diff --git a/src/styles/index.css b/src/styles/index.css
-index c3e278e..72d0fce 100644
+index c3e278e..96d7425 100644
 --- a/src/styles/index.css
 +++ b/src/styles/index.css
 @@ -250,14 +250,18 @@ code {
@@ -2338,7 +2447,7 @@ index c3e278e..72d0fce 100644
    .explorer-title {
      font-size: 1.1rem;
    }
-@@ -3393,3 +3404,926 @@ code {
+@@ -3393,3 +3404,931 @@ code {
      padding: 0.25rem 0.75rem;
    }
  }
@@ -2975,6 +3084,11 @@ index c3e278e..72d0fce 100644
 +  flex: 0 0 13rem;
 +  align-items: flex-start;
 +  align-self: flex-start;
++}
++
++/* While it is asked for again. */
++img.not-arrived {
++  visibility: hidden;
 +}
 +
 +.mister-game-hero .mister-box img {

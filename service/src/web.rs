@@ -24,7 +24,11 @@ use crate::watch::{News, Watch};
 use crate::zip::{self, Zip};
 
 pub const PORT: u16 = 8779;
-const CONNECTIONS: usize = 24;
+const CONNECTIONS: usize = 64;
+/// From here on a connection ends with its answer, to make room for others.
+const CROWDED: usize = CONNECTIONS / 2;
+/// How long a connection may do nothing. Browsers, and the gate of the tunnel, keep them for later.
+const IDLE: Duration = Duration::from_secs(10);
 const CHUNK: usize = 64 << 10;
 /// Covers shown of each system.
 const SAMPLE: usize = 4;
@@ -243,10 +247,11 @@ impl Site {
                 break;
             }
             let Ok(stream) = stream else { continue };
-            if self.connections.fetch_add(1, Ordering::Relaxed) >= CONNECTIONS {
-                self.connections.fetch_sub(1, Ordering::Relaxed);
-                continue; // dropped: the browser tries again
+            // They wait for their turn. Dropped, a cover would stay broken: browsers do not ask for it again.
+            while self.connections.load(Ordering::Relaxed) >= CONNECTIONS && !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
             }
+            self.connections.fetch_add(1, Ordering::Relaxed);
             let site = self.clone();
             std::thread::spawn(move || {
                 // Behind the game and the menus.
@@ -260,19 +265,22 @@ impl Site {
     }
 
     fn talk(&self, stream: TcpStream, door: Door) -> io::Result<()> {
-        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
         stream.set_write_timeout(Some(Duration::from_secs(30)))?;
         stream.set_nodelay(true)?;
         let mut writer = stream.try_clone()?;
         let mut reader = BufReader::with_capacity(CHUNK, stream);
-        while let Some(request) = read_request(&mut reader)? {
+        loop {
+            writer.set_read_timeout(Some(IDLE))?; // the same socket as the reader's
+            let Some(request) = read_request(&mut reader)? else { break };
+            writer.set_read_timeout(Some(Duration::from_secs(30)))?;
             let length = request.length.unwrap_or(0);
             let mut body = (&mut reader).take(length);
             let head = request.method == "HEAD";
             let reply = self.answer(&request, &mut body, door).unwrap_or_else(|reply| reply);
             // What is left of a refused upload is not worth reading: the connection ends.
             let left = body.limit();
-            let close = left > 0 || request.headers.get("connection").is_some_and(|c| c.eq_ignore_ascii_case("close"));
+            let asked = request.headers.get("connection").is_some_and(|c| c.eq_ignore_ascii_case("close"));
+            let close = left > 0 || asked || self.connections.load(Ordering::Relaxed) > CROWDED;
             send(&mut writer, reply, head, close)?;
             if close {
                 break;
@@ -971,6 +979,28 @@ mod tests {
         fn change(&self, method: &str, target: &str, body: &[u8]) -> u16 {
             self.ask(method, target, "X-Mistry: 1\r\n", body).0
         }
+    }
+
+    #[test]
+    fn many_idle_connections_do_not_leave_others_out() {
+        let root = std::env::temp_dir().join(format!("mistry-crowd-{}", std::process::id()));
+        fs::create_dir_all(root.join("games")).unwrap();
+        fs::create_dir_all(root.join("mistry")).unwrap();
+        let site = Arc::new(Site::open(&root, Duration::ZERO, Box::new(|| {})).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || site.run(listener, &AtomicBool::new(false), Door::Home));
+        // Twice as many as there is room for, all kept open by this side.
+        let mut kept = Vec::new();
+        for _ in 0..2 * CONNECTIONS {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+            let mut start = [0; 12];
+            stream.read_exact(&mut start).unwrap();
+            assert_eq!(&start, b"HTTP/1.1 200");
+            kept.push(stream);
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
