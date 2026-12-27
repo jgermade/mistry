@@ -2795,7 +2795,7 @@ index 27bc684..fa327a4 100644
 +if (isMistry) retryPictures((src) => src.includes('/api/file?'));
  App.mount('#app');
 diff --git a/src/styles/index.css b/src/styles/index.css
-index c3e278e..3aee2cd 100644
+index c3e278e..2c1e71b 100644
 --- a/src/styles/index.css
 +++ b/src/styles/index.css
 @@ -250,14 +250,18 @@ code {
@@ -2899,7 +2899,7 @@ index c3e278e..3aee2cd 100644
    .explorer-title {
      font-size: 1.1rem;
    }
-@@ -3393,3 +3420,1042 @@ code {
+@@ -3393,3 +3420,1073 @@ code {
      padding: 0.25rem 0.75rem;
    }
  }
@@ -3364,6 +3364,15 @@ index c3e278e..3aee2cd 100644
 +  fill: currentColor;
 +}
 +
++.mister-heart,
++.mister-heart svg {
++  transition: background-color 0.15s, color 0.15s, transform 0.15s;
++}
++
++.mister-heart:active svg {
++  transform: scale(0.88);
++}
++
 +.mister-heart:focus-visible {
 +  outline: 0.1875rem solid var(--accent);
 +  outline-offset: 0.125rem;
@@ -3412,6 +3421,23 @@ index c3e278e..3aee2cd 100644
 +/* The title that stands for a cover leaves room for it. */
 +.mister-games .mister-box-blank {
 +  padding-right: 2.9rem;
++}
++
++/* Only with a mouse: on a phone it would stay after a touch. */
++@media (hover: hover) {
++  .mister-heart:hover {
++    background-color: color-mix(in srgb, #f0325c 18%, transparent);
++    color: #f0325c;
++  }
++
++  .mister-heart-place .mister-heart:hover {
++    background-color: rgba(0, 0, 0, 0.85);
++    color: #ff5c80;
++  }
++
++  .mister-heart:hover:not(:active) svg {
++    transform: scale(1.15);
++  }
 +}
 +
 +/* Without a mouse there is nothing to bring it out. */
@@ -3680,6 +3706,11 @@ index c3e278e..3aee2cd 100644
 +}
 +
 +@media (prefers-reduced-motion: reduce) {
++  .mister-heart,
++  .mister-heart svg {
++    transition: none;
++  }
++
 +  .mister-shelf img,
 +  .mister-box > * {
 +    transition: none;
