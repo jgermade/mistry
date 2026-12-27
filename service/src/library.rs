@@ -121,6 +121,14 @@ impl System {
         self.id == ARCADE
     }
 
+    /// Seconds that its core needs before it takes a file, as Zaparoo has them.
+    fn delay(&self) -> u8 {
+        match self.id {
+            "NES" | "SNES" | "GAMEBOY" | "GBC" | "GBA" | "NGPC" | "Saturn" => 2,
+            _ => 1,
+        }
+    }
+
     /// Whether a file can go in a zip with others. The core reads discs in pieces, which it cannot do there.
     pub fn zips(&self, name: &str) -> bool {
         self.opens_zips() && self.entry(name).is_some_and(|entry| entry.kind == 'f')
@@ -154,10 +162,9 @@ impl Game {
     pub fn mgl(&self, root: &Path) -> String {
         let entry = self.system.entry(&self.path).unwrap_or(&self.system.entries[0]);
         let name = if self.system.renamed { format!("<setname>{}</setname>\n", self.system.id) } else { String::new() };
-        // Two seconds is what the slowest cores need before they take a file.
         format!(
-            "<mistergamedescription>\n<rbf>{}</rbf>\n{name}<file delay=\"2\" type=\"{}\" index=\"{}\" path=\"{}\"/>\n</mistergamedescription>\n",
-            self.system.rbf, entry.kind, self.index(root, entry), xml_escape(&self.path)
+            "<mistergamedescription>\n<rbf>{}</rbf>\n{name}<file delay=\"{}\" type=\"{}\" index=\"{}\" path=\"{}\"/>\n</mistergamedescription>\n",
+            self.system.rbf, self.system.delay(), entry.kind, self.index(root, entry), xml_escape(&self.path)
         )
     }
 
@@ -992,7 +999,7 @@ pub(crate) mod tests {
         assert_eq!(titles(&scan(&root, system("NEOGEO").unwrap())), ["Metal Slug & co"]);
         assert!(first("GameGear")
             .mgl(&root)
-            .contains("<setname>GameGear</setname>\n<file delay=\"2\" type=\"f\" index=\"2\""));
+            .contains("<setname>GameGear</setname>\n<file delay=\"1\" type=\"f\" index=\"2\""));
         assert!(first("PSX").mgl(&root).contains("type=\"s\" index=\"1\" path=\"Tekken 3/Tekken 3.cue\""));
         assert_eq!(scan(&root, system("_Arcade").unwrap()).len(), 1);
         let mut known = Encyclopedia::default();

@@ -13,6 +13,9 @@ bool mistry_ui(uint32_t &key, bool idle);
 // instead of the list of cores, if the player came from there.
 bool mistry_home();
 
+// A game is being read. Returns true when Mistry shows it, and nothing else has to.
+bool mistry_progress(int current, int max);
+
 // Handles "mistry_*" lines written to /dev/MiSTer_cmd.
 void mistry_cmd(const char *cmd);
 

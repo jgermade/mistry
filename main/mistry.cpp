@@ -29,6 +29,7 @@
 #include "support.h"
 #include "user_io.h"
 #include "video.h"
+#include "support/arcade/mra_loader.h"
 
 extern char last_filename[1024];
 
@@ -42,8 +43,10 @@ extern char last_filename[1024];
 #define REPEAT_FIRST  400
 #define REPEAT_NEXT   90
 #define HOLD_TIME     500   // ms to press X for the lists
+#define LOAD_TIMEOUT  10000 // ms without reading anything of a game that is being loaded
+#define LOAD_STEP     60    // ms between two pictures of that screen
 
-enum Screen { SCREEN_NONE, SCREEN_PAUSE, SCREEN_HOME };
+enum Screen { SCREEN_NONE, SCREEN_PAUSE, SCREEN_HOME, SCREEN_LOADING };
 
 static Screen screen = SCREEN_NONE;
 static bool opening = false;        // asked for, nothing shown yet
@@ -176,13 +179,16 @@ static void go_to_line(int to)
 	mistry_fb_line(line);
 }
 
-static void close_screen()
+static void close_screen(bool keep_picture = false)
 {
 	screen = SCREEN_NONE;
 	opening = requested = osd_shown = false;
 	deadline = 0;
-	go_to_line(0);
-	if (mistry_fb_active()) video_fb_enable(0);
+	if (!keep_picture)
+	{
+		go_to_line(0);
+		if (mistry_fb_active()) video_fb_enable(0);
+	}
 	mistry_osd_pause(0);
 	OsdClear();
 	OsdDisable();
@@ -243,6 +249,16 @@ static void poll_typing()
 	if (!typing->key) typing = 0;
 }
 
+static unsigned long load_timeout = 0, load_step = 0;
+
+static void end_loading()
+{
+	screen = SCREEN_NONE;
+	go_to_line(0);
+	if (mistry_fb_active()) video_fb_enable(0);
+	say("closed");
+}
+
 // Returns true when the classic menu must open now.
 static bool obey(const std::string &order)
 {
@@ -262,7 +278,8 @@ static bool obey(const std::string &order)
 	if (order == "screen")
 	{
 		opening = false;
-		if (osd_shown || !mistry_fb_active() || screen == SCREEN_HOME) mistry_osd_pause(1);
+		// A core that waits for its game must go on.
+		if (screen != SCREEN_LOADING && (osd_shown || !mistry_fb_active() || screen == SCREEN_HOME)) mistry_osd_pause(1);
 		osd_shown = false;
 		video_fb_enable(1, 1);
 	}
@@ -277,13 +294,79 @@ static bool obey(const std::string &order)
 		if (!osd_shown) OsdEnable(DISABLE_KEYBOARD);
 		osd_shown = true;
 	}
+	else if (screen == SCREEN_LOADING) end_loading(); // the service has nothing to show
 	else if (order == "close") close_screen();
 	else if (order == "classic") { home_left = screen == SCREEN_HOME; close_screen(); return true; }
 	else if (order == "exit") { close_screen(); fpga_load_rbf("menu.rbf"); }
 	else if (!order.compare(0, 5, "save\t")) { close_screen(); type_state_keys(true, order.c_str()[5]); }
 	else if (!order.compare(0, 5, "load\t")) { close_screen(); type_state_keys(false, order.c_str()[5]); }
-	else if (!order.compare(0, 7, "launch\t")) { close_screen(); xml_load(order.c_str() + 7); }
+	else if (!order.compare(0, 7, "launch\t")) 
+	{
+		// The last picture stays until the FPGA is given another core, and only comes back here if it cannot be.
+		close_screen(true);
+		xml_load(order.c_str() + 7);
+		go_to_line(0);
+		if (mistry_fb_active()) video_fb_enable(0);
+	}
 	return false;
+}
+
+// ------------------------------------------------------- a game that is starting
+
+// This process starts again with every core. If the core has to be given a game, the
+// service may know which one it is, and draws until it was read. Returns true meanwhile.
+static bool poll_loading()
+{
+	static bool asked = false;
+	if (mgl_get()->done)
+	{
+		if (screen == SCREEN_LOADING) end_loading();
+		return false;
+	}
+
+	int w, h;
+	mistry_fb_size(&w, &h);
+	if (w && h && (!asked || (screen == SCREEN_LOADING && (w != sent_w || h != sent_h))) && !access(SERVICE, X_OK) && connected())
+	{
+		asked = true;
+		sent_w = w;
+		sent_h = h;
+		go_to_line(0);
+		if (say("loading\t%d\t%d", w, h))
+		{
+			screen = SCREEN_LOADING;
+			load_timeout = GetTimer(LOAD_TIMEOUT);
+		}
+	}
+	if (screen != SCREEN_LOADING) return true;
+
+	std::string order;
+	while (hear(order)) obey(order);
+	if (sock < 0 || CheckTimer(load_timeout)) end_loading();
+	else if (CheckTimer(load_step))
+	{
+		load_step = GetTimer(LOAD_STEP);
+		say("progress\twaiting");
+	}
+	return true;
+}
+
+// Reading a game does not return until the end, so this is called from there.
+bool mistry_progress(int current, int max)
+{
+	if (screen != SCREEN_LOADING || max <= 0) return false;
+	std::string order;
+	while (hear(order)) obey(order);
+	if (sock < 0) end_loading();
+	if (screen != SCREEN_LOADING) return false;
+
+	load_timeout = GetTimer(LOAD_TIMEOUT);
+	if (CheckTimer(load_step))
+	{
+		load_step = GetTimer(LOAD_STEP);
+		say("progress\t%d", (int)((int64_t)current * 100 / max));
+	}
+	return true;
 }
 
 static const char *key_name(uint32_t key)
@@ -358,6 +441,7 @@ bool mistry_ui(uint32_t &key, bool idle)
 	// Releasing the key that closed the classic menu must not open or close this one.
 	static bool swallow_release = false;
 	poll_typing();
+	if (poll_loading()) return false;
 
 	// The service has the web too, wanted at any time: when it is gone, it is started again.
 	static unsigned long watch = 0;
@@ -439,7 +523,7 @@ void mistry_cmd(const char *cmd)
 		FILE *f = fopen("/tmp/mistry_state", "w");
 		if (!f) return;
 		fprintf(f, "main=%s opening=%d osd=%d fb=%d fpga_fb=%d keys=%d outputs=%d size=%dx%d line=%d last_ms=%.1f max_ms=%.1f\n",
-			screen == SCREEN_HOME ? "home" : screen == SCREEN_PAUSE ? "pause" : "none", opening, osd_shown,
+			screen == SCREEN_HOME ? "home" : screen == SCREEN_PAUSE ? "pause" : screen == SCREEN_LOADING ? "loading" : "none", opening, osd_shown,
 			mistry_fb_active(), (int)current_video_info.fb_en, user_io_osd_is_visible(), OsdTarget() == OSD_ALL ? 2 : 1, sent_w, sent_h, line, last_ms, max_ms);
 		fclose(f);
 		max_ms = 0;

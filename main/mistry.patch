@@ -40,7 +40,7 @@ index 0965a6a..a90ed07 100644
  					else if (!strncmp(cmd, "load_core ", 10))
  					{
 diff --git a/menu.cpp b/menu.cpp
-index c7efa57..4f4f98d 100644
+index c7efa57..8a33560 100644
 --- a/menu.cpp
 +++ b/menu.cpp
 @@ -69,6 +69,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
@@ -69,6 +69,15 @@ index c7efa57..4f4f98d 100644
  			break;
  		}
  		else if (select)
+@@ -9592,6 +9595,8 @@ void ProgressMessage(const char* title, const char* text, int current, int max)
+ 		return;
+ 	}
+ 
++	if (mistry_progress(current, max)) return;
++
+ 	int new_progress = (((uint64_t)current)*PROGRESS_MAX) / max;
+ 	if (progress != new_progress)
+ 	{
 diff --git a/osd.cpp b/osd.cpp
 index 636b614..d95818c 100644
 --- a/osd.cpp

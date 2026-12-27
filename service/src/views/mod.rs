@@ -3,6 +3,7 @@
 
 pub mod library;
 pub mod lists;
+pub mod loading;
 pub mod pause;
 pub mod rows;
 pub mod search;

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::canvas::{Image, Rect};
 use crate::library::{self, Encyclopedia, Game, List, System, SYSTEMS};
@@ -14,6 +15,7 @@ use crate::shortcuts;
 use crate::states::{self, Slot, SLOTS};
 use crate::views::library::{Grid, Library};
 use crate::views::lists;
+use crate::views::loading::{self, At, Loading};
 use crate::views::pause::{self, Osd, Pause, Row, SlotView};
 use crate::views::rows::{self, Layout, RowView, Rows, Strip};
 use crate::views::search::{self, Search};
@@ -54,6 +56,13 @@ pub enum Input {
         w: i32,
         h: i32,
     },
+    /// The core of the game that was chosen is running, and waits for it.
+    Loading {
+        w: i32,
+        h: i32,
+    },
+    /// How much of the game was read, out of 100. None while it did not start.
+    Progress(Option<i32>),
     Key(Key),
     Cover(CoverId, Option<Image>),
     Games(&'static System, Vec<Title>),
@@ -126,6 +135,7 @@ enum View {
     Closed,
     Pause,
     Library,
+    Loading,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -222,6 +232,18 @@ impl Action {
     }
 }
 
+/// A game that was chosen, until it starts.
+struct Starting {
+    game: Game,
+    title: String,
+    versions: Vec<Game>,
+    since: Instant,
+    at: At,
+}
+
+/// How long after choosing a game a core that waits for one can be the one of that game.
+const STARTS_IN: Duration = Duration::from_secs(30);
+
 /// Covers kept in memory; past this, everything is dropped and loaded again.
 const COVER_LIMIT: usize = 150;
 
@@ -274,6 +296,7 @@ pub struct App {
     web: Web,
     covers: HashMap<CoverId, Option<Arc<Image>>>,
     on_screen: bool,
+    starting: Option<Starting>,
 }
 
 impl App {
@@ -325,6 +348,7 @@ impl App {
             web: Web::Off,
             covers: HashMap::new(),
             on_screen: false,
+            starting: None,
         }
     }
 
@@ -335,8 +359,10 @@ impl App {
     /// One line for the device tests.
     pub fn describe(&self) -> String {
         format!(
-            "view={:?} theme={:?} style={} item={} slot={}{} tab={} focus={:?}{}{} query={} games={} game={} screen={}",
+            "view={:?}{} theme={:?} style={} item={} slot={}{} tab={} focus={:?}{}{} query={} games={} game={} screen={}",
             self.view,
+            (self.starting.as_ref().filter(|_| self.view == View::Loading))
+                .map_or(String::new(), |s| format!(" at={:?} of={}", s.at, s.title)),
             self.theme,
             if self.style == Style::Osd { "osd" } else { "full" },
             self.items.get(self.item).map_or("", |i| i.label()),
@@ -380,7 +406,24 @@ impl App {
                 self.frame = None;
                 self.open_library()
             }
+            Input::Loading { w, h } => {
+                // Arcade games start with their core. Others can be started from the classic menu.
+                if !self.starting.as_ref().is_some_and(|s| !s.game.system.is_arcade() && s.since.elapsed() < STARTS_IN)
+                {
+                    return vec![Effect::Close];
+                }
+                self.reset((w, h), false);
+                self.advance(At::Waiting(0))
+            }
+            Input::Progress(done) => match (self.view, self.starting.as_ref().map(|s| (s.at, done))) {
+                (View::Loading, Some((_, Some(done)))) => self.advance(At::Reading(done)),
+                (View::Loading, Some((At::Waiting(step), None))) => self.advance(At::Waiting(step + 1)),
+                _ => Vec::new(),
+            },
             Input::Closed => {
+                if self.view == View::Loading {
+                    self.starting = None;
+                }
                 self.view = View::Closed;
                 self.on_screen = false;
                 Vec::new()
@@ -428,7 +471,7 @@ impl App {
                 self.show()
             }
             Input::Key(key) => match self.view {
-                View::Closed => Vec::new(),
+                View::Closed | View::Loading => Vec::new(),
                 View::Pause => self.pause_key(key),
                 View::Library => self.library_key(key),
             },
@@ -783,7 +826,43 @@ impl App {
         if let Err(e) = library::remember(&self.root, &choice.game) {
             eprintln!("cannot save the recent games: {e}");
         }
-        self.close(Effect::Load(path))
+        let versions = self.title_of(&choice.game).map(|title| title.all().cloned().collect());
+        let versions = versions.unwrap_or(vec![choice.game.clone()]);
+        let (title, game) = (choice.title(), choice.game);
+        // The cover of the list does until a larger one is read.
+        let (w, h) = loading::cover_size(self.size.0, self.size.1);
+        let known = self.covers.get(&cover_id(&game)).cloned().flatten();
+        let id = large_id(&game);
+        self.covers.insert(id.clone(), known.map(|image| Arc::new(image.enlarged(w, h))));
+        let read = Effect::LoadCover { id, source: Source::Game(versions.clone()), w, h };
+        self.starting = Some(Starting { game, title, versions, since: Instant::now(), at: At::Leaving });
+        (self.frame, self.compositor, self.on_screen) = (None, None, false);
+        let mut effects = self.advance(At::Leaving);
+        effects.push(read);
+        effects.extend(self.close(Effect::Load(path)));
+        effects
+    }
+
+    fn advance(&mut self, at: At) -> Vec<Effect> {
+        self.view = View::Loading;
+        if let Some(starting) = &mut self.starting {
+            starting.at = at;
+        }
+        self.show()
+    }
+
+    fn loading_nodes(&mut self, effects: &mut Vec<Effect>) -> Vec<Node> {
+        let (Some(starting), (w, h)) = (&self.starting, self.size) else { return Vec::new() };
+        let id = large_id(&starting.game);
+        let cover = self.covers.get(&id).cloned().unwrap_or_else(|| {
+            let (w, h) = loading::cover_size(w, h);
+            effects.push(Effect::LoadCover { id: id.clone(), source: Source::Game(starting.versions.clone()), w, h });
+            None
+        });
+        let nodes =
+            loading::nodes(&Loading { game: &starting.game, title: &starting.title, cover, at: starting.at }, w, h);
+        self.covers.entry(id).or_default();
+        nodes
     }
 
     /// The title and the versions of the game under the cursor, if it is on one.
@@ -1028,6 +1107,8 @@ impl App {
         let mut effects = Vec::new();
         let mut nodes = if self.view == View::Library && self.focus == Focus::Rows {
             self.rows_nodes(&mut effects)
+        } else if self.view == View::Loading {
+            self.loading_nodes(&mut effects)
         } else if self.view == View::Pause {
             match self.pause_nodes(&mut effects) {
                 Ok(nodes) => nodes,
@@ -1214,6 +1295,11 @@ fn as_it_is(game: Game) -> Choice {
     Choice { game, patch: None }
 }
 
+/// Its cover for the screen of a game that starts.
+fn large_id(game: &Game) -> CoverId {
+    ("loading", format!("{}/{}", game.system.id, game.title))
+}
+
 fn cover_id(game: &Game) -> CoverId {
     (game.system.id, game.title.clone())
 }
@@ -1363,7 +1449,9 @@ mod tests {
         d.keys(&[Key::Down]);
         d.has("focus=Games");
         match &d.keys(&[Key::Select])[..] {
-            [Effect::Load(path)] => assert!(fs::read_to_string(path).unwrap().contains("<rbf>_Console/")),
+            [Effect::Screen(_), .., Effect::Load(path)] => {
+                assert!(fs::read_to_string(path).unwrap().contains("<rbf>_Console/"))
+            }
             other => panic!("{other:?}"),
         }
         assert_eq!(List::Recent.read(&d.root).len(), 1);
@@ -1418,7 +1506,7 @@ mod tests {
         ]);
         d.has("query=g games=12 game=Game 00 (USA)");
         d.has("focus=Games");
-        assert!(matches!(d.keys(&[Key::Down, Key::Select])[..], [Effect::Load(_)]));
+        assert!(matches!(d.keys(&[Key::Down, Key::Select])[..], [Effect::Screen(_), .., Effect::Load(_)]));
         assert_eq!(List::Recent.read(&d.root)[0].title, "Game 01 (USA)");
     }
 
@@ -1529,7 +1617,7 @@ mod tests {
         assert_eq!(d.keys(&[Key::Select]), [Effect::Web(Some(true))]);
         d.keys(&[Key::Back, Key::Up]);
         d.has("tab=Nintendo 64 focus=Rows");
-        assert!(matches!(d.keys(&[Key::Select])[..], [Effect::Load(_)]));
+        assert!(matches!(d.keys(&[Key::Select])[..], [Effect::Screen(_), .., Effect::Load(_)]));
         // From a game it opens on that game, and B goes back to the pause menu.
         d.pause();
         d.keys(&[Key::Down, Key::Select]);
@@ -1600,7 +1688,7 @@ mod tests {
         d.has("focus=Games query= games=13 game=Zelda (Europe)");
         d.keys(&[Key::Versions, Key::Down]);
         d.has("version=2");
-        assert!(matches!(d.keys(&[Key::Select])[..], [Effect::Load(_)]));
+        assert!(matches!(d.keys(&[Key::Select])[..], [Effect::Screen(_), .., Effect::Load(_)]));
         assert_eq!(List::Recent.read(&d.root)[0].title, "Zelda (USA)");
 
         // That one is the recent game, and the one offered next time.
@@ -1609,7 +1697,7 @@ mod tests {
         d.keys(&[Key::Versions]);
         d.has("version=2");
         d.keys(&[Key::Back]);
-        assert!(matches!(d.keys(&[Key::Select])[..], [Effect::Load(_)]));
+        assert!(matches!(d.keys(&[Key::Select])[..], [Effect::Screen(_), .., Effect::Load(_)]));
         assert_eq!(List::Recent.read(&d.root)[0].title, "Zelda (USA)");
         d.handle(Input::Home { w: 1280, h: 720 });
         d.keys(&[Key::Next, Key::Versions]);
@@ -1630,7 +1718,7 @@ mod tests {
         assert!(List::Favourites.read(&d.root).is_empty());
 
         // Without choosing, the main one starts.
-        assert!(matches!(d.keys(&[Key::Select])[..], [Effect::Load(_)]));
+        assert!(matches!(d.keys(&[Key::Select])[..], [Effect::Screen(_), .., Effect::Load(_)]));
         assert_eq!(List::Recent.read(&d.root)[0].title, "Zelda (Europe)");
 
         // A game in progress is found by the title of any version.
@@ -1639,6 +1727,40 @@ mod tests {
         d.handle(Input::Pause { core: "SNES".into(), title, w: 1280, h: 720, states, frame: None });
         d.keys(&[Key::Down, Key::Select]);
         d.has("game=Zelda (Europe)");
+    }
+
+    #[test]
+    fn a_game_that_starts_is_shown_until_it_was_read() {
+        let mut d = Device::new("loading");
+        let loading = || Input::Loading { w: 1920, h: 1080 };
+        d.handle(Input::Home { w: 1280, h: 720 });
+        assert!(matches!(d.handle(loading())[..], [Effect::Close]), "nothing was chosen");
+
+        d.handle(Input::Home { w: 1280, h: 720 });
+        let effects = d.keys(&[Key::Select]);
+        let [Effect::Screen(_), Effect::LoadCover { id, .. }, Effect::Load(_)] = &effects[..] else {
+            panic!("{effects:?}");
+        };
+        d.has("view=Closed");
+        // The main program starts again with the core, and another size of screen.
+        assert!(d.handle(Input::Cover(id.clone(), Some(Image::new(300, 200, 0xFF336699)))).is_empty());
+        d.handle(Input::Closed);
+        assert!(d.handle(Input::Progress(Some(5))).is_empty(), "too early");
+        assert!(matches!(d.handle(loading())[..], [Effect::Screen(_), Effect::LoadCover { .. }]));
+        d.has("view=Loading at=Waiting(0) of=Game 00 (USA)");
+        for (done, at) in [(None, "Waiting(1)"), (Some(40), "Reading(40)"), (None, "Reading(40)")] {
+            d.handle(Input::Progress(done));
+            d.has(at);
+        }
+        let Effect::Screen(damage) = &d.handle(Input::Progress(Some(60)))[0] else { panic!() };
+        assert!(damage.iter().all(|r| r.h < 20), "only the bar: {damage:?}");
+        assert!(matches!(
+            d.handle(Input::Cover(id.clone(), Some(Image::new(300, 200, 0xFF336699))))[..],
+            [Effect::Screen(_)]
+        ));
+        assert!(d.handle(Input::Key(Key::Select)).is_empty());
+        d.handle(Input::Closed);
+        assert!(matches!(d.handle(loading())[..], [Effect::Close]), "it started already");
     }
 
     #[test]
@@ -1668,7 +1790,7 @@ mod tests {
 
         // Only when it is chosen, and then it is what starts.
         let started = |effects: Vec<Effect>| match &effects[..] {
-            [Effect::Load(mgl)] => fs::read_to_string(mgl).unwrap(),
+            [.., Effect::Load(mgl)] => fs::read_to_string(mgl).unwrap(),
             other => panic!("{other:?}"),
         };
         assert!(!started(d.keys(&[Key::Select])).contains("Blue"));

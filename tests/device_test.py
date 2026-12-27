@@ -1,6 +1,6 @@
 """Drives Mistry on a real MiSTer with a virtual keyboard. Start it with scripts/device-test.sh.
 
-python3 device_test.py pause|size|home|state-snes|state-n64|systems|web|rows|patches    Screens go to /tmp/mistry-test/. Always returns to the menu core.
+python3 device_test.py pause|size|home|state-snes|state-n64|systems|web|rows|patches|loading    Screens go to /tmp/mistry-test/. Always returns to the menu core.
 """
 import fcntl, glob, json, mmap, os, signal, struct, subprocess, sys, time, zipfile, zlib
 import urllib.error, urllib.parse, urllib.request
@@ -61,6 +61,21 @@ def state():
         os.remove('/tmp/mistry_state')
     cmd('mistry_state', 0.1)
     return read('/tmp/mistry_state')
+
+
+def glance(line, path):
+    """Like the others, without waiting for a main program that is starting again."""
+    if os.path.exists(path):
+        os.remove(path)
+    try:
+        cmd(line, 0)
+    except OSError:
+        return ''
+    for _ in range(20):
+        time.sleep(0.01)
+        if os.path.exists(path) and os.path.getsize(path):
+            return open(path).read().strip()
+    return ''
 
 
 def settled(*wanted):
@@ -560,6 +575,48 @@ def systems():
         check(title, '%s %s, moves %.1f, light %.1f' % (moves > 0.2 and light > 2, core(), moves, light), 'True', name)
 
 
+def loading():
+    """Starts a game from Home, and looks at what is on screen until it runs."""
+    recents = '/media/fat/mistry/recents'
+    kept = open(recents, 'rb').read() if os.path.exists(recents) else None
+    cmd('load_core /media/fat/menu.rbf', 9)
+    kb = Keyboard()
+    try:
+        for _ in range(30):
+            if 'tab=Mega Drive' in dump('scratch'):
+                break
+            kb.tap(NEXT, wait=0.3)
+        title = dump('scratch').split(' game=')[1].split(' screen=')[0]
+        begin = time.time()
+        kb.tap(ENTER, wait=0)
+        seen, last = set(), ''
+        while time.time() - begin < 15 and not (seen and 'main=none' in last):
+            last = glance('mistry_state', '/tmp/mistry_state') or last
+            if 'main=loading' in last and ' fb=1' in last:
+                view = glance('mistry_dump %s/loading.png' % OUT, OUT + '/loading.txt')
+                if 'view=Loading' in view and 'of=' + title in view and ' at=' in view:
+                    seen.add(view.split(' at=')[1].split(' of=')[0])
+        check('the game is shown while its core waits', '%s in %.1f s' % (sorted(seen), time.time() - begin), 'Waiting(')
+        check('and something moves', str(len(seen) > 2), 'True')
+        check('it goes away when the game was read', last, 'main=none', 'fb=0')
+        film_of_it = film(3)
+        moves = max(distance(film_of_it[:1], [f]) for f in film_of_it[1:])
+        check('the game runs', '%s %s, moves %.1f' % (moves > 0.2, core(), moves), 'True', 'MegaDrive')
+        # Nothing was chosen in Mistry this time, so it stays out of the way.
+        run = subprocess.run([SERVICE, 'games', '/media/fat', 'MegaDrive', title], stdout=subprocess.PIPE, universal_newlines=True)
+        time.sleep(1)
+        cmd('load_core ' + run.stdout.strip(), 2.2)
+        check('a game that was started in another way has the classic box', state(), 'main=none', 'fb=0')
+        time.sleep(5)
+        kb.tap(F12, wait=1.5)
+        check('pause opens over it', state(), 'main=pause')
+        kb.tap(F12, wait=0.5)
+    finally:
+        kb.close()
+        if kept is not None:
+            open(recents, 'wb').write(kept)
+
+
 def patches():
     """Plays a game with a patch made here, the way Home does. The game checks its own sum when it starts."""
     title, name = 'Sonic The Hedgehog (USA, Europe)', 'device test'
@@ -768,7 +825,7 @@ if __name__ == '__main__':
         sys.exit('not in the menu core, somebody may be playing: ' + core())
     os.makedirs(OUT, exist_ok=True)
     try:
-        {'pause': pause, 'size': size, 'home': home, 'state-snes': state_snes, 'state-n64': state_n64, 'systems': systems, 'web': web, 'rows': rows, 'lists': lists, 'list-classic': list_classic, 'favourites': favourites, 'patches': patches}[sys.argv[1]]()
+        {'pause': pause, 'size': size, 'home': home, 'state-snes': state_snes, 'state-n64': state_n64, 'systems': systems, 'web': web, 'rows': rows, 'lists': lists, 'list-classic': list_classic, 'favourites': favourites, 'patches': patches, 'loading': loading}[sys.argv[1]]()
     except (Exception, SystemExit) as error:  # keep going: the MiSTer must end in the menu
         check('no exception', repr(error), 'none')
     print('FAILED: %s' % failures if failures else 'ALL OK')

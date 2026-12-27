@@ -137,6 +137,28 @@ impl Image {
         out
     }
 
+    /// Larger, inside `w` x `h`, for a cover that is not read yet in that size.
+    pub fn enlarged(&self, w: i32, h: i32) -> Image {
+        let (tw, th) =
+            if self.h * w / self.w.max(1) > h { (self.w * h / self.h, h) } else { (w, self.h * w / self.w.max(1)) };
+        let mut out = Image::new(tw.max(1), th.max(1), 0xFF00_0000);
+        // Where each line falls: the first of the two around it, and how much of the second.
+        let place = |i: i32, from: i32, to: i32| {
+            let at = ((2 * i + 1) * from * 128 / to - 128).clamp(0, (from - 1) * 256);
+            (at / 256, (at / 256 + 1).min(from - 1), (at % 256) as u32)
+        };
+        let columns: Vec<_> = (0..out.w).map(|x| place(x, self.w, tw)).collect();
+        for y in 0..out.h {
+            let (up, down, below) = place(y, self.h, th);
+            let (up, down) = (self.row(up, 0, self.w), self.row(down, 0, self.w));
+            for (p, &(left, right, beside)) in out.row_mut(y, 0, tw.max(1)).iter_mut().zip(&columns) {
+                let across = |row: &[u32]| mix(row[left as usize], row[right as usize], beside);
+                *p = mix(across(up), across(down), below);
+            }
+        }
+        out
+    }
+
     /// The frozen game behind a screen: 4:3 and centred, where it was while playing, out
     /// of focus, and darker the brighter it is, so that text always reads on it. The space
     /// around it is its reflection. The slow part works on the console's own resolution.
@@ -269,6 +291,16 @@ pub fn glyph(ch: char) -> [u8; 8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enlarged_keeps_the_shape_and_the_corners() {
+        let mut small = Image::new(4, 2, 0xFF102030);
+        small.px[0] = 0xFFFFFFFF;
+        let large = small.enlarged(100, 90);
+        assert_eq!((large.w, large.h), (100, 50));
+        assert_eq!((large.px[0], large.px[99], large.px[4999]), (0xFFFFFFFF, 0xFF102030, 0xFF102030));
+        assert_eq!(small.enlarged(100, 10).w, 20);
+    }
 
     #[test]
     fn drawing_outside_the_image_is_clipped() {

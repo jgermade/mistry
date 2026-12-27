@@ -325,6 +325,8 @@ fn session(
                         frame: device.capture(),
                     },
                     ["home", w, h] => Input::Home { w: number(w)?, h: number(h)? },
+                    ["loading", w, h] => Input::Loading { w: number(w)?, h: number(h)? },
+                    ["progress", done] => Input::Progress(done.parse().ok()),
                     ["key", name] if key(name).is_some() => Input::Key(key(name).unwrap()),
                     ["closed"] => Input::Closed,
                     ["dump", path] => {
@@ -339,7 +341,7 @@ fn session(
                 (message, input)
             }
         };
-        if matches!(input, Input::Pause { .. } | Input::Home { .. } | Input::Closed) {
+        if matches!(input, Input::Pause { .. } | Input::Home { .. } | Input::Loading { .. } | Input::Closed) {
             (top, reach) = (0, 0);
         }
         let mut from_main = !matches!(input, Input::Cover(..) | Input::Games(..) | Input::Favourites);
