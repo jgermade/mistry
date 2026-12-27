@@ -227,6 +227,11 @@ impl Game {
         self.path.starts_with("Others.zip/")
     }
 
+    /// Changed after it was made, as the web manager found out.
+    pub fn is_mod(&self) -> bool {
+        self.path.starts_with("Mods.zip/") || self.path.starts_with("Mods/")
+    }
+
     fn exists(&self, root: &Path) -> bool {
         // The file, or the zip that holds it.
         self.system.folder(root).join(in_zip(&self.path).map_or(&*self.path, |(zip, _)| zip)).exists()
@@ -234,7 +239,7 @@ impl Game {
 }
 
 /// The zips for all the games of a system, which may happen to have a single one.
-const SHARED: [&str; 3] = ["Originals.zip", "Modern.zip", "Others.zip"];
+const SHARED: [&str; 4] = ["Originals.zip", "Modern.zip", "Mods.zip", "Others.zip"];
 
 /// The path of a zip and the one inside it, when a game is in one.
 pub fn in_zip(path: &str) -> Option<(&str, &str)> {

@@ -2,7 +2,7 @@
 
 python3 device_test.py pause|size|home|state-snes|state-n64|systems|web|rows    Screens go to /tmp/mistry-test/. Always returns to the menu core.
 """
-import fcntl, glob, mmap, os, signal, struct, subprocess, sys, time, zipfile, zlib
+import fcntl, glob, json, mmap, os, signal, struct, subprocess, sys, time, zipfile, zlib
 import urllib.error, urllib.parse, urllib.request
 
 UP, LEFT, RIGHT, DOWN, ENTER, ESC, F12 = 103, 105, 106, 108, 28, 1, 88
@@ -509,6 +509,10 @@ def web():
         check('it does not delete games', str(ask(game, 'DELETE', cookie=cookie)[0]), '403')
         check('it does not replace games', str(ask(game, 'PUT', b'x', cookie)[0]), '409')
         check('the game is as it was', str(os.path.getsize(path) == size), 'True')
+        begin = time.time()
+        found = json.loads(ask('/api/search?text=fzero', cookie=cookie)[1])
+        names = [one['title'] for one in found['games'] if one['system'] == 'SNES']
+        check('it finds games in all the systems', '%s in %.2f s' % (names[:1], time.time() - begin), 'F-Zero')
         star(ask, kb, cookie)
         kb.tap(ENTER, wait=0.8)
         check('it stops', '%s %s' % (ask('/')[0], os.path.exists(mark)), '0 False')

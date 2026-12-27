@@ -69,8 +69,10 @@ fn title(mut games: Vec<(Game, Option<Sums>)>) -> Title {
 pub fn same_games(games: &[(Game, Option<Sums>)]) -> Vec<String> {
     // In the zips made here, the folder of the versions says which game they are of.
     let folder = |path: &str| {
-        let inside = MADE.iter().find_map(|zip| path.strip_prefix(zip))?;
-        Some(library::group(inside.strip_prefix("Versions/")?.split_once('/')?.0))
+        let versions = || MADE.iter().find_map(|zip| path.strip_prefix(zip))?.strip_prefix("Versions/");
+        // The ones of the mods have no other folders.
+        let inside = path.strip_prefix("Mods.zip/").or_else(versions)?;
+        Some(library::group(inside.split_once('/')?.0))
     };
     let own = |game: &Game| folder(&game.path).unwrap_or_else(|| library::group(&game.title));
     let groups: Vec<String> = games.iter().map(|(game, _)| own(game)).collect();
@@ -112,6 +114,8 @@ pub fn mains(games: &[(Game, Option<Sums>)], groups: &[String]) -> Vec<bool> {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Rank {
     unknown: bool,
+    /// The game itself goes before any mod of it.
+    changed: bool,
     /// The web manager puts the main version of each game at the top of its zips.
     chosen: bool,
     /// A bad dump, or changed by somebody.
@@ -135,6 +139,7 @@ impl Rank {
         let title = &game.title;
         let mut rank = Rank {
             unknown: game.is_unknown(),
+            changed: game.is_mod(),
             chosen: !MADE.iter().any(|zip| game.path.strip_prefix(zip).is_some_and(|name| !name.contains('/'))),
             altered: title.split('[').skip(1).any(|tag| {
                 // [b1] bad, [h] hack, [t] trainer, [p] pirate, [o] overdump, [f] fixed, [a] another dump.
@@ -292,6 +297,19 @@ mod tests {
             (titles[1].versions.len(), titles[1].copies.len(), titles[1].main().short_title()),
             (2, 2, "NHL '94")
         );
+    }
+
+    #[test]
+    fn a_game_goes_before_its_mods() {
+        let titles = shelve(vec![
+            game("Mods.zip/Sonic The Hedgehog/A New Hero.bin", 1),
+            game("Mods.zip/Sonic The Hedgehog/Sonic The Hedgehog (Europe) [h1].bin", 2),
+            game("Originals.zip/Versions/Sonic The Hedgehog/Sonic The Hedgehog (Japan) (Beta).bin", 3),
+            game("Mods.zip/Tetris/Tetris [Mini].bin", 4),
+        ]);
+        let all: Vec<_> = titles.iter().map(|t| (t.main().path.as_str(), t.versions.len())).collect();
+        let sonic = "Originals.zip/Versions/Sonic The Hedgehog/Sonic The Hedgehog (Japan) (Beta).bin";
+        assert_eq!(all, [(sonic, 3), ("Mods.zip/Tetris/Tetris [Mini].bin", 1)]);
     }
 
     #[test]

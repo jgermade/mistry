@@ -11,8 +11,10 @@ use crate::library::{self, System};
 use crate::nes;
 use crate::zip::{may_be_swapped, Member, Packed, Writer, Zip, HEAD, MOST};
 
-/// Where the games of its time go, and later ones: a zip, or a folder with zips.
-const PLACES: [&str; 2] = ["Originals", "Modern"];
+/// Where the games of its time go, later ones, and the ones that somebody changed: a zip, or a folder with zips.
+const PLACES: [&str; 3] = ["Originals", "Modern", MODS];
+/// Its zip has a folder for each game.
+const MODS: &str = "Mods";
 /// Inside the zip of a system, where the games with more than one version have all of them.
 const VERSIONS: &str = "Versions";
 /// Tells the zips made here from any other.
@@ -61,8 +63,9 @@ pub fn orders(list: &str, system: &System) -> Option<Vec<Order>> {
         let one = PLACES.contains(&stem);
         let each = stem.split_once('/').is_some_and(|(place, name)| PLACES.contains(&place) && !name.contains('/'));
         let inside = match to.split('/').collect::<Vec<_>>()[..] {
-            [_] => true,
-            [folder, _, _] => one && folder == VERSIONS,
+            [_] => stem != MODS,
+            [_, _] => stem == MODS,
+            [folder, _, _] => one && stem != MODS && folder == VERSIONS,
             _ => false,
         };
         let hidden = |path: &str| path.split('/').any(|part| part.starts_with('.'));
@@ -365,7 +368,7 @@ pub fn run(root: &Path, system: &System, orders: &[Order], tell: &dyn Fn(Change)
 pub fn clean(root: &Path) {
     for system in library::SYSTEMS {
         let folder = system.folder(root);
-        for place in [folder.clone(), folder.join(PLACES[0]), folder.join(PLACES[1])] {
+        for place in PLACES.iter().map(|place| folder.join(place)).chain([folder.clone()]) {
             let _ = fs::remove_file(place.join(PART));
         }
     }
@@ -510,6 +513,12 @@ mod tests {
         // Not if it is nowhere else.
         assert_eq!(arrange(&root, &(put("Originals.zip", a) + &put("Modern.zip", b))).refused.len(), 1);
         assert_eq!(names(&folder.join("Originals.zip")).len(), 2);
+        // The mods, before the zip they come from.
+        let hack = line("Mods.zip", 55, "Originals.zip/C.pce", "Game/C hack.pce");
+        let progress = arrange(&root, &[hack, put("Originals.zip", a), moved.clone()].concat());
+        assert_eq!((progress.made, progress.refused), (2, vec![]));
+        assert_eq!(names(&folder.join("Mods.zip")), ["Game/C hack.pce"]);
+        assert_eq!(names(&folder.join("Originals.zip")), ["A.pce"]);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -588,6 +597,8 @@ mod tests {
         let order = read("Originals.zip", "Pack.zip/a.pce", "Versions/A/A.pce").unwrap().remove(0);
         assert_eq!((order.path.as_str(), order.files[0].crc), ("Originals.zip", 255));
         assert!(read("Modern/A.zip", "a.pce", "A.pce").is_some());
+        assert!(read("Mods.zip", "a.pce", "Game/A hack.pce").is_some());
+        assert!(read("Mods/Game.zip", "a.pce", "A hack.pce").is_some());
         for (zip, from, to) in [
             ("Other.zip", "a.pce", "a.pce"),
             ("Pack/Originals.zip", "a.pce", "a.pce"),
@@ -600,6 +611,8 @@ mod tests {
             ("Originals.zip", "a.pce", "a.exe"),
             ("Originals.zip", "a.pce", "Other/A/a.pce"),
             ("Originals.zip", "a.pce", "Versions/../a.pce"),
+            ("Mods.zip", "a.pce", "a.pce"),
+            ("Mods.zip", "a.pce", "Versions/A/a.pce"),
             ("Originals/A.zip", "a.pce", "Versions/A/a.pce"),
         ] {
             assert!(read(zip, from, to).is_none(), "{zip} {from} {to}");

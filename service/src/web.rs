@@ -32,6 +32,8 @@ const IDLE: Duration = Duration::from_secs(10);
 const CHUNK: usize = 64 << 10;
 /// Covers shown of each system.
 const SAMPLE: usize = 4;
+/// The most games that a search answers with.
+const FOUND: usize = 60;
 
 struct Site {
     root: PathBuf,
@@ -72,6 +74,38 @@ struct Known {
     versions: Vec<Game>,
     /// As the page asks for it.
     cover: Option<String>,
+}
+
+impl Known {
+    /// As the page gets it among games of other systems.
+    fn entry(&self, system: &System) -> String {
+        let main = &self.versions[0];
+        format!(
+            "{{\"system\":\"{}\",\"title\":{},\"path\":{},\"cover\":{}}}",
+            system.id,
+            quoted(&main.title),
+            quoted(&main.path),
+            self.cover.as_deref().unwrap_or("null")
+        )
+    }
+}
+
+/// How well a title answers to some words, best first. None if one of them is not in it. Both are
+/// plain, and spaces do not count: "fzero" is F-Zero.
+fn likeness(title: &str, words: &[&str]) -> Option<u8> {
+    let (joined, text) = (title.replace(' ', ""), words.concat());
+    if !words.iter().all(|word| joined.contains(word)) {
+        return None;
+    }
+    let starts = |title: &str| title.replace(' ', "").starts_with(&text);
+    let inside = title.char_indices().filter(|(_, ch)| *ch == ' ').any(|(at, _)| starts(&title[at..]));
+    Some(if starts(title) {
+        0
+    } else if inside {
+        1
+    } else {
+        2
+    })
 }
 
 /// Which way a visitor came.
@@ -333,6 +367,9 @@ impl Site {
             ("GET", "games") => self.games(path, &request.headers),
             ("GET", "lists") => self.lists(path, &request.headers),
             ("GET", "favourites") => Ok(self.favourites(&request.headers)),
+            ("GET", "search") => {
+                Ok(self.search(request.query.get("text").map_or("", String::as_str), &request.headers))
+            }
             ("POST", "favourite") => self.mark(path, request.query.get("on").is_some_and(|on| on == "true")),
             ("GET", "zip") => self.zip(path),
             ("GET", "remote") => self.remote_state(door),
@@ -452,16 +489,28 @@ impl Site {
         let games = games.filter_map(|game| {
             let listed = self.listed(game.system);
             let known = listed.each.iter().find(|known| known.versions.contains(&game))?;
-            let main = &known.versions[0];
-            Some(format!(
-                "{{\"system\":\"{}\",\"title\":{},\"path\":{},\"cover\":{}}}",
-                game.system.id,
-                quoted(&main.title),
-                quoted(&main.path),
-                known.cover.as_deref().unwrap_or("null")
-            ))
+            Some(known.entry(game.system))
         });
         unless_known(format!("[{}]", games.collect::<Vec<_>>().join(",")), headers)
+    }
+
+    /// The games of all the systems with every word in the title of one of their versions. The ones
+    /// called just so go first.
+    fn search(&self, text: &str, headers: &HashMap<String, String>) -> Reply {
+        let text = library::plain(text);
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let mut found = Vec::new();
+        for system in SYSTEMS.iter().filter(|s| !words.is_empty() && shown(s.id)) {
+            for known in &self.listed(system).each {
+                let titles = known.versions.iter().map(|game| library::plain(&game.title));
+                if let Some(rank) = titles.filter_map(|title| likeness(&title, &words)).min() {
+                    found.push((rank, library::plain(&known.versions[0].title), known.entry(system)));
+                }
+            }
+        }
+        found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let first = found.iter().take(FOUND).map(|(.., entry)| entry.as_str()).collect::<Vec<_>>().join(",");
+        unless_known(format!("{{\"total\":{},\"games\":[{first}]}}", found.len()), headers)
     }
 
     /// Makes a favourite of a game, by the path of any of its versions, or stops it being one. As X does on the TV.
@@ -982,6 +1031,15 @@ mod tests {
     }
 
     #[test]
+    fn titles_that_start_with_the_words_go_first() {
+        let rank = |title| likeness(&library::plain(title), &["super", "mario"]);
+        assert_eq!(rank("Super Mario World (USA)"), Some(0));
+        assert_eq!(rank("New Super Mario Bros."), Some(1));
+        assert_eq!(rank("Mario's Super Picross"), Some(2));
+        assert_eq!(rank("Dr. Mario"), None);
+    }
+
+    #[test]
     fn many_idle_connections_do_not_leave_others_out() {
         let root = std::env::temp_dir().join(format!("mistry-crowd-{}", std::process::id()));
         fs::create_dir_all(root.join("games")).unwrap();
@@ -1080,6 +1138,12 @@ mod tests {
         assert!(root.join("_Favourites/_SNES/F-Zero.mgl").exists());
         assert_eq!(client.change("POST", &format!("{zero}false"), b""), 200);
         assert_eq!(client.get("/api/favourites").1, "[]");
+        let one = "{\"total\":1,\"games\":[{\"system\":\"SNES\",\"title\":\"F-Zero (USA)\",\"path\":\"F-Zero (USA).sfc\",\"cover\":\".meta/SNES/F-Zero.EU.case.png\"}]}";
+        assert_eq!(client.get("/api/search?text=fzero").1, one);
+        assert_eq!(client.get("/api/search?text=USA%20f-z%C3%A9ro").1, one);
+        for text in ["zelda", "zero%20zelda", "%20", ""] {
+            assert_eq!(client.get(&format!("/api/search?text={text}")).1, "{\"total\":0,\"games\":[]}", "{text}");
+        }
         assert!(!root.join("_Favourites").exists());
         assert_eq!(marks.load(Ordering::Relaxed), 3);
         for path in ["SNES/none.sfc", "SNES", "../MiSTer.ini", "Windows/a.sfc"] {

@@ -21,10 +21,14 @@ The menu button goes from Home to the classic menu, then to its settings, and th
 X in Home makes a game a favourite. Held for half a second, it opens the lists of the game, where you can make your own.
 A list goes away with its last game.
 
-On the web page a star makes a game a favourite, also on the TV. "Select" picks games of any system, to copy a list of
-where they are.
+Putting a system in order makes `Originals.zip`, with the games as they came out, `Modern.zip`, with the ones made after
+the console was gone, and `Mods.zip`, with hacks, translations and altered copies, in a folder for each game.
 
-Both are in the classic menu too, by system, in `Favourites` and `Lists`. They are launch files in `_Favourites` and
+The web page finds games by their name, in all the systems or in one. A star makes a game a favourite, also on the TV.
+"Select" picks games of any system, to copy a list of where they are. The address says what is on screen, as `#/SNES`,
+so Back works and pages can be saved as bookmarks. EU, US and JP choose the covers of a region, where there are any.
+
+Favourites and lists are in the classic menu too, by system, in `Favourites` and `Lists`. They are launch files in `_Favourites` and
 `_Lists`, on the SD card, and work with Mistry off as well. Mistry only changes and deletes the ones that it wrote.
 
 Turning it on adds one line to `MiSTer.ini`, `main=mistry/MiSTer_mistry`; turning it off takes it away. The stock
