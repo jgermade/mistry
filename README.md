@@ -24,7 +24,7 @@ A list goes away with its last game.
 Putting a system in order makes `Originals.zip`, with the games as they came out, `Modern.zip`, with the ones made after
 the console was gone, and `Mods.zip`, with hacks, translations and altered copies, in a folder for each game.
 
-The web page finds games by their name, in all the systems or in one. A star makes a game a favourite, also on the TV.
+The web page finds games by their name, in all the systems or in one. A heart makes a game a favourite, also on the TV.
 "Select" picks games of any system, to copy a list of where they are. The address says what is on screen, as `#/SNES`,
 so Back works and pages can be saved as bookmarks. EU, US and JP choose the covers of a region, where there are any.
 

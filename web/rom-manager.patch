@@ -25,6 +25,25 @@ index 300bac5..26fa660 100644
        <Icon name="trash" />
      </button>
    </div>
+diff --git a/src/components/HeartButton.html b/src/components/HeartButton.html
+new file mode 100644
+index 0000000..984f3c6
+--- /dev/null
++++ b/src/components/HeartButton.html
+@@ -0,0 +1,13 @@
++<!--
++  Makes a game a favourite, or stops it being one: a heart, full when it is. `quiet` leaves it out
++  of the way of the keyboard, where there is one for each game of a list.
++
++  Events: toggle.
++-->
++<script :setup="{ on = false, quiet = false }" lang="ts">
++  const [{ t }] = await $importAll(['../lib/ui-state'])
++</script>
++
++<button :class="`mister-heart ${on ? 'on' : ''}`" :tabindex="quiet ? -1 : 0" :aria-pressed="on ? 'true' : 'false'" :aria-label="t('mister.favourite')" :title="t('mister.favourite')" @click="$emit('toggle')">
++  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.3 4.6 13a4.9 4.9 0 0 1 0-6.9 4.8 4.8 0 0 1 6.8 0l.6.6.6-.6a4.8 4.8 0 0 1 6.8 0 4.9 4.9 0 0 1 0 6.9z" /></svg>
++</button>
 diff --git a/src/components/SystemsFilter.html b/src/components/SystemsFilter.html
 new file mode 100644
 index 0000000..835a41c
@@ -2484,7 +2503,7 @@ index 7926a9f..d62d7cb 100644
  /** The launcher's root, same origin: rom-manager sits at `/roms/` under it. */
  export const LAUNCHER_BASE = '/';
 diff --git a/src/lib/messages/en.yaml b/src/lib/messages/en.yaml
-index 09a2005..619854b 100644
+index 09a2005..7b53b49 100644
 --- a/src/lib/messages/en.yaml
 +++ b/src/lib/messages/en.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -2550,7 +2569,7 @@ index 09a2005..619854b 100644
 +    modern: 'Modern'
 +    mods: 'Mods'
 +    others: 'Others'
-+    noFavourites: 'No favourites here yet. Mark a game with its star, or with X in Mistry, on the TV.'
++    noFavourites: 'No favourites here yet. Mark a game with its heart, or with X in Mistry, on the TV.'
 +
 +remote:
 +  title: 'Access from outside'
@@ -2623,7 +2642,7 @@ index 09a2005..619854b 100644
  modal:
    confirm: 'Confirm'
 diff --git a/src/lib/messages/es.yaml b/src/lib/messages/es.yaml
-index 9bce088..e548cc0 100644
+index 9bce088..3c83fae 100644
 --- a/src/lib/messages/es.yaml
 +++ b/src/lib/messages/es.yaml
 @@ -101,6 +101,7 @@ welcome:
@@ -2689,7 +2708,7 @@ index 9bce088..e548cc0 100644
 +    modern: 'Modernos'
 +    mods: 'Mods'
 +    others: 'Otros'
-+    noFavourites: 'Aún no hay favoritos aquí. Marca un juego con su estrella, o con X en Mistry, en la tele.'
++    noFavourites: 'Aún no hay favoritos aquí. Marca un juego con su corazón, o con X en Mistry, en la tele.'
 +
 +remote:
 +  title: 'Acceso desde fuera'
@@ -2776,7 +2795,7 @@ index 27bc684..fa327a4 100644
 +if (isMistry) retryPictures((src) => src.includes('/api/file?'));
  App.mount('#app');
 diff --git a/src/styles/index.css b/src/styles/index.css
-index c3e278e..3267d79 100644
+index c3e278e..3aee2cd 100644
 --- a/src/styles/index.css
 +++ b/src/styles/index.css
 @@ -250,14 +250,18 @@ code {
@@ -2842,7 +2861,19 @@ index c3e278e..3267d79 100644
    font-size: 1rem;
    color: var(--text-faint);
  }
-@@ -3225,11 +3243,12 @@ code {
+@@ -3131,7 +3149,10 @@ code {
+   display: flex;
+   align-items: center;
+   gap: 0.5rem;
+-  padding: 0.5rem 0.75rem;
++  box-sizing: border-box;
++  flex: none;
++  height: 3.25rem; /* the same without the arrow, in the first panel */
++  padding: 0 0.75rem;
+   border-bottom: 1px solid var(--border);
+   background-color: var(--surface);
+ }
+@@ -3225,11 +3246,12 @@ code {
    scroll-snap-stop: always;
    overscroll-behavior-y: contain;
    box-sizing: border-box;
@@ -2856,7 +2887,7 @@ index c3e278e..3267d79 100644
  }
  
  .mobile-list {
-@@ -3342,6 +3361,11 @@ code {
+@@ -3342,6 +3364,11 @@ code {
      padding-right: 0;
    }
  
@@ -2868,7 +2899,7 @@ index c3e278e..3267d79 100644
    .explorer-title {
      font-size: 1.1rem;
    }
-@@ -3393,3 +3417,997 @@ code {
+@@ -3393,3 +3420,1042 @@ code {
      padding: 0.25rem 0.75rem;
    }
  }
@@ -3302,51 +3333,96 @@ index c3e278e..3267d79 100644
 +  position: relative;
 +}
 +
-+.mister-star {
-+  position: absolute;
-+  top: 0.35rem;
-+  right: 0.35rem;
-+  width: 2rem;
-+  height: 2rem;
++/* A favourite. On the page of a game, at the foot of what is said of it. */
++.mister-heart {
++  display: grid;
++  place-items: center;
++  flex: none;
++  width: 2.75rem;
++  height: 2.75rem;
 +  padding: 0;
 +  border: none;
 +  border-radius: 999px;
-+  background-color: rgba(0, 0, 0, 0.6);
-+  color: #fff;
-+  font-size: 1.1rem;
-+  line-height: 2rem;
-+  opacity: 0;
++  background-color: color-mix(in srgb, var(--text) 10%, transparent);
++  color: var(--text);
 +  cursor: pointer;
 +}
 +
-+.mister-star.on,
-+.mister-mark.on {
-+  color: #ffd54a;
++.mister-heart svg {
++  width: 58%;
++  fill: none;
++  stroke: currentColor;
++  stroke-width: 1.8;
++  stroke-linejoin: round;
 +}
 +
-+.mister-star.on,
-+.mister-star:focus-visible,
-+.mister-games li:hover .mister-star {
++.mister-heart.on {
++  color: #f0325c;
++}
++
++.mister-heart.on svg {
++  fill: currentColor;
++}
++
++.mister-heart:focus-visible {
++  outline: 0.1875rem solid var(--accent);
++  outline-offset: 0.125rem;
++}
++
++.game-info .rom-info-heading {
++  flex: 1;
++  min-width: 0;
++}
++
++.rom-info-heading .mister-heart {
++  align-self: flex-end;
++  margin-top: auto;
++}
++
++/* In a list, at the corner of the cover and not of its title. */
++.mister-heart-place {
++  position: absolute;
++  inset: 0 0 auto;
++  aspect-ratio: var(--box);
++  pointer-events: none;
++}
++
++.mister-heart-place .mister-heart {
++  position: absolute;
++  right: 0.35rem;
++  bottom: 0.35rem;
++  width: 2.25rem;
++  height: 2.25rem;
++  background-color: rgba(0, 0, 0, 0.6);
++  color: #fff;
++  opacity: 0;
++  pointer-events: auto;
++}
++
++.mister-heart-place .mister-heart.on {
++  color: #ff5c80;
++}
++
++.mister-heart-place .mister-heart.on,
++.mister-heart-place .mister-heart:focus-visible,
++.mister-games li:hover .mister-heart {
 +  opacity: 1;
 +}
 +
++/* The title that stands for a cover leaves room for it. */
++.mister-games .mister-box-blank {
++  padding-right: 2.9rem;
++}
++
++/* Without a mouse there is nothing to bring it out. */
 +@media (hover: none) {
-+  .mister-star {
-+    pointer-events: none;
++  .mister-heart-place .mister-heart {
++    opacity: 1;
 +  }
 +
-+  .mister-games li:hover .mister-star:not(.on) {
-+    opacity: 0;
++  .mister-heart-place .mister-heart:not(.on) {
++    background-color: rgba(0, 0, 0, 0.4);
 +  }
-+}
-+
-+.mister-mark.on span {
-+  color: var(--text);
-+}
-+
-+.mobile-panels-bar .mister-mark {
-+  flex: none;
-+  padding: 0.35rem 0.7rem;
 +}
 +
 +.mister-favourites {
@@ -4055,18 +4131,19 @@ index 045cfab..ddabbcc 100644
        :labels="{ reconnect: t('tabs.reconnect'), close: t('tabs.close') }"
 diff --git a/src/views/MisterGame.html b/src/views/MisterGame.html
 new file mode 100644
-index 0000000..3606972
+index 0000000..62ee7ba
 --- /dev/null
 +++ b/src/views/MisterGame.html
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,71 @@
 +<!--
 +  A game of a MiSTer that the tree has no row for: inside a zip with others, or unknown to the
 +  catalogue, or with more than one version. What Mistry knows of it.
-+  Events: select-file (path), pick-version (MisterGame), need-box ({ game, cover, region }).
++  Events: select-file (path), pick-version (MisterGame), star (MisterGame), need-box ({ game, cover, region }).
 +-->
 +<script :setup="{ system, game, group = undefined, facts = [], opensFile = false, region = undefined, boxes = undefined }" lang="ts">
-+  const [Icon, { pictureUrl }, { fileOfGame, isSame, versionsOf }, { systemAspectRatio }, { t }, { boxIn, boxOf, regionFollower }] = await $importAll([
++  const [Icon, HeartButton, { pictureUrl }, { fileOfGame, isSame, versionsOf }, { systemAspectRatio }, { t }, { boxIn, boxOf, regionFollower }] = await $importAll([
 +    '../components/Icon.html',
++    '../components/HeartButton.html',
 +    '../lib/MisterAdapter',
 +    '../helpers/mister-library',
 +    '../helpers/rom-covers',
@@ -4097,6 +4174,7 @@ index 0000000..3606972
 +      <h2>{{ game.title }}</h2>
 +      <p class="rom-info-system">{{ system.name }}</p>
 +      <p :if="facts.length > 0" class="game-info-facts">{{ facts.join(' · ') }}</p>
++      <HeartButton :if="group" :on="group.favourite" @toggle="$emit('star', group.best)" />
 +    </div>
 +  </div>
 +  <div class="facts">
@@ -4467,10 +4545,10 @@ index 0000000..148b16d
 +</div>
 diff --git a/src/views/MisterSystem.html b/src/views/MisterSystem.html
 new file mode 100644
-index 0000000..4654af9
+index 0000000..81f8030
 --- /dev/null
 +++ b/src/views/MisterSystem.html
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,105 @@
 +<!--
 +  A system of a MiSTer that has games: what it is in one low band, and below, its games: the
 +  favourites, the lists of the player, the originals, the modern ones, the mods and the rest, each part
@@ -4480,8 +4558,9 @@ index 0000000..4654af9
 +  need-box ({ game, cover, region }), when a cover of the region is not there. select (MisterGroup[]). While there is a `selection`, a game is selected instead of opened.
 +-->
 +<script :setup="{ system, games = undefined, coversReady = false, coversNotice = undefined, canPlan = false, selection = undefined, region = undefined, boxes = undefined }" lang="ts">
-+  const [SystemLogo, { pictureUrl }, { getSystemInfo }, { systemAspectRatio }, { t }, { boxIn, boxOf }, { matcher, sectionsOf, selectionKey, readSection, writeSection }] = await $importAll([
++  const [SystemLogo, HeartButton, { pictureUrl }, { getSystemInfo }, { systemAspectRatio }, { t }, { boxIn, boxOf }, { matcher, sectionsOf, selectionKey, readSection, writeSection }] = await $importAll([
 +    '../components/SystemLogo.html',
++    '../components/HeartButton.html',
 +    '../lib/MisterAdapter',
 +    '../helpers/system-info',
 +    '../helpers/rom-covers',
@@ -4570,13 +4649,13 @@ index 0000000..4654af9
 +        <small>{{ lineOf(game) }}</small>
 +      </button>
 +      <span :if="selection" :class="`mister-check ${isSelected(game) ? 'on' : ''}`" aria-hidden="true"></span>
-+      <button :else :class="`mister-star ${game.favourite ? 'on' : ''}`" tabindex="-1" :aria-pressed="game.favourite ? 'true' : 'false'" :aria-label="t('mister.favourite')" :title="t('mister.favourite')" @click="$emit('star', game.best)">{{ game.favourite ? '★' : '☆' }}</button>
++      <span :else class="mister-heart-place"><HeartButton :on="game.favourite" :quiet="true" @toggle="$emit('star', game.best)" /></span>
 +    </li>
 +  </ul>
 +  </section>
 +</div>
 diff --git a/src/views/MobilePanels.html b/src/views/MobilePanels.html
-index 945a4cb..0b72f10 100644
+index 945a4cb..b52ce1c 100644
 --- a/src/views/MobilePanels.html
 +++ b/src/views/MobilePanels.html
 @@ -8,28 +8,48 @@
@@ -4592,7 +4671,7 @@ index 945a4cb..0b72f10 100644
    import type { WizardGame } from '../helpers/wizard-tree'
  
 -  const [Icon, SystemLogo, { PANELS, panelOf, readPanelState, writePanelState }, { getSystemInfo }, { pickCover }, { t }] = await $importAll([
-+  const [Icon, SystemLogo, { PANELS, panelOf, readPanelState, writePanelState }, { getSystemInfo }, { pickCover }, { t }, MisterHome, MisterSystem, MisterPlan, MisterGame, SystemsFilter, { addressOf, readRoute, titleOf }, { factsOf, fileOfGame, groupOfFiles, groupWith, treeGameOf }, { isMistry }] = await $importAll([
++  const [Icon, SystemLogo, { PANELS, panelOf, readPanelState, writePanelState }, { getSystemInfo }, { pickCover }, { t }, MisterHome, MisterSystem, MisterPlan, MisterGame, SystemsFilter, { addressOf, readRoute, titleOf }, { factsOf, fileOfGame, groupWith, treeGameOf }, { isMistry }] = await $importAll([
      '../components/Icon.html',
      '../components/SystemLogo.html',
      '../helpers/mobile-panels',
@@ -4634,7 +4713,7 @@ index 945a4cb..0b72f10 100644
  
    // The library's systems: its top-level folders the datasets know. Re-read when
    // files were written (a new token) or the known systems arrive.
-@@ -47,7 +67,35 @@
+@@ -47,7 +67,34 @@
    $: listSystems(refreshToken, knownSystems)
  
    // The chosen system's games are read the way the tree reads a folder.
@@ -4661,7 +4740,6 @@ index 945a4cb..0b72f10 100644
 +  $: lone = game ? undefined : found
 +  $: loneGroup = lone ? groupWith(own, lone) : undefined
 +  $: loneRow = lone ? treeGameOf(groupedRows.get(misterSystem.id), fileOfGame(misterSystem.id, lone)) : undefined
-+  $: marked = loneGroup ?? (misterSystem && game ? groupOfFiles(own, misterSystem.id, game.paths) : undefined)
 +  const star = (picked: any) => $emit('star', { system: misterSystem.id, game: picked })
 +  const pickMisterGame = (picked: any) => {
 +    // With more than one version, the page that lists them comes first.
@@ -4671,7 +4749,7 @@ index 945a4cb..0b72f10 100644
  
    // The game in the URL is loaded once its system's rows are there (or dropped when gone).
    const reported = (() => {
-@@ -72,13 +120,27 @@
+@@ -72,13 +119,27 @@
    }
  
    /** A step forward: a history entry, then the slide. */
@@ -4701,7 +4779,7 @@ index 945a4cb..0b72f10 100644
    const pickGame = (row: WizardGame) => go({ system: state.system, game: row.id })
  
    /** A dot or the back arrow: the same as the browser's Back when it is one step. */
-@@ -94,13 +156,24 @@
+@@ -94,13 +155,24 @@
  
    $: title =
      current === 'game'
@@ -4728,7 +4806,7 @@ index 945a4cb..0b72f10 100644
    const countOf = (system: string) => {
      const rows = groupedRows.get(system)
      return rows ? rows.filter((row: any) => row.kind === 'group').length : undefined
-@@ -116,15 +189,21 @@
+@@ -116,15 +188,21 @@
  
    // Back / forward: the URL is the state.
    const onPop = () => {
@@ -4751,15 +4829,7 @@ index 945a4cb..0b72f10 100644
    // On mount, the panel the URL points at, without an animation.
    scrollTo(panelOf(state), false)
  
-@@ -149,6 +228,7 @@
-       <Icon name="arrow-left" />
-     </button>
-     <h2 class="mobile-panels-title">{{ title }}</h2>
-+    <button :if="marked && current === 'game'" :class="`mister-button mister-mark ${marked?.favourite ? 'on' : ''}`" :aria-pressed="marked?.favourite ? 'true' : 'false'" @click="star(marked.best)">{{ marked?.favourite ? '★' : '☆' }} <span>{{ t('mister.favourite') }}</span></button>
-     <div class="mobile-dots" role="tablist">
-       <button
-         :each="panel in PANELS"
-@@ -165,7 +245,22 @@
+@@ -165,7 +243,22 @@
  
    <div class="mobile-panels">
      <section class="mobile-panel" data-panel="systems">
@@ -4783,7 +4853,7 @@ index 945a4cb..0b72f10 100644
        <p :elseif="systems.length === 0" class="mobile-empty">{{ t('mobile.noSystems') }}</p>
        <ul :else class="mobile-list">
          <li :each="system in systems" :key="system">
-@@ -182,6 +277,37 @@
+@@ -182,6 +275,37 @@
  
      <section class="mobile-panel" data-panel="games">
        <p :if="!state.system" class="mobile-empty">{{ t('mobile.pickSystem') }}</p>
@@ -4821,14 +4891,16 @@ index 945a4cb..0b72f10 100644
        <p :elseif="!groupedRows.has(state.system)" class="mobile-empty">{{ t('mobile.reading') }}</p>
        <p :elseif="games.length === 0" class="mobile-empty">{{ t('mobile.noGames') }}</p>
        <ul :else class="mobile-list">
-@@ -202,6 +328,7 @@
+@@ -202,7 +326,8 @@
  
      <section class="mobile-panel" data-panel="game">
        <slot :if="game"></slot>
-+      <MisterGame :elseif="lone" :region="regionOrder[0]" :boxes="misterBoxes.get(misterSystem?.id)" @need-box="$emit('need-box', { system: misterSystem.id, pinned: true, ...$event.detail })" :system="misterSystem" :game="lone" :group="loneGroup" :facts="factsOf(loneGroup.best, playersOf)" :opens-file="Boolean(loneRow)" @select-file="go({ system: misterSystem.id, game: fileOfGame(misterSystem.id, lone), view: 'file' })" @pick-version="pickVersion($event.detail)" />
-       <p :else class="mobile-empty">{{ t('mobile.pickGame') }}</p>
+-      <p :else class="mobile-empty">{{ t('mobile.pickGame') }}</p>
++      <MisterGame :elseif="lone" @star="star($event.detail)" :region="regionOrder[0]" :boxes="misterBoxes.get(misterSystem?.id)" @need-box="$emit('need-box', { system: misterSystem.id, pinned: true, ...$event.detail })" :system="misterSystem" :game="lone" :group="loneGroup" :facts="factsOf(loneGroup.best, playersOf)" :opens-file="Boolean(loneRow)" @select-file="go({ system: misterSystem.id, game: fileOfGame(misterSystem.id, lone), view: 'file' })" @pick-version="pickVersion($event.detail)" />
++      <p :else class="mobile-empty">{{ t(isMistry && state.game && misterSystem && !misterGames.has(misterSystem.id) ? 'mobile.reading' : 'mobile.pickGame') }}</p>
      </section>
    </div>
+ </div>
 diff --git a/src/views/PreferencesModal.html b/src/views/PreferencesModal.html
 index f71f274..4a2576e 100644
 --- a/src/views/PreferencesModal.html
@@ -4863,7 +4935,7 @@ index f71f274..4a2576e 100644
        <div :if="storage?.usage != null && storage.quota != null" class="prefs-storage-meter" aria-hidden="true">
          <span :style="`width: ${Math.min(100, (storage.usage / storage.quota) * 100)}%`"></span>
 diff --git a/src/views/ROMExplorer.html b/src/views/ROMExplorer.html
-index 975da44..2714b2a 100644
+index 975da44..5f6c9c5 100644
 --- a/src/views/ROMExplorer.html
 +++ b/src/views/ROMExplorer.html
 @@ -14,13 +14,19 @@
@@ -5381,7 +5453,7 @@ index 975da44..2714b2a 100644
      } catch (err) {
        storeService.setError(err instanceof Error ? err.message : t('errors.library'))
      }
-@@ -1095,6 +1555,28 @@
+@@ -1095,14 +1555,40 @@
        :known-systems="ui.knownSystems"
        :grouped-rows="groupedRows"
        :region-order="regionOrder"
@@ -5410,7 +5482,10 @@ index 975da44..2714b2a 100644
        @grouping-needed="groupingNeeded($event.detail)"
        @pick-game="panelGame($event.detail)"
      >
-@@ -1103,6 +1585,8 @@
+       <RomDetails
++        :favourite="markedGroup && Boolean(markedGroup.favourite)"
++        @star="starGame(misterPlace.id, markedGroup.best)"
+         :paths="detailsPaths"
          :game="detailsGame"
          :folder="folder"
          :wizard-folder="wizardFolder"
@@ -5419,7 +5494,7 @@ index 975da44..2714b2a 100644
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1111,9 +1595,10 @@
+@@ -1111,9 +1597,10 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"
@@ -5432,7 +5507,7 @@ index 975da44..2714b2a 100644
          :mods="gameMods?.mods ?? []"
          :mod-actions="modActions"
          @edit="editing = true"
-@@ -1135,10 +1620,13 @@
+@@ -1135,10 +1622,13 @@
        :can-group="canGroup"
        :is-grouped="isGrouped"
        :grouped-rows="groupedRows"
@@ -5449,7 +5524,7 @@ index 975da44..2714b2a 100644
        @game-change="gameChange($event.detail)"
        @folder-change="folder = $event.detail ?? undefined"
        @visible-change="visibleChange($event.detail)"
-@@ -1150,12 +1638,60 @@
+@@ -1150,12 +1640,60 @@
      />
  
      <!-- The pane takes files from outside: an image for the game on screen, or anything for the folder picked. -->
@@ -5465,8 +5540,6 @@ index 975da44..2714b2a 100644
 +      <nav :if="isMistry && placePath && !gameFile" class="mister-way">
 +        <button @click="goHome()"><Icon name="arrow-left" /> {{ t('mister.home') }}</button>
 +        <button :if="misterPlace && (!atSystem || ordering)" @click="backToSystem(misterPlace.id)">{{ misterPlace.name }}</button>
-+        <span class="mister-push"></span>
-+        <button :if="markedGroup && !atSystem" :class="`mister-button mister-mark ${markedGroup?.favourite ? 'on' : ''}`" :aria-pressed="markedGroup?.favourite ? 'true' : 'false'" @click="starGame(misterPlace.id, markedGroup.best)">{{ markedGroup?.favourite ? '★' : '☆' }} <span>{{ t('mister.favourite') }}</span></button>
 +      </nav>
 +      <MisterHome
 +        :if="atHome"
@@ -5499,8 +5572,10 @@ index 975da44..2714b2a 100644
 +        @fetch-covers="fetchCovers(misterPlace.id)"
 +      />
 +      <MisterPlan :elseif="atSystem" :system="misterPlace" :plan="ordering.plan" :progress="ordering.progress" :failed="ordering.failed" :making="ordering.making" :arranged="ordering.arranged" :layout="ordering.layout" @layout="setLayout($event.detail)" @make="makeZips()" @close="ordering = undefined" />
-+      <MisterGameView :elseif="lone && misterPlace" :region="regionOrder[0]" :boxes="misterBoxes.get(misterPlace.id)" @need-box="needBox({ system: misterPlace.id, pinned: true, ...$event.detail })" :system="misterPlace" :game="lone" :group="loneGroup" :facts="gameFacts" :opens-file="true" @pick-version="openMisterGame(misterPlace.id, $event.detail)" @select-file="openLoneFile(misterPlace.id, $event.detail)" />
++      <MisterGameView :elseif="lone && misterPlace" @star="starGame(misterPlace.id, $event.detail)" :region="regionOrder[0]" :boxes="misterBoxes.get(misterPlace.id)" @need-box="needBox({ system: misterPlace.id, pinned: true, ...$event.detail })" :system="misterPlace" :game="lone" :group="loneGroup" :facts="gameFacts" :opens-file="true" @pick-version="openMisterGame(misterPlace.id, $event.detail)" @select-file="openLoneFile(misterPlace.id, $event.detail)" />
        <RomDetails
++        :favourite="markedGroup && Boolean(markedGroup.favourite)"
++        @star="starGame(misterPlace.id, markedGroup.best)"
 +        :else
          :paths="detailsPaths"
          :game="detailsGame"
@@ -5511,7 +5586,7 @@ index 975da44..2714b2a 100644
          :game-cover="gameCover"
          :records="records"
          :stats="stats"
-@@ -1164,9 +1700,10 @@
+@@ -1164,9 +1702,10 @@
          :on-save="save"
          :on-save-many="saveMany"
          :load-content="loadContent"
@@ -5524,7 +5599,7 @@ index 975da44..2714b2a 100644
          :mods="gameMods?.mods ?? []"
          :mod-actions="modActions"
          @edit="editing = true"
-@@ -1231,6 +1768,8 @@
+@@ -1231,6 +1770,8 @@
      @cancel="cancelIntake()"
    />
  
@@ -5534,22 +5609,29 @@ index 975da44..2714b2a 100644
      :if="organize"
      :system="organize.system"
 diff --git a/src/views/RomDetails.html b/src/views/RomDetails.html
-index d0d118f..2b717c8 100644
+index d0d118f..1a85c0f 100644
 --- a/src/views/RomDetails.html
 +++ b/src/views/RomDetails.html
-@@ -13,7 +13,7 @@
-   system's) through `modActions` (see GameMods).
+@@ -10,10 +10,11 @@
+   remove (paths), back. The async ones are functions, because the editor waits
+   on them: `onSave(path, record, coverFile?, coverRemoved?)`,
+   `onSaveMany(changes)`, `loadContent(path)`, and the game's mods (`mods`, the
+-  system's) through `modActions` (see GameMods).
++  system's) through `modActions` (see GameMods). On a MiSTer a game may be a
++  `favourite`, and `star` changes it; undefined elsewhere.
  -->
  <script
 -  :setup="{ paths = [], game = undefined, folder = undefined, wizardFolder = false, gameCover = undefined, records, stats, covers, editing = false, onSave, onSaveMany, loadContent, canOrganize = false, canRemove = false, back = undefined, mods = [], modActions = undefined }"
-+  :setup="{ paths = [], game = undefined, folder = undefined, wizardFolder = false, coversReady = false, gameCover = undefined, records, stats, covers, editing = false, onSave, onSaveMany, loadContent, canOrganize = false, canRemove = false, back = undefined, facts = [], mods = [], modActions = undefined }"
++  :setup="{ paths = [], game = undefined, folder = undefined, wizardFolder = false, coversReady = false, gameCover = undefined, records, stats, covers, editing = false, onSave, onSaveMany, loadContent, canOrganize = false, favourite = undefined, canRemove = false, back = undefined, facts = [], mods = [], modActions = undefined }"
    lang="ts"
  >
    const [Icon, SystemDetails, MetadataEditor, { CRC32_SIZE_LIMIT, emptyRecord, gameNameOf }, { t }] = await $importAll([
-@@ -40,13 +40,17 @@
+@@ -40,13 +41,19 @@
    :cover="gameCover"
    :stats="stats"
    :can-organize="canOrganize"
++  :favourite="favourite"
++  @star="$emit('star')"
 +  :facts="facts"
    :mods="mods"
    :mod-actions="modActions"
@@ -5566,16 +5648,20 @@ index d0d118f..2b717c8 100644
  <RomBatchEditor
    :elseif="paths.length > 1 && editing && selectedRecords.length === paths.length"
    :records="selectedRecords"
-@@ -399,7 +403,7 @@
+@@ -399,9 +406,10 @@
  
  <!-- A game: its cover, status, the variants on disk, and the others the catalogue knows. -->
  <template name="GameView">
 -  <script :setup="{ game, cover = undefined, stats, canOrganize = false, mods = [], modActions = undefined }" lang="ts">
-+  <script :setup="{ game, cover = undefined, stats, canOrganize = false, facts = [], mods = [], modActions = undefined }" lang="ts">
-     const [Icon, GameMods, { systemOf }, { t }, { isPlayGermade }, { playUrl }, { gameIdOf }] = await $importAll([
+-    const [Icon, GameMods, { systemOf }, { t }, { isPlayGermade }, { playUrl }, { gameIdOf }] = await $importAll([
++  <script :setup="{ game, cover = undefined, stats, canOrganize = false, favourite = undefined, facts = [], mods = [], modActions = undefined }" lang="ts">
++    const [Icon, HeartButton, GameMods, { systemOf }, { t }, { isPlayGermade }, { playUrl }, { gameIdOf }] = await $importAll([
        '../components/Icon.html',
++      '../components/HeartButton.html',
        './GameMods.html',
-@@ -430,6 +434,8 @@
+       '../lib/RomLibraryService',
+       '../lib/ui-state',
+@@ -430,6 +438,8 @@
      const organizeAll = () => $emit('organize', present[0].files.find((f: { path?: string }) => f.path)?.path || game.paths[0])
    </script>
    <div class="rom-info game-info">
@@ -5584,11 +5670,12 @@ index d0d118f..2b717c8 100644
      <div class="rom-info-hero">
        <CoverFigure :cover="cover" :alt="game.title" :system="systemOf(game.paths[0])" />
        <div class="rom-info-heading">
-@@ -439,6 +445,7 @@
+@@ -439,6 +449,8 @@
            <span :class="`tag status-${game.status}`">{{ t(STATUS_KEYS[game.status]) }}</span>
            <span :each="variant in present" :key="variant.key" class="tag">{{ variant.key }}</span>
          </div>
 +        <p :if="facts.length > 0" class="game-info-facts">{{ facts.join(' · ') }}</p>
++        <HeartButton :if="favourite !== undefined" :on="favourite" @toggle="$emit('star')" />
        </div>
      </div>
  
